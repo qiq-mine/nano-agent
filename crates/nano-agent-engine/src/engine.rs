@@ -1,0 +1,1056 @@
+//! Super-step execution engine and its builder.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nano_agent_channels::{ErasedChannel, Topic};
+use nano_agent_checkpoint::{
+    ChannelVersions, Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointSource,
+    CheckpointTuple, ListOpts,
+};
+use nano_agent_types::constants::{INTERRUPT, is_reserved_node_name};
+use nano_agent_types::{
+    Goto, GraphError, Interrupt, NodeId, Result, RetryPolicy, RunnableConfig, StateSnapshot,
+    TaskSnapshot, TimeoutKind, TimeoutPolicy,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::context::{Heartbeat, NodeContext};
+use crate::node::{NodeError, NodeOutput, NodeResult, NodeSpec};
+use crate::schedule::{
+    append_route_writes, apply_branch_writes, apply_input_values, apply_writes,
+    branch_channel_name, collect_state_values, evaluate_edges, internal_node_name,
+    is_internal_channel, prepare_next_tasks, project_state_input,
+};
+
+/// Default maximum number of super-steps before failing.
+pub const DEFAULT_RECURSION_LIMIT: usize = 25;
+
+/// Default maximum number of nodes executed concurrently.
+pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
+
+const ENGINE_EXT_KEY: &str = "__engine__";
+
+/// Factory creating a fresh configured channel instance.
+pub type ChannelFactory = Arc<dyn Fn() -> ErasedChannel + Send + Sync>;
+
+/// Conditional edge router evaluated against readable user state.
+pub type RouterFn = Arc<dyn Fn(&BTreeMap<String, Value>) -> Result<Vec<Goto>> + Send + Sync>;
+
+struct EngineDefinition {
+    channels: BTreeMap<String, ChannelFactory>,
+    nodes: BTreeMap<NodeId, NodeSpec>,
+    edges: BTreeMap<NodeId, Vec<NodeId>>,
+    conditional_edges: BTreeMap<NodeId, Vec<RouterFn>>,
+    max_concurrency: usize,
+}
+
+/// Builder assembling channels, nodes, edges, and a checkpointer into an
+/// [`Engine`].
+pub struct EngineBuilder {
+    channels: Vec<(String, ChannelFactory)>,
+    nodes: Vec<NodeSpec>,
+    edges: Vec<(NodeId, NodeId)>,
+    conditional_edges: Vec<(NodeId, RouterFn)>,
+    checkpointer: Option<Arc<dyn CheckpointSaver>>,
+    max_concurrency: usize,
+}
+
+impl EngineBuilder {
+    /// Creates an empty builder with default concurrency.
+    pub fn new() -> Self {
+        Self {
+            channels: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            conditional_edges: Vec::new(),
+            checkpointer: None,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+        }
+    }
+
+    /// Registers a state channel and its factory.
+    pub fn add_channel<F>(mut self, name: impl Into<String>, factory: F) -> Self
+    where
+        F: Fn() -> ErasedChannel + Send + Sync + 'static,
+    {
+        self.channels.push((name.into(), Arc::new(factory)));
+        self
+    }
+
+    /// Registers a node.
+    pub fn add_node(mut self, spec: NodeSpec) -> Self {
+        self.nodes.push(spec);
+        self
+    }
+
+    /// Adds a static edge from `from` (a node or the virtual start node).
+    pub fn add_edge(mut self, from: impl Into<NodeId>, to: impl Into<NodeId>) -> Self {
+        self.edges.push((from.into(), to.into()));
+        self
+    }
+
+    /// Adds a conditional edge from `from` returning routing targets.
+    pub fn add_conditional_edges<F>(mut self, from: impl Into<NodeId>, router: F) -> Self
+    where
+        F: Fn(&BTreeMap<String, Value>) -> Result<Vec<Goto>> + Send + Sync + 'static,
+    {
+        self.conditional_edges.push((from.into(), Arc::new(router)));
+        self
+    }
+
+    /// Attaches a checkpoint saver.
+    pub fn with_checkpointer(mut self, checkpointer: Arc<dyn CheckpointSaver>) -> Self {
+        self.checkpointer = Some(checkpointer);
+        self
+    }
+
+    /// Sets the maximum number of nodes executed concurrently.
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency;
+        self
+    }
+
+    /// Validates the graph definition and builds the engine.
+    pub fn build(self) -> Result<Engine> {
+        if self.max_concurrency == 0 {
+            return Err(GraphError::InvalidGraph(
+                "max_concurrency must be at least 1".into(),
+            ));
+        }
+        if self.nodes.is_empty() {
+            return Err(GraphError::InvalidGraph(
+                "graph must contain at least one node".into(),
+            ));
+        }
+
+        let mut channels = BTreeMap::new();
+        for (name, factory) in self.channels {
+            if name.is_empty() || is_internal_channel(&name) || name == INTERRUPT {
+                return Err(GraphError::InvalidGraph(format!(
+                    "invalid channel name `{name}`"
+                )));
+            }
+            if channels.insert(name.clone(), factory).is_some() {
+                return Err(GraphError::InvalidGraph(format!(
+                    "duplicate channel `{name}`"
+                )));
+            }
+        }
+
+        let mut nodes = BTreeMap::new();
+        for spec in self.nodes {
+            if is_reserved_node_name(spec.name.as_str()) {
+                return Err(GraphError::InvalidGraph(format!(
+                    "node name `{}` is reserved",
+                    spec.name
+                )));
+            }
+            if let Some(retry) = &spec.retry {
+                retry.validate()?;
+            }
+            if let Some(timeout) = &spec.timeout {
+                timeout.validate()?;
+            }
+            for channel in spec
+                .triggers
+                .iter()
+                .chain(spec.reads.iter())
+                .chain(spec.writes.iter())
+            {
+                if !channels.contains_key(channel) {
+                    return Err(GraphError::InvalidGraph(format!(
+                        "node `{}` references unknown channel `{channel}`",
+                        spec.name
+                    )));
+                }
+            }
+            if nodes.contains_key(&spec.name) {
+                return Err(GraphError::InvalidGraph(format!(
+                    "duplicate node `{}`",
+                    spec.name
+                )));
+            }
+            nodes.insert(spec.name.clone(), spec);
+        }
+
+        let mut edges: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for (from, to) in self.edges {
+            validate_edge_source(&from, &nodes)?;
+            validate_edge_target(&to, &nodes)?;
+            edges.entry(from).or_default().push(to);
+        }
+
+        let mut conditional_edges: BTreeMap<NodeId, Vec<RouterFn>> = BTreeMap::new();
+        for (from, router) in self.conditional_edges {
+            validate_edge_source(&from, &nodes)?;
+            conditional_edges.entry(from).or_default().push(router);
+        }
+
+        Ok(Engine {
+            definition: Arc::new(EngineDefinition {
+                channels,
+                nodes,
+                edges,
+                conditional_edges,
+                max_concurrency: self.max_concurrency,
+            }),
+            checkpointer: self.checkpointer,
+        })
+    }
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn validate_edge_source(source: &NodeId, nodes: &BTreeMap<NodeId, NodeSpec>) -> Result<()> {
+    if source.is_start() {
+        return Ok(());
+    }
+    if source.is_end() {
+        return Err(GraphError::InvalidGraph(
+            "edges cannot originate from the end node".into(),
+        ));
+    }
+    if !nodes.contains_key(source) {
+        return Err(GraphError::InvalidGraph(format!(
+            "edge references unknown source node `{source}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_edge_target(target: &NodeId, nodes: &BTreeMap<NodeId, NodeSpec>) -> Result<()> {
+    if target.is_start() {
+        return Err(GraphError::InvalidGraph(
+            "edges cannot target the start node".into(),
+        ));
+    }
+    if target.is_end() || nodes.contains_key(target) {
+        return Ok(());
+    }
+    Err(GraphError::InvalidGraph(format!(
+        "edge references unknown target node `{target}`"
+    )))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct EngineExt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interrupts: Vec<Interrupt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interrupted_nodes: Vec<NodeId>,
+}
+
+impl EngineExt {
+    fn is_empty(&self) -> bool {
+        self.interrupts.is_empty() && self.interrupted_nodes.is_empty()
+    }
+
+    fn from_metadata(metadata: &CheckpointMetadata) -> Result<Self> {
+        match metadata.extra.get(ENGINE_EXT_KEY) {
+            Some(value) if !value.is_null() => {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    GraphError::Serialization(format!(
+                        "invalid engine checkpoint metadata: {error}"
+                    ))
+                })
+            }
+            _ => Ok(Self::default()),
+        }
+    }
+}
+
+struct RestoredState {
+    channels: BTreeMap<String, ErasedChannel>,
+    channel_versions: ChannelVersions,
+    versions_seen: BTreeMap<String, ChannelVersions>,
+    ext: EngineExt,
+}
+
+struct CheckpointDraft<'a> {
+    channels: &'a BTreeMap<String, ErasedChannel>,
+    channel_versions: &'a ChannelVersions,
+    versions_seen: &'a BTreeMap<String, ChannelVersions>,
+    metadata: CheckpointMetadata,
+    new_versions: ChannelVersions,
+    updated_channels: Option<Vec<String>>,
+}
+
+struct TaskResult {
+    task: crate::schedule::PreparedTask,
+    output: NodeOutput,
+}
+
+/// Super-step graph execution engine.
+#[derive(Clone)]
+pub struct Engine {
+    definition: Arc<EngineDefinition>,
+    checkpointer: Option<Arc<dyn CheckpointSaver>>,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("nodes", &self.definition.nodes.keys().collect::<Vec<_>>())
+            .field("has_checkpointer", &self.checkpointer.is_some())
+            .field("max_concurrency", &self.definition.max_concurrency)
+            .finish()
+    }
+}
+
+impl Engine {
+    /// Creates an empty engine builder.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::new()
+    }
+
+    /// Invokes the graph and returns its final state.
+    ///
+    /// A non-null input must be a JSON object mapping channel names to update
+    /// values. Passing `null` resumes from the latest checkpoint of the
+    /// configured thread, continuing interrupted nodes or pending triggers.
+    /// When a run pauses on node interrupts, the returned object includes the
+    /// pending interrupt list under `__interrupt__`.
+    pub async fn invoke(&self, input: Value, config: &RunnableConfig) -> Result<Value> {
+        let loaded = match &self.checkpointer {
+            Some(saver) => saver.get_tuple(config).await?,
+            None => None,
+        };
+        let loaded_state = match &loaded {
+            Some(tuple) => Some(self.restore_state(tuple)?),
+            None => None,
+        };
+
+        let mut channels;
+        let mut channel_versions;
+        let mut versions_seen;
+        let ext;
+        let mut current_checkpoint_id;
+        let mut latest_config;
+        let mut pending_sends;
+        let from_checkpoint = loaded.is_some();
+
+        match loaded_state {
+            Some(state) => {
+                channels = state.channels;
+                channel_versions = state.channel_versions;
+                versions_seen = state.versions_seen;
+                ext = state.ext;
+                current_checkpoint_id = loaded.as_ref().map(|tuple| tuple.checkpoint.id.clone());
+                latest_config = loaded
+                    .as_ref()
+                    .map(|tuple| tuple.config.clone())
+                    .unwrap_or_else(|| config.clone());
+                pending_sends = loaded
+                    .as_ref()
+                    .map(|tuple| tuple.checkpoint.pending_sends.clone())
+                    .unwrap_or_default();
+            }
+            None => {
+                channels = self.fresh_channels();
+                channel_versions = BTreeMap::new();
+                versions_seen = BTreeMap::new();
+                ext = EngineExt::default();
+                current_checkpoint_id = None;
+                latest_config = config.clone();
+                pending_sends = Vec::new();
+            }
+        }
+
+        let metadata_step = loaded.as_ref().and_then(|tuple| tuple.metadata.step);
+        let mut step;
+        let mut resumed_tasks = None;
+
+        if input.is_null() {
+            if !from_checkpoint {
+                return Err(GraphError::EmptyInput);
+            }
+            if !ext.interrupted_nodes.is_empty() && !ext.interrupts.is_empty() {
+                step = metadata_step
+                    .unwrap_or(0)
+                    .max(0)
+                    .unsigned_abs()
+                    .try_into()
+                    .unwrap_or(usize::MAX);
+                resumed_tasks =
+                    Some(self.prepare_resumed_tasks(step, &channels, &ext.interrupted_nodes)?);
+            } else {
+                let next_step = metadata_step
+                    .map(|step| step.saturating_add(1))
+                    .unwrap_or(0)
+                    .max(0);
+                step = usize::try_from(next_step).unwrap_or(usize::MAX);
+            }
+        } else {
+            pending_sends.clear();
+            let changed = apply_input_values(&mut channels, &mut channel_versions, input)?;
+            let state_map = collect_state_values(&channels)?;
+            let routes = evaluate_edges(
+                &self.definition.edges,
+                &self.definition.conditional_edges,
+                &NodeId::start(),
+                None,
+                &state_map,
+            )?;
+            let mut branch_writes = BTreeMap::new();
+            for route in routes {
+                append_route_writes(&mut branch_writes, route)?;
+            }
+            let branch_changed =
+                apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
+            let mut new_versions = changed;
+            new_versions.extend(branch_changed);
+            let updated = user_updated_channels(&new_versions);
+            let metadata = CheckpointMetadata::new()
+                .with_source(CheckpointSource::Input)
+                .with_step(-1);
+            let draft = CheckpointDraft {
+                channels: &channels,
+                channel_versions: &channel_versions,
+                versions_seen: &versions_seen,
+                metadata,
+                new_versions,
+                updated_channels: updated,
+            };
+            if let Some(stored) = self
+                .persist_checkpoint(&latest_config, current_checkpoint_id.as_deref(), draft)
+                .await?
+            {
+                current_checkpoint_id = stored.checkpoint_id.clone();
+                latest_config = stored;
+            }
+            step = 0;
+        }
+
+        let recursion_limit = config.recursion_limit.unwrap_or(DEFAULT_RECURSION_LIMIT);
+
+        loop {
+            if step >= recursion_limit {
+                return Err(GraphError::RecursionLimit {
+                    limit: recursion_limit,
+                });
+            }
+            let tasks = match resumed_tasks.take() {
+                Some(tasks) => tasks,
+                None => {
+                    let tasks = prepare_next_tasks(
+                        step,
+                        &self.definition.nodes,
+                        &channels,
+                        &channel_versions,
+                        &versions_seen,
+                        &pending_sends,
+                    )?;
+                    pending_sends.clear();
+                    tasks
+                }
+            };
+            if tasks.is_empty() {
+                break;
+            }
+
+            for task in &tasks {
+                versions_seen.insert(task.node.to_string(), channel_versions.clone());
+            }
+
+            let state_snapshot = Arc::new(collect_state_values(&channels)?);
+            let results = self
+                .execute_tasks(tasks, state_snapshot, &latest_config, step)
+                .await?;
+
+            let mut writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut interrupts = Vec::new();
+            let mut interrupted_nodes = BTreeSet::new();
+            for result in &results {
+                if !result.output.interrupts.is_empty() {
+                    interrupted_nodes.insert(result.task.node.clone());
+                    interrupts.extend(result.output.interrupts.iter().cloned());
+                }
+                let spec = self
+                    .definition
+                    .nodes
+                    .get(&result.task.node)
+                    .ok_or_else(|| GraphError::TaskNotFound(result.task.node.to_string()))?;
+                for (channel, value) in &result.output.updates {
+                    if is_internal_channel(channel) {
+                        return Err(GraphError::InvalidNodeReturnValue(format!(
+                            "node `{}` cannot write internal channel `{channel}`",
+                            spec.name
+                        )));
+                    }
+                    if !self.definition.channels.contains_key(channel) {
+                        return Err(GraphError::InvalidNodeReturnValue(format!(
+                            "node `{}` wrote unknown channel `{channel}`",
+                            spec.name
+                        )));
+                    }
+                    if !spec.writes.is_empty() && !spec.writes.contains(channel) {
+                        return Err(GraphError::InvalidNodeReturnValue(format!(
+                            "node `{}` wrote undeclared channel `{channel}`",
+                            spec.name
+                        )));
+                    }
+                    writes
+                        .entry(channel.clone())
+                        .or_default()
+                        .push(value.clone());
+                }
+            }
+
+            let changed = apply_writes(&mut channels, &writes, &mut channel_versions)?;
+            for (name, version) in &changed {
+                if let Some(node_name) = internal_node_name(name) {
+                    versions_seen
+                        .entry(node_name.to_owned())
+                        .or_default()
+                        .insert(name.clone(), *version);
+                }
+            }
+
+            let state_after = collect_state_values(&channels)?;
+            let mut branch_writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for result in &results {
+                if interrupted_nodes.contains(&result.task.node) {
+                    continue;
+                }
+                let routes = evaluate_edges(
+                    &self.definition.edges,
+                    &self.definition.conditional_edges,
+                    &result.task.node,
+                    Some(&result.output),
+                    &state_after,
+                )?;
+                for route in routes {
+                    if let Goto::Node(target) = &route
+                        && !target.is_end()
+                        && !target.is_start()
+                        && !self.definition.nodes.contains_key(target)
+                    {
+                        return Err(GraphError::InvalidGraph(format!(
+                            "route references unknown node `{target}`"
+                        )));
+                    }
+                    if let Goto::Send(send) = &route
+                        && !send.node.is_end()
+                        && !send.node.is_start()
+                        && !self.definition.nodes.contains_key(&send.node)
+                    {
+                        return Err(GraphError::InvalidGraph(format!(
+                            "route references unknown node `{}`",
+                            send.node
+                        )));
+                    }
+                    append_route_writes(&mut branch_writes, route)?;
+                }
+            }
+
+            let branch_changed =
+                apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
+            let mut new_versions = changed;
+            new_versions.extend(branch_changed);
+            let updated = user_updated_channels(&new_versions);
+
+            let mut metadata = CheckpointMetadata::new()
+                .with_source(CheckpointSource::Loop)
+                .with_step(i64::try_from(step).unwrap_or(i64::MAX));
+            let current_ext = if interrupts.is_empty() {
+                EngineExt::default()
+            } else {
+                EngineExt {
+                    interrupts: interrupts.clone(),
+                    interrupted_nodes: interrupted_nodes.into_iter().collect(),
+                }
+            };
+            if !current_ext.is_empty() {
+                metadata.extra.insert(
+                    ENGINE_EXT_KEY.to_owned(),
+                    serde_json::to_value(&current_ext)?,
+                );
+            }
+            let draft = CheckpointDraft {
+                channels: &channels,
+                channel_versions: &channel_versions,
+                versions_seen: &versions_seen,
+                metadata,
+                new_versions,
+                updated_channels: updated,
+            };
+            if let Some(stored) = self
+                .persist_checkpoint(&latest_config, current_checkpoint_id.as_deref(), draft)
+                .await?
+            {
+                current_checkpoint_id = stored.checkpoint_id.clone();
+                latest_config = stored;
+            }
+
+            if !interrupts.is_empty() {
+                return self.output_with_interrupts(&channels, &interrupts);
+            }
+            step += 1;
+        }
+
+        let values = collect_state_values(&channels)?;
+        Ok(Value::Object(values.into_iter().collect()))
+    }
+
+    /// Fetches the latest (or configured) state snapshot from the checkpointer.
+    pub async fn get_state(&self, config: &RunnableConfig) -> Result<StateSnapshot> {
+        let saver = self
+            .checkpointer
+            .as_ref()
+            .ok_or_else(|| GraphError::InvalidGraph("get_state requires a checkpointer".into()))?;
+        let Some(tuple) = saver.get_tuple(config).await? else {
+            return Ok(StateSnapshot {
+                values: Value::Object(serde_json::Map::new()),
+                next: Vec::new(),
+                config: config.clone(),
+                metadata: None,
+                created_at: None,
+                parent_config: None,
+                tasks: Vec::new(),
+                interrupts: Vec::new(),
+            });
+        };
+        self.snapshot_from_tuple(&tuple)
+    }
+
+    /// Lists historical state snapshots matching the config and list options.
+    pub async fn get_state_history(
+        &self,
+        config: &RunnableConfig,
+        opts: ListOpts,
+    ) -> Result<Vec<StateSnapshot>> {
+        let saver = self.checkpointer.as_ref().ok_or_else(|| {
+            GraphError::InvalidGraph("get_state_history requires a checkpointer".into())
+        })?;
+        let tuples = saver.list(config, opts).await?;
+        let mut snapshots = Vec::with_capacity(tuples.len());
+        for tuple in &tuples {
+            snapshots.push(self.snapshot_from_tuple(tuple)?);
+        }
+        Ok(snapshots)
+    }
+
+    /// Applies a manual state update as a new checkpoint.
+    pub async fn update_state(
+        &self,
+        config: &RunnableConfig,
+        values: Value,
+    ) -> Result<RunnableConfig> {
+        let saver = self.checkpointer.as_ref().ok_or_else(|| {
+            GraphError::InvalidGraph("update_state requires a checkpointer".into())
+        })?;
+        let tuple = saver.get_tuple(config).await?.ok_or_else(|| {
+            GraphError::TaskNotFound("checkpoint for the configured thread".into())
+        })?;
+        let mut restored = self.restore_state(&tuple)?;
+        let changed = apply_input_values(
+            &mut restored.channels,
+            &mut restored.channel_versions,
+            values,
+        )?;
+        let updated = user_updated_channels(&changed);
+        let metadata = CheckpointMetadata::new()
+            .with_source(CheckpointSource::Update)
+            .with_step(tuple.metadata.step.unwrap_or(-1));
+        let draft = CheckpointDraft {
+            channels: &restored.channels,
+            channel_versions: &restored.channel_versions,
+            versions_seen: &restored.versions_seen,
+            metadata,
+            new_versions: changed,
+            updated_channels: updated,
+        };
+        self.persist_checkpoint(config, Some(&tuple.checkpoint.id), draft)
+            .await?
+            .ok_or_else(|| GraphError::Internal("checkpointer disappeared".into()))
+    }
+
+    fn fresh_channels(&self) -> BTreeMap<String, ErasedChannel> {
+        let mut channels = BTreeMap::new();
+        for (name, factory) in &self.definition.channels {
+            channels.insert(name.clone(), factory());
+        }
+        for node in self.definition.nodes.keys() {
+            channels.insert(
+                branch_channel_name(node),
+                ErasedChannel::new(Topic::<Value>::new()),
+            );
+        }
+        channels
+    }
+
+    fn restore_channels(&self, checkpoint: &Checkpoint) -> Result<BTreeMap<String, ErasedChannel>> {
+        let mut channels = self.fresh_channels();
+        for (name, channel) in channels.iter_mut() {
+            if let Some(value) = checkpoint.channel_values.get(name) {
+                let restored = channel
+                    .restore(value.clone())
+                    .map_err(|error| error.into_graph_error(name.clone()))?;
+                *channel = restored;
+            }
+        }
+        Ok(channels)
+    }
+
+    fn restore_state(&self, tuple: &CheckpointTuple) -> Result<RestoredState> {
+        Ok(RestoredState {
+            channels: self.restore_channels(&tuple.checkpoint)?,
+            channel_versions: tuple.checkpoint.channel_versions.clone(),
+            versions_seen: tuple.checkpoint.versions_seen.clone(),
+            ext: EngineExt::from_metadata(&tuple.metadata)?,
+        })
+    }
+
+    fn checkpoint_values(
+        &self,
+        channels: &BTreeMap<String, ErasedChannel>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let mut values = BTreeMap::new();
+        for (name, channel) in channels {
+            let value = channel
+                .checkpoint()
+                .map_err(|error| error.into_graph_error(name.clone()))?;
+            values.insert(name.clone(), value);
+        }
+        Ok(values)
+    }
+
+    async fn persist_checkpoint(
+        &self,
+        base_config: &RunnableConfig,
+        parent_checkpoint_id: Option<&str>,
+        draft: CheckpointDraft<'_>,
+    ) -> Result<Option<RunnableConfig>> {
+        let Some(saver) = &self.checkpointer else {
+            return Ok(None);
+        };
+        let channel_values = self.checkpoint_values(draft.channels)?;
+        let mut checkpoint = Checkpoint::new(channel_values, draft.channel_versions.clone());
+        checkpoint.versions_seen = draft.versions_seen.clone();
+        checkpoint.updated_channels = draft.updated_channels;
+        let mut storage_config = base_config.clone();
+        storage_config.checkpoint_id = parent_checkpoint_id.map(str::to_owned);
+        let stored = saver
+            .put(
+                &storage_config,
+                checkpoint,
+                draft.metadata,
+                draft.new_versions,
+            )
+            .await?;
+        Ok(Some(stored))
+    }
+
+    fn prepare_resumed_tasks(
+        &self,
+        step: usize,
+        channels: &BTreeMap<String, ErasedChannel>,
+        interrupted_nodes: &[NodeId],
+    ) -> Result<Vec<crate::schedule::PreparedTask>> {
+        let mut nodes: BTreeSet<NodeId> = interrupted_nodes.iter().cloned().collect();
+        let mut tasks = Vec::new();
+        let mut counter = 0usize;
+        while let Some(node) = nodes.pop_first() {
+            let spec = self.definition.nodes.get(&node).ok_or_else(|| {
+                GraphError::InvalidGraph(format!(
+                    "interrupted node `{node}` is not defined in this engine"
+                ))
+            })?;
+            tasks.push(crate::schedule::PreparedTask {
+                id: format!("{step}:{node}:resume-{counter}"),
+                node,
+                input: project_state_input(spec, channels)?,
+                triggers: vec!["resume".to_owned()],
+                send_arg: None,
+                resumed: true,
+            });
+            counter += 1;
+        }
+        Ok(tasks)
+    }
+
+    async fn execute_tasks(
+        &self,
+        tasks: Vec<crate::schedule::PreparedTask>,
+        state: Arc<BTreeMap<String, Value>>,
+        config: &RunnableConfig,
+        step: usize,
+    ) -> Result<Vec<TaskResult>> {
+        let semaphore = Arc::new(Semaphore::new(self.definition.max_concurrency));
+        let mut join_set = JoinSet::new();
+        for task in tasks {
+            let spec = self
+                .definition
+                .nodes
+                .get(&task.node)
+                .cloned()
+                .ok_or_else(|| GraphError::TaskNotFound(task.node.to_string()))?;
+            let state = Arc::clone(&state);
+            let config = config.clone();
+            let semaphore = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| GraphError::Internal("concurrency semaphore closed".into()))?;
+                execute_task(task, spec, state, config, step).await
+            });
+        }
+
+        let mut results = Vec::new();
+        let mut first_error = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(result)) => results.push(result),
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    join_set.abort_all();
+                }
+                Err(join_error) => {
+                    if first_error.is_none() {
+                        first_error = Some(GraphError::Internal(format!(
+                            "task join error: {join_error}"
+                        )));
+                    }
+                    join_set.abort_all();
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        results.sort_by(|left, right| left.task.id.cmp(&right.task.id));
+        Ok(results)
+    }
+
+    fn output_with_interrupts(
+        &self,
+        channels: &BTreeMap<String, ErasedChannel>,
+        interrupts: &[Interrupt],
+    ) -> Result<Value> {
+        let values = collect_state_values(channels)?;
+        let mut object: serde_json::Map<String, Value> = values.into_iter().collect();
+        let encoded = interrupts
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        object.insert(INTERRUPT.to_owned(), Value::Array(encoded));
+        Ok(Value::Object(object))
+    }
+
+    fn snapshot_from_tuple(&self, tuple: &CheckpointTuple) -> Result<StateSnapshot> {
+        let restored = self.restore_state(tuple)?;
+        let values = collect_state_values(&restored.channels)?;
+        let mut next = Vec::new();
+        let mut task_snapshots = Vec::new();
+        if !restored.ext.interrupted_nodes.is_empty() {
+            let nodes: BTreeSet<NodeId> = restored.ext.interrupted_nodes.iter().cloned().collect();
+            for node in nodes {
+                next.push(node.clone());
+                task_snapshots.push(TaskSnapshot {
+                    id: format!("resume:{node}"),
+                    name: node,
+                    path: Vec::new(),
+                    error: None,
+                    interrupts: restored.ext.interrupts.clone(),
+                    state: None,
+                    result: None,
+                });
+            }
+        } else {
+            let tasks = prepare_next_tasks(
+                0,
+                &self.definition.nodes,
+                &restored.channels,
+                &restored.channel_versions,
+                &restored.versions_seen,
+                &tuple.checkpoint.pending_sends,
+            )?;
+            let mut seen_nodes = BTreeSet::new();
+            for task in tasks {
+                if seen_nodes.insert(task.node.clone()) {
+                    next.push(task.node.clone());
+                }
+                task_snapshots.push(TaskSnapshot {
+                    id: task.id,
+                    name: task.node,
+                    path: Vec::new(),
+                    error: None,
+                    interrupts: Vec::new(),
+                    state: Some(task.input),
+                    result: None,
+                });
+            }
+        }
+        Ok(StateSnapshot {
+            values: Value::Object(values.into_iter().collect()),
+            next,
+            config: tuple.config.clone(),
+            metadata: Some(serde_json::to_value(&tuple.metadata)?),
+            created_at: Some(tuple.checkpoint.ts.clone()),
+            parent_config: tuple.parent_config.clone(),
+            tasks: task_snapshots,
+            interrupts: restored.ext.interrupts,
+        })
+    }
+}
+
+fn user_updated_channels(changes: &ChannelVersions) -> Option<Vec<String>> {
+    let channels: Vec<String> = changes
+        .keys()
+        .filter(|name| !is_internal_channel(name))
+        .cloned()
+        .collect();
+    if channels.is_empty() {
+        None
+    } else {
+        Some(channels)
+    }
+}
+
+async fn execute_task(
+    task: crate::schedule::PreparedTask,
+    spec: NodeSpec,
+    state: Arc<BTreeMap<String, Value>>,
+    config: RunnableConfig,
+    step: usize,
+) -> Result<TaskResult> {
+    let max_attempts = spec
+        .retry
+        .as_ref()
+        .map(|policy| policy.max_attempts)
+        .unwrap_or(1)
+        .max(1);
+    let mut attempt = 1u32;
+    loop {
+        let heartbeat = Heartbeat::new();
+        let ctx = NodeContext {
+            node: task.node.clone(),
+            step,
+            attempt,
+            config: config.clone(),
+            state: Arc::clone(&state),
+            send_arg: task.send_arg.clone(),
+            resumed: task.resumed,
+            heartbeat: heartbeat.clone(),
+        };
+        let call = spec.runnable.call(&ctx, task.input.clone());
+        let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;
+        match outcome {
+            Ok(Ok(output)) => return Ok(TaskResult { task, output }),
+            Ok(Err(NodeError::Interrupted(interrupt))) => {
+                return Ok(TaskResult {
+                    task,
+                    output: NodeOutput::new().with_interrupt(interrupt),
+                });
+            }
+            Ok(Err(NodeError::Failed(message))) => {
+                if attempt >= max_attempts {
+                    return Err(GraphError::Internal(format!(
+                        "node `{}` failed after {attempt} attempt(s): {message}",
+                        spec.name
+                    )));
+                }
+            }
+            Err(timeout_error) => {
+                if attempt >= max_attempts {
+                    return Err(timeout_error);
+                }
+            }
+        }
+        if let Some(policy) = spec.retry.as_ref() {
+            let delay = retry_delay(policy, attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        attempt += 1;
+    }
+}
+
+async fn call_with_timeout<F>(
+    node: &NodeId,
+    policy: Option<&TimeoutPolicy>,
+    heartbeat: &Heartbeat,
+    future: F,
+) -> Result<NodeResult<NodeOutput>>
+where
+    F: Future<Output = NodeResult<NodeOutput>>,
+{
+    let (run_limit, idle_limit) = match policy {
+        Some(policy) => (
+            policy.run_timeout.map(Duration::from_secs_f64),
+            policy.idle_timeout.map(Duration::from_secs_f64),
+        ),
+        None => (None, None),
+    };
+    if run_limit.is_none() && idle_limit.is_none() {
+        return Ok(future.await);
+    }
+    let started = tokio::time::Instant::now();
+    tokio::pin!(future);
+    let run_future = async {
+        match run_limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(run_future);
+    let idle_future = async {
+        match idle_limit {
+            Some(limit) => loop {
+                let sleep = tokio::time::sleep(limit);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    () = &mut sleep => break,
+                    _ = heartbeat.notified() => {}
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(idle_future);
+    tokio::select! {
+        result = &mut future => Ok(result),
+        () = &mut run_future => Err(GraphError::NodeTimeout {
+            node: node.to_string(),
+            kind: TimeoutKind::Run,
+            elapsed_ms: elapsed_ms(started),
+        }),
+        () = &mut idle_future => Err(GraphError::NodeTimeout {
+            node: node.to_string(),
+            kind: TimeoutKind::Idle,
+            elapsed_ms: elapsed_ms(started),
+        }),
+    }
+}
+
+fn elapsed_ms(started: tokio::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn retry_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
+    let base = policy.delay(attempt);
+    if !policy.jitter {
+        return base;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let fraction = f64::from(nanos % 1_000) / 1_000.0;
+    Duration::from_secs_f64(base.as_secs_f64() * (0.5 + fraction))
+}
