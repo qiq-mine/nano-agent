@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use nano_agent_stream::StreamWriter;
 use nano_agent_types::{NodeId, RunnableConfig};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -39,6 +40,7 @@ pub struct NodeContext {
     pub(crate) state: Arc<BTreeMap<String, Value>>,
     pub(crate) send_arg: Option<Value>,
     pub(crate) resumed: bool,
+    pub(crate) writer: StreamWriter,
     pub(crate) heartbeat: Heartbeat,
 }
 
@@ -83,6 +85,14 @@ impl NodeContext {
     /// node after resuming from a checkpoint.
     pub const fn resumed(&self) -> bool {
         self.resumed
+    }
+
+    /// Returns the stream writer scoped to this node execution.
+    ///
+    /// Writes made with [`StreamWriter::send`] are emitted in `custom` mode
+    /// when enabled for the run.
+    pub fn writer(&self) -> &StreamWriter {
+        &self.writer
     }
 
     /// Signals liveness so that an idle timeout can be refreshed.

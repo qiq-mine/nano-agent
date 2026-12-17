@@ -37,6 +37,9 @@ dependencies = [
  "nano-agent-store",
  "nano-agent-stream",
  "nano-agent-types",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -75,6 +78,7 @@ dependencies = [
  "async-trait",
  "nano-agent-channels",
  "nano-agent-checkpoint",
+ "nano-agent-stream",
  "nano-agent-types",
  "serde",
  "serde_json",
@@ -88,6 +92,7 @@ dependencies = [
  "nano-agent-channels",
  "nano-agent-checkpoint",
  "nano-agent-engine",
+ "nano-agent-stream",
  "nano-agent-types",
  "serde",
  "serde_json",
@@ -106,6 +111,8 @@ name = "nano-agent-stream"
 version = "0.1.0"
 dependencies = [
  "nano-agent-types",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
