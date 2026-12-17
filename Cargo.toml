@@ -24,3 +24,6 @@ nano-agent-graph = { path = "crates/nano-agent-graph" }
 nano-agent-stream = { path = "crates/nano-agent-stream" }
 nano-agent-store = { path = "crates/nano-agent-store" }
 nano-agent-cache = { path = "crates/nano-agent-cache" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
