@@ -1,4 +1,13 @@
 //! Core error and shared value types of the graph orchestration engine.
+//!
+//! ```
+//! use nano_agent_types::{Command, NodeId, Send};
+//! use serde_json::json;
+//!
+//! let command = Command::update(json!({ "status": "ready" }))
+//!     .goto(Send::new(NodeId::new("worker"), json!({ "item": 1 })));
+//! assert_eq!(command.goto.len(), 1);
+//! ```
 
 pub mod command;
 pub mod config;
