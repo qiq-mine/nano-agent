@@ -3,11 +3,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nano_agent_stream::StreamWriter;
-use nano_agent_types::{NodeId, RunnableConfig};
+use nano_agent_types::{Interrupt, NodeId, RunnableConfig};
 use serde_json::Value;
 use tokio::sync::Notify;
+
+use crate::node::{NodeError, NodeResult};
 
 #[derive(Clone)]
 pub(crate) struct Heartbeat {
@@ -42,6 +45,9 @@ pub struct NodeContext {
     pub(crate) resumed: bool,
     pub(crate) writer: StreamWriter,
     pub(crate) heartbeat: Heartbeat,
+    pub(crate) resume_values: Arc<Vec<Value>>,
+    pub(crate) interrupt_calls: Arc<AtomicUsize>,
+    pub(crate) interrupt_prefix: String,
 }
 
 impl NodeContext {
@@ -85,6 +91,29 @@ impl NodeContext {
     /// node after resuming from a checkpoint.
     pub const fn resumed(&self) -> bool {
         self.resumed
+    }
+
+    /// Returns the resume values delivered to the current node execution.
+    pub fn resume_values(&self) -> &[Value] {
+        &self.resume_values
+    }
+
+    /// Raises an interrupt for human or external input.
+    ///
+    /// On the first execution with no matching resume value, this returns
+    /// [`NodeError::Interrupted`] carrying `value` as the interrupt payload.
+    /// When the node is re-executed with `nano_agent_types::Command::resume`,
+    /// the matching answer is returned as `Ok` so the node can continue.
+    /// Interrupt identifiers are assigned deterministically from the node,
+    /// super-step, and call order within the node.
+    pub fn interrupt(&self, value: impl Into<Value>) -> NodeResult<Value> {
+        let call = self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(answer) = self.resume_values.get(call) {
+            return Ok(answer.clone());
+        }
+        let interrupt =
+            Interrupt::new(value.into()).with_id(format!("{}:{call}", self.interrupt_prefix));
+        Err(NodeError::Interrupted(interrupt))
     }
 
     /// Returns the stream writer scoped to this node execution.
