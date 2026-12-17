@@ -44,6 +44,8 @@ pub enum ErrorCode {
     InvalidUpdate,
     /// An invalid graph definition or graph operation was requested.
     InvalidGraph,
+    /// A policy value failed validation.
+    InvalidPolicy,
     /// A referenced task could not be found.
     TaskNotFound,
     /// A graph interrupt was raised while running a nested graph.
@@ -71,6 +73,7 @@ impl ErrorCode {
             Self::Serialization => "SERIALIZATION",
             Self::InvalidUpdate => "INVALID_UPDATE",
             Self::InvalidGraph => "INVALID_GRAPH",
+            Self::InvalidPolicy => "INVALID_POLICY",
             Self::TaskNotFound => "TASK_NOT_FOUND",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
             Self::ParentCommand => "PARENT_COMMAND",
@@ -108,6 +111,7 @@ impl FromStr for ErrorCode {
             "SERIALIZATION" => Self::Serialization,
             "INVALID_UPDATE" => Self::InvalidUpdate,
             "INVALID_GRAPH" => Self::InvalidGraph,
+            "INVALID_POLICY" => Self::InvalidPolicy,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
             "PARENT_COMMAND" => Self::ParentCommand,
@@ -204,6 +208,9 @@ pub enum GraphError {
     /// An invalid graph definition or graph operation was requested.
     #[error("invalid graph: {0}")]
     InvalidGraph(String),
+    /// A policy value failed validation.
+    #[error("invalid policy: {0}")]
+    InvalidPolicy(String),
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
@@ -235,6 +242,7 @@ impl GraphError {
             Self::Serialization(_) => ErrorCode::Serialization,
             Self::InvalidUpdate(_) => ErrorCode::InvalidUpdate,
             Self::InvalidGraph(_) => ErrorCode::InvalidGraph,
+            Self::InvalidPolicy(_) => ErrorCode::InvalidPolicy,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
             Self::Interrupt => ErrorCode::GraphInterrupt,
             Self::ParentCommand => ErrorCode::ParentCommand,
@@ -276,6 +284,7 @@ mod tests {
             GraphError::Serialization("unexpected token".into()),
             GraphError::InvalidUpdate("unknown channel".into()),
             GraphError::InvalidGraph("edge references missing node".into()),
+            GraphError::InvalidPolicy("max_attempts must be at least 1".into()),
             GraphError::TaskNotFound("task-1".into()),
             GraphError::Interrupt,
             GraphError::ParentCommand,
