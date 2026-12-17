@@ -5,11 +5,13 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use nano_agent_cache::Cache;
 use nano_agent_checkpoint::{CheckpointSaver, ListOpts};
 use nano_agent_engine::{
     Engine, GraphInput, NodeContext, NodeError, NodeOutput, NodeResult, NodeSpec,
     is_internal_channel,
 };
+use nano_agent_store::Store;
 use nano_agent_stream::{StreamHandle, StreamModes};
 use nano_agent_types::constants::{END, INTERRUPT, START, is_reserved_node_name};
 use nano_agent_types::{Goto, GraphError, NodeId, Result, RunnableConfig, StateSnapshot};
@@ -31,6 +33,10 @@ pub struct CompileOptions {
     pub interrupt_before: Vec<NodeId>,
     /// Nodes that pause execution after finishing.
     pub interrupt_after: Vec<NodeId>,
+    /// Optional cross-thread store exposed to nodes.
+    pub store: Option<Arc<dyn Store>>,
+    /// Optional result cache consulted by nodes with a cache policy.
+    pub cache: Option<Arc<dyn Cache>>,
 }
 
 impl CompileOptions {
@@ -70,6 +76,18 @@ impl CompileOptions {
         self.interrupt_after = nodes.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Attaches a cross-thread store exposed to nodes through the node context.
+    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Attaches a result cache consulted by nodes with a cache policy.
+    pub fn with_cache(mut self, cache: Arc<dyn Cache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
 }
 
 impl fmt::Debug for CompileOptions {
@@ -79,6 +97,8 @@ impl fmt::Debug for CompileOptions {
             .field("max_concurrency", &self.max_concurrency)
             .field("interrupt_before", &self.interrupt_before)
             .field("interrupt_after", &self.interrupt_after)
+            .field("has_store", &self.store.is_some())
+            .field("has_cache", &self.cache.is_some())
             .finish()
     }
 }
@@ -374,6 +394,12 @@ where
         }
         if !options.interrupt_after.is_empty() {
             builder = builder.with_interrupt_after(options.interrupt_after);
+        }
+        if let Some(store) = options.store {
+            builder = builder.with_store(store);
+        }
+        if let Some(cache) = options.cache {
+            builder = builder.with_cache(cache);
         }
         if let Some(checkpointer) = options.checkpointer {
             builder = builder.with_checkpointer(checkpointer);

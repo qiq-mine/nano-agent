@@ -5,7 +5,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_agent_types::{Goto, Interrupt, NodeId, RetryPolicy, Send as SendMessage, TimeoutPolicy};
+use nano_agent_types::{
+    CachePolicy, Goto, Interrupt, NodeId, RetryPolicy, Send as SendMessage, TimeoutPolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -178,6 +180,8 @@ pub struct NodeSpec {
     pub retry: Option<RetryPolicy>,
     /// Timeout policy applied to individual node attempts.
     pub timeout: Option<TimeoutPolicy>,
+    /// Result cache policy; enables node output reuse when a cache is attached.
+    pub cache: Option<CachePolicy>,
 }
 
 impl NodeSpec {
@@ -207,6 +211,7 @@ impl NodeSpec {
             runnable,
             retry: None,
             timeout: None,
+            cache: None,
         }
     }
 
@@ -251,6 +256,12 @@ impl NodeSpec {
         self.timeout = Some(policy);
         self
     }
+
+    /// Attaches a result cache policy.
+    pub fn with_cache(mut self, policy: CachePolicy) -> Self {
+        self.cache = Some(policy);
+        self
+    }
 }
 
 impl fmt::Debug for NodeSpec {
@@ -262,6 +273,7 @@ impl fmt::Debug for NodeSpec {
             .field("writes", &self.writes)
             .field("retry", &self.retry)
             .field("timeout", &self.timeout)
+            .field("cache", &self.cache)
             .finish_non_exhaustive()
     }
 }
@@ -276,6 +288,7 @@ impl Clone for NodeSpec {
             runnable: Arc::clone(&self.runnable),
             retry: self.retry.clone(),
             timeout: self.timeout.clone(),
+            cache: self.cache.clone(),
         }
     }
 }

@@ -7,19 +7,21 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use nano_agent_cache::{Cache, hash_key};
 use nano_agent_channels::{ErasedChannel, Topic};
 use nano_agent_checkpoint::{
     ChannelVersions, Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointSource,
     CheckpointTuple, ListOpts, now_iso8601,
 };
+use nano_agent_store::Store;
 use nano_agent_stream::{
     CheckpointPayload, DebugEvent, DebugEventKind, StreamHandle, StreamMode, StreamModes,
     StreamWriter, TaskPayload, TaskResultPayload, stream_channel,
 };
 use nano_agent_types::constants::{INTERRUPT, is_reserved_node_name};
 use nano_agent_types::{
-    Command, Goto, GraphError, GraphTarget, Interrupt, NodeId, Result, Resume, RetryPolicy,
-    RunnableConfig, StateSnapshot, TaskSnapshot, TimeoutKind, TimeoutPolicy,
+    CachePolicy, Command, Goto, GraphError, GraphTarget, Interrupt, NodeId, Result, Resume,
+    RetryPolicy, RunnableConfig, StateSnapshot, TaskSnapshot, TimeoutKind, TimeoutPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,6 +91,8 @@ pub struct EngineBuilder {
     interrupt_before: BTreeSet<NodeId>,
     interrupt_after: BTreeSet<NodeId>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
+    store: Option<Arc<dyn Store>>,
+    cache: Option<Arc<dyn Cache>>,
     max_concurrency: usize,
 }
 
@@ -103,6 +107,8 @@ impl EngineBuilder {
             interrupt_before: BTreeSet::new(),
             interrupt_after: BTreeSet::new(),
             checkpointer: None,
+            store: None,
+            cache: None,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
     }
@@ -160,6 +166,20 @@ impl EngineBuilder {
     /// Attaches a checkpoint saver.
     pub fn with_checkpointer(mut self, checkpointer: Arc<dyn CheckpointSaver>) -> Self {
         self.checkpointer = Some(checkpointer);
+        self
+    }
+
+    /// Attaches a cross-thread store exposed to nodes through
+    /// [`NodeContext::store`].
+    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Attaches a result cache consulted by nodes configured with a cache
+    /// policy.
+    pub fn with_cache(mut self, cache: Arc<dyn Cache>) -> Self {
+        self.cache = Some(cache);
         self
     }
 
@@ -269,6 +289,8 @@ impl EngineBuilder {
                 max_concurrency: self.max_concurrency,
             }),
             checkpointer: self.checkpointer,
+            store: self.store,
+            cache: self.cache,
         })
     }
 }
@@ -412,11 +434,28 @@ struct TaskResult {
     output: NodeOutput,
 }
 
+struct TaskResources {
+    config: RunnableConfig,
+    step: usize,
+    writer: StreamWriter,
+    cache: Option<Arc<dyn Cache>>,
+    store: Option<Arc<dyn Store>>,
+}
+
+struct CachePlan {
+    policy: CachePolicy,
+    cache: Arc<dyn Cache>,
+    namespace: Vec<String>,
+    key: String,
+}
+
 /// Super-step graph execution engine.
 #[derive(Clone)]
 pub struct Engine {
     definition: Arc<EngineDefinition>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
+    store: Option<Arc<dyn Store>>,
+    cache: Option<Arc<dyn Cache>>,
 }
 
 impl fmt::Debug for Engine {
@@ -424,6 +463,8 @@ impl fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("nodes", &self.definition.nodes.keys().collect::<Vec<_>>())
             .field("has_checkpointer", &self.checkpointer.is_some())
+            .field("has_store", &self.store.is_some())
+            .field("has_cache", &self.cache.is_some())
             .field("max_concurrency", &self.definition.max_concurrency)
             .finish()
     }
@@ -1210,15 +1251,17 @@ impl Engine {
             let task_node = task.node.clone();
             let resume_values = resume_history.get(&task.node).cloned().unwrap_or_default();
             let state = Arc::clone(&state);
-            let config = config.clone();
             let semaphore = Arc::clone(&semaphore);
-            let task_writer = writer.clone();
+            let resources = TaskResources {
+                config: config.clone(),
+                step,
+                writer: writer.clone(),
+                cache: self.cache.clone(),
+                store: self.store.clone(),
+            };
             join_set.spawn(async move {
                 let outcome = match semaphore.acquire_owned().await {
-                    Ok(_permit) => {
-                        execute_task(task, spec, state, config, step, task_writer, resume_values)
-                            .await
-                    }
+                    Ok(_permit) => execute_task(task, spec, state, resume_values, resources).await,
                     Err(_) => Err(GraphError::Internal("concurrency semaphore closed".into())),
                 };
                 (task_id, task_node, outcome)
@@ -1561,11 +1604,41 @@ async fn execute_task(
     task: crate::schedule::PreparedTask,
     spec: NodeSpec,
     state: Arc<BTreeMap<String, Value>>,
-    config: RunnableConfig,
-    step: usize,
-    writer: StreamWriter,
     resume_values: Vec<Value>,
+    resources: TaskResources,
 ) -> Result<TaskResult> {
+    let TaskResources {
+        config,
+        step,
+        writer,
+        cache,
+        store,
+    } = resources;
+    let cache_plan = if !task.resumed && resume_values.is_empty() {
+        match (spec.cache.as_ref(), cache.as_ref()) {
+            (Some(policy), Some(cache)) => {
+                let namespace = vec![spec.name.to_string()];
+                let key = hash_key(&serde_json::json!({
+                    "node": spec.name.as_str(),
+                    "input": &task.input,
+                    "send_arg": &task.send_arg,
+                }))?;
+                if let Some(value) = cache.get(&namespace, &key).await? {
+                    let output: NodeOutput = serde_json::from_value(value)?;
+                    return Ok(TaskResult { task, output });
+                }
+                Some(CachePlan {
+                    policy: policy.clone(),
+                    cache: Arc::clone(cache),
+                    namespace,
+                    key,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let max_attempts = spec
         .retry
         .as_ref()
@@ -1588,11 +1661,23 @@ async fn execute_task(
             resume_values: Arc::new(resume_values.clone()),
             interrupt_calls: Arc::new(AtomicUsize::new(0)),
             interrupt_prefix: format!("{}:{step}", task.node),
+            store: store.clone(),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());
         let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;
         match outcome {
-            Ok(Ok(output)) => return Ok(TaskResult { task, output }),
+            Ok(Ok(output)) => {
+                if output.interrupts.is_empty()
+                    && let Some(plan) = &cache_plan
+                {
+                    let value = serde_json::to_value(&output)?;
+                    let ttl = plan.policy.ttl.map(Duration::from_secs);
+                    plan.cache
+                        .put(&plan.namespace, &plan.key, value, ttl)
+                        .await?;
+                }
+                return Ok(TaskResult { task, output });
+            }
             Ok(Err(NodeError::Interrupted(interrupt))) => {
                 return Ok(TaskResult {
                     task,
