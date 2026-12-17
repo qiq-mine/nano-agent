@@ -7,8 +7,14 @@ repository.workspace = true
 
 [dependencies]
 nano-agent-channels.workspace = true
+nano-agent-checkpoint.workspace = true
 nano-agent-engine.workspace = true
 nano-agent-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true
