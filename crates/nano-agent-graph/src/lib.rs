@@ -157,10 +157,12 @@
 //! assert_eq!(output["log"], json!(["alpha", "beta", "join"]));
 //! ```
 
+pub mod functional;
 pub mod next;
 pub mod schema;
 pub mod state_graph;
 
+pub use functional::{EntryContext, Entrypoint};
 pub use next::Next;
 pub use schema::{GraphState, StateSchema};
 pub use state_graph::{CompileOptions, CompiledGraph, StateGraph};
