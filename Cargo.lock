@@ -72,9 +72,13 @@ dependencies = [
 name = "nano-agent-engine"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "nano-agent-channels",
  "nano-agent-checkpoint",
  "nano-agent-types",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
