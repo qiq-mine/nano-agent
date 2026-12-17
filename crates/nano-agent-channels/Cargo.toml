@@ -1,0 +1,12 @@
+[package]
+name = "nano-agent-channels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+nano-agent-types.workspace = true
+
+[lints]
+workspace = true
