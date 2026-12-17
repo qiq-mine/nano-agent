@@ -1,0 +1,14 @@
+[package]
+name = "nano-agent-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+nano-agent-channels.workspace = true
+nano-agent-checkpoint.workspace = true
+nano-agent-types.workspace = true
+
+[lints]
+workspace = true
