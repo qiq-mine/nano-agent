@@ -1,0 +1,29 @@
+{
+  "v": 1,
+  "id": "0000000000000001",
+  "ts": "2026-01-02T03:04:05.000006Z",
+  "channel_values": {
+    "messages": ["hello", "world"],
+    "status": {
+      "phase": "running"
+    }
+  },
+  "channel_versions": {
+    "messages": 2,
+    "status": 1
+  },
+  "versions_seen": {
+    "alpha": {
+      "messages": 1
+    }
+  },
+  "pending_sends": [
+    {
+      "node": "worker",
+      "arg": {
+        "item": 7
+      }
+    }
+  ],
+  "updated_channels": ["messages", "status"]
+}
