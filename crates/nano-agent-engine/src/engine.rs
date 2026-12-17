@@ -9,7 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nano_agent_channels::{ErasedChannel, Topic};
 use nano_agent_checkpoint::{
     ChannelVersions, Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointSource,
-    CheckpointTuple, ListOpts,
+    CheckpointTuple, ListOpts, now_iso8601,
+};
+use nano_agent_stream::{
+    CheckpointPayload, DebugEvent, DebugEventKind, StreamHandle, StreamMode, StreamModes,
+    StreamWriter, TaskPayload, TaskResultPayload, stream_channel,
 };
 use nano_agent_types::constants::{INTERRUPT, is_reserved_node_name};
 use nano_agent_types::{
@@ -322,6 +326,37 @@ impl Engine {
     /// When a run pauses on node interrupts, the returned object includes the
     /// pending interrupt list under `__interrupt__`.
     pub async fn invoke(&self, input: Value, config: &RunnableConfig) -> Result<Value> {
+        let writer = StreamWriter::noop();
+        self.run(input, config, &writer).await
+    }
+
+    /// Streams events for a graph run while executing it in the background.
+    ///
+    /// Events are filtered by `modes`. The returned handle yields
+    /// [`nano_agent_types::StreamPart`] values and resolves its final state
+    /// through [`StreamHandle::collect`] or [`StreamHandle::finish`].
+    pub async fn stream(
+        &self,
+        input: Value,
+        config: &RunnableConfig,
+        modes: impl Into<StreamModes>,
+    ) -> Result<StreamHandle> {
+        let (writer, receiver) = stream_channel(modes);
+        let engine = self.clone();
+        let config = config.clone();
+        let task_writer = writer.clone();
+        drop(writer);
+        let completion =
+            tokio::spawn(async move { engine.run(input, &config, &task_writer).await });
+        Ok(StreamHandle::new(receiver, completion))
+    }
+
+    async fn run(
+        &self,
+        input: Value,
+        config: &RunnableConfig,
+        writer: &StreamWriter,
+    ) -> Result<Value> {
         let loaded = match &self.checkpointer {
             Some(saver) => saver.get_tuple(config).await?,
             None => None,
@@ -414,6 +449,19 @@ impl Engine {
             let metadata = CheckpointMetadata::new()
                 .with_source(CheckpointSource::Input)
                 .with_step(-1);
+            let metadata_value = serde_json::to_value(&metadata)?;
+            let initial_values = Value::Object(state_map.into_iter().collect());
+            let (next, task_snapshots) = self.next_snapshot(
+                0,
+                &channels,
+                &channel_versions,
+                &versions_seen,
+                &[],
+                &BTreeSet::new(),
+            )?;
+            let parent_config = current_checkpoint_id
+                .as_ref()
+                .map(|_| latest_config.clone());
             let draft = CheckpointDraft {
                 channels: &channels,
                 channel_versions: &channel_versions,
@@ -426,9 +474,19 @@ impl Engine {
                 .persist_checkpoint(&latest_config, current_checkpoint_id.as_deref(), draft)
                 .await?
             {
+                let payload = CheckpointPayload {
+                    config: Some(stored.clone()),
+                    metadata: metadata_value,
+                    values: initial_values.clone(),
+                    next,
+                    parent_config,
+                    tasks: task_snapshots,
+                };
+                emit_checkpoint(writer, payload, 0);
                 current_checkpoint_id = stored.checkpoint_id.clone();
                 latest_config = stored;
             }
+            writer.send_values(initial_values, Vec::new());
             step = 0;
         }
 
@@ -465,7 +523,7 @@ impl Engine {
 
             let state_snapshot = Arc::new(collect_state_values(&channels)?);
             let results = self
-                .execute_tasks(tasks, state_snapshot, &latest_config, step)
+                .execute_tasks(tasks, state_snapshot, &latest_config, step, writer)
                 .await?;
 
             let mut writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -560,6 +618,27 @@ impl Engine {
             new_versions.extend(branch_changed);
             let updated = user_updated_channels(&new_versions);
 
+            for result in &results {
+                if result.output.updates.is_empty() {
+                    continue;
+                }
+                let data = BTreeMap::from([(
+                    result.task.node.to_string(),
+                    Value::Object(result.output.updates.clone().into_iter().collect()),
+                )]);
+                writer.send_updates(data);
+            }
+
+            let state_value = Value::Object(state_after.into_iter().collect());
+            let (next, task_snapshots) = self.next_snapshot(
+                step.saturating_add(1),
+                &channels,
+                &channel_versions,
+                &versions_seen,
+                &interrupts,
+                &interrupted_nodes,
+            )?;
+
             let mut metadata = CheckpointMetadata::new()
                 .with_source(CheckpointSource::Loop)
                 .with_step(i64::try_from(step).unwrap_or(i64::MAX));
@@ -577,6 +656,10 @@ impl Engine {
                     serde_json::to_value(&current_ext)?,
                 );
             }
+            let metadata_value = serde_json::to_value(&metadata)?;
+            let parent_config = current_checkpoint_id
+                .as_ref()
+                .map(|_| latest_config.clone());
             let draft = CheckpointDraft {
                 channels: &channels,
                 channel_versions: &channel_versions,
@@ -589,9 +672,20 @@ impl Engine {
                 .persist_checkpoint(&latest_config, current_checkpoint_id.as_deref(), draft)
                 .await?
             {
+                let payload = CheckpointPayload {
+                    config: Some(stored.clone()),
+                    metadata: metadata_value,
+                    values: state_value.clone(),
+                    next,
+                    parent_config,
+                    tasks: task_snapshots,
+                };
+                emit_checkpoint(writer, payload, step);
                 current_checkpoint_id = stored.checkpoint_id.clone();
                 latest_config = stored;
             }
+
+            writer.send_values(state_value, interrupts.clone());
 
             if !interrupts.is_empty() {
                 return self.output_with_interrupts(&channels, &interrupts);
@@ -782,11 +876,13 @@ impl Engine {
 
     async fn execute_tasks(
         &self,
-        tasks: Vec<crate::schedule::PreparedTask>,
+        mut tasks: Vec<crate::schedule::PreparedTask>,
         state: Arc<BTreeMap<String, Value>>,
         config: &RunnableConfig,
         step: usize,
+        writer: &StreamWriter,
     ) -> Result<Vec<TaskResult>> {
+        tasks.sort_by(|left, right| left.id.cmp(&right.id));
         let semaphore = Arc::new(Semaphore::new(self.definition.max_concurrency));
         let mut join_set = JoinSet::new();
         for task in tasks {
@@ -796,28 +892,43 @@ impl Engine {
                 .get(&task.node)
                 .cloned()
                 .ok_or_else(|| GraphError::TaskNotFound(task.node.to_string()))?;
+            emit_task_started(
+                writer,
+                step,
+                TaskPayload {
+                    id: task.id.clone(),
+                    name: task.node.clone(),
+                    input: task.input.clone(),
+                    triggers: task.triggers.clone(),
+                },
+            );
+            let task_id = task.id.clone();
+            let task_node = task.node.clone();
             let state = Arc::clone(&state);
             let config = config.clone();
             let semaphore = Arc::clone(&semaphore);
+            let task_writer = writer.clone();
             join_set.spawn(async move {
-                let _permit = semaphore
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| GraphError::Internal("concurrency semaphore closed".into()))?;
-                execute_task(task, spec, state, config, step).await
+                let outcome = match semaphore.acquire_owned().await {
+                    Ok(_permit) => execute_task(task, spec, state, config, step, task_writer).await,
+                    Err(_) => Err(GraphError::Internal("concurrency semaphore closed".into())),
+                };
+                (task_id, task_node, outcome)
             });
         }
 
-        let mut results = Vec::new();
+        let mut outcomes = Vec::new();
         let mut first_error = None;
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok(Ok(result)) => results.push(result),
-                Ok(Err(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                Ok((id, node, result)) => {
+                    if let Err(error) = &result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error.clone());
+                        join_set.abort_all();
                     }
-                    join_set.abort_all();
+                    outcomes.push((id, node, result));
                 }
                 Err(join_error) => {
                     if first_error.is_none() {
@@ -829,10 +940,43 @@ impl Engine {
                 }
             }
         }
+
+        outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut results = Vec::new();
+        for (id, node, outcome) in outcomes {
+            match outcome {
+                Ok(result) => {
+                    emit_task_finished(
+                        writer,
+                        step,
+                        TaskResultPayload {
+                            id,
+                            name: node,
+                            error: None,
+                            interrupts: result.output.interrupts.clone(),
+                            result: result.output.updates.clone(),
+                        },
+                    );
+                    results.push(result);
+                }
+                Err(error) => {
+                    emit_task_finished(
+                        writer,
+                        step,
+                        TaskResultPayload {
+                            id,
+                            name: node,
+                            error: Some(error.to_string()),
+                            interrupts: Vec::new(),
+                            result: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
-        results.sort_by(|left, right| left.task.id.cmp(&right.task.id));
         Ok(results)
     }
 
@@ -849,6 +993,58 @@ impl Engine {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         object.insert(INTERRUPT.to_owned(), Value::Array(encoded));
         Ok(Value::Object(object))
+    }
+
+    fn next_snapshot(
+        &self,
+        step: usize,
+        channels: &BTreeMap<String, ErasedChannel>,
+        channel_versions: &ChannelVersions,
+        versions_seen: &BTreeMap<String, ChannelVersions>,
+        interrupts: &[Interrupt],
+        interrupted_nodes: &BTreeSet<NodeId>,
+    ) -> Result<(Vec<NodeId>, Vec<TaskSnapshot>)> {
+        if !interrupts.is_empty() && !interrupted_nodes.is_empty() {
+            let mut next = Vec::new();
+            let mut tasks = Vec::new();
+            for node in interrupted_nodes {
+                next.push(node.clone());
+                tasks.push(TaskSnapshot {
+                    id: format!("resume:{node}"),
+                    name: node.clone(),
+                    path: Vec::new(),
+                    error: None,
+                    interrupts: interrupts.to_vec(),
+                    state: None,
+                    result: None,
+                });
+            }
+            return Ok((next, tasks));
+        }
+
+        let prepared = prepare_next_tasks(
+            step,
+            &self.definition.nodes,
+            channels,
+            channel_versions,
+            versions_seen,
+            &[],
+        )?;
+        let mut next = BTreeSet::new();
+        let mut tasks = Vec::with_capacity(prepared.len());
+        for task in prepared {
+            next.insert(task.node.clone());
+            tasks.push(TaskSnapshot {
+                id: task.id,
+                name: task.node,
+                path: Vec::new(),
+                error: None,
+                interrupts: Vec::new(),
+                state: Some(task.input),
+                result: None,
+            });
+        }
+        Ok((next.into_iter().collect(), tasks))
     }
 
     fn snapshot_from_tuple(&self, tuple: &CheckpointTuple) -> Result<StateSnapshot> {
@@ -921,12 +1117,49 @@ fn user_updated_channels(changes: &ChannelVersions) -> Option<Vec<String>> {
     }
 }
 
+fn emit_checkpoint(writer: &StreamWriter, payload: CheckpointPayload, step: usize) {
+    if !writer.enabled(StreamMode::Checkpoints) && !writer.enabled(StreamMode::Debug) {
+        return;
+    }
+    writer.send_checkpoint(payload.clone());
+    writer.send_debug(DebugEvent {
+        step,
+        timestamp: now_iso8601(),
+        event: DebugEventKind::Checkpoint(Box::new(payload)),
+    });
+}
+
+fn emit_task_started(writer: &StreamWriter, step: usize, payload: TaskPayload) {
+    if !writer.enabled(StreamMode::Tasks) && !writer.enabled(StreamMode::Debug) {
+        return;
+    }
+    writer.send_task_started(payload.clone());
+    writer.send_debug(DebugEvent {
+        step,
+        timestamp: now_iso8601(),
+        event: DebugEventKind::Task(payload),
+    });
+}
+
+fn emit_task_finished(writer: &StreamWriter, step: usize, payload: TaskResultPayload) {
+    if !writer.enabled(StreamMode::Tasks) && !writer.enabled(StreamMode::Debug) {
+        return;
+    }
+    writer.send_task_finished(payload.clone());
+    writer.send_debug(DebugEvent {
+        step,
+        timestamp: now_iso8601(),
+        event: DebugEventKind::TaskResult(payload),
+    });
+}
+
 async fn execute_task(
     task: crate::schedule::PreparedTask,
     spec: NodeSpec,
     state: Arc<BTreeMap<String, Value>>,
     config: RunnableConfig,
     step: usize,
+    writer: StreamWriter,
 ) -> Result<TaskResult> {
     let max_attempts = spec
         .retry
@@ -945,6 +1178,7 @@ async fn execute_task(
             state: Arc::clone(&state),
             send_arg: task.send_arg.clone(),
             resumed: task.resumed,
+            writer: writer.clone(),
             heartbeat: heartbeat.clone(),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());

@@ -9,6 +9,7 @@ use nano_agent_checkpoint::{CheckpointSaver, ListOpts};
 use nano_agent_engine::{
     Engine, NodeContext, NodeError, NodeOutput, NodeResult, NodeSpec, is_internal_channel,
 };
+use nano_agent_stream::{StreamHandle, StreamModes};
 use nano_agent_types::constants::{END, INTERRUPT, START, is_reserved_node_name};
 use nano_agent_types::{Goto, GraphError, NodeId, Result, RunnableConfig, StateSnapshot};
 use serde_json::Value;
@@ -409,6 +410,16 @@ impl<S> CompiledGraph<S> {
     /// Invokes the compiled graph with JSON input and returns final state JSON.
     pub async fn invoke(&self, input: Value, config: &RunnableConfig) -> Result<Value> {
         self.engine.invoke(input, config).await
+    }
+
+    /// Streams mode-filtered events for a compiled graph run.
+    pub async fn stream(
+        &self,
+        input: Value,
+        config: &RunnableConfig,
+        modes: impl Into<StreamModes>,
+    ) -> Result<StreamHandle> {
+        self.engine.stream(input, config, modes).await
     }
 
     /// Fetches the latest (or configured) state snapshot.
