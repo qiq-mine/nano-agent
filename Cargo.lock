@@ -40,6 +40,9 @@ name = "nano-agent-channels"
 version = "0.1.0"
 dependencies = [
  "nano-agent-types",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
