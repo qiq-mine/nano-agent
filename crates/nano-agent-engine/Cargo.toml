@@ -6,8 +6,10 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+nano-agent-cache.workspace = true
 nano-agent-channels.workspace = true
 nano-agent-checkpoint.workspace = true
+nano-agent-store.workspace = true
 nano-agent-stream.workspace = true
 nano-agent-types.workspace = true
 async-trait.workspace = true

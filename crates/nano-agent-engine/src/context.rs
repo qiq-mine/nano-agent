@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nano_agent_store::Store;
 use nano_agent_stream::StreamWriter;
 use nano_agent_types::{Interrupt, NodeId, RunnableConfig};
 use serde_json::Value;
@@ -48,6 +49,7 @@ pub struct NodeContext {
     pub(crate) resume_values: Arc<Vec<Value>>,
     pub(crate) interrupt_calls: Arc<AtomicUsize>,
     pub(crate) interrupt_prefix: String,
+    pub(crate) store: Option<Arc<dyn Store>>,
 }
 
 impl NodeContext {
@@ -116,6 +118,11 @@ impl NodeContext {
         Err(NodeError::Interrupted(interrupt))
     }
 
+    /// Returns the shared store attached to the engine, when configured.
+    pub fn store(&self) -> Option<&dyn Store> {
+        self.store.as_deref()
+    }
+
     /// Returns the stream writer scoped to this node execution.
     ///
     /// Writes made with [`StreamWriter::send`] are emitted in `custom` mode
@@ -138,6 +145,7 @@ impl fmt::Debug for NodeContext {
             .field("attempt", &self.attempt)
             .field("state_channels", &self.state.len())
             .field("resumed", &self.resumed)
+            .field("has_store", &self.store.is_some())
             .finish_non_exhaustive()
     }
 }
