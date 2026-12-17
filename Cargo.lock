@@ -86,8 +86,12 @@ name = "nano-agent-graph"
 version = "0.1.0"
 dependencies = [
  "nano-agent-channels",
+ "nano-agent-checkpoint",
  "nano-agent-engine",
  "nano-agent-types",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
