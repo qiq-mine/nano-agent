@@ -1,6 +1,7 @@
 //! Checkpoint traits, in-memory saver, and serialization conventions.
 
 pub mod checkpoint;
+pub mod conformance;
 pub mod memory;
 pub mod saver;
 pub mod serializer;

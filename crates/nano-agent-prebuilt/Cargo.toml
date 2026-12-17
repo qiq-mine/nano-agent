@@ -1,0 +1,21 @@
+[package]
+name = "nano-agent-prebuilt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+nano-agent-engine.workspace = true
+nano-agent-graph.workspace = true
+nano-agent-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nano-agent-checkpoint.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
