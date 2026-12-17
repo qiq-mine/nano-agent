@@ -14,7 +14,7 @@ pub mod schedule;
 pub use context::NodeContext;
 pub use engine::{
     ChannelFactory, DEFAULT_MAX_CONCURRENCY, DEFAULT_RECURSION_LIMIT, Engine, EngineBuilder,
-    RouterFn,
+    GraphInput, RouterFn,
 };
 pub use node::{ErasedNodeFn, FnNode, NodeError, NodeFn, NodeOutput, NodeResult, NodeSpec};
 pub use schedule::{

@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use nano_agent_checkpoint::{CheckpointSaver, ListOpts};
 use nano_agent_engine::{
-    Engine, NodeContext, NodeError, NodeOutput, NodeResult, NodeSpec, is_internal_channel,
+    Engine, GraphInput, NodeContext, NodeError, NodeOutput, NodeResult, NodeSpec,
+    is_internal_channel,
 };
 use nano_agent_stream::{StreamHandle, StreamModes};
 use nano_agent_types::constants::{END, INTERRUPT, START, is_reserved_node_name};
@@ -26,6 +27,10 @@ pub struct CompileOptions {
     pub checkpointer: Option<Arc<dyn CheckpointSaver>>,
     /// Optional override for the engine's maximum task concurrency.
     pub max_concurrency: Option<usize>,
+    /// Nodes that pause execution before running.
+    pub interrupt_before: Vec<NodeId>,
+    /// Nodes that pause execution after finishing.
+    pub interrupt_after: Vec<NodeId>,
 }
 
 impl CompileOptions {
@@ -45,6 +50,26 @@ impl CompileOptions {
         self.max_concurrency = Some(max_concurrency);
         self
     }
+
+    /// Sets nodes that should pause execution before running.
+    pub fn with_interrupt_before<I, S>(mut self, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<NodeId>,
+    {
+        self.interrupt_before = nodes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets nodes that should pause execution after finishing.
+    pub fn with_interrupt_after<I, S>(mut self, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<NodeId>,
+    {
+        self.interrupt_after = nodes.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 impl fmt::Debug for CompileOptions {
@@ -52,6 +77,8 @@ impl fmt::Debug for CompileOptions {
         f.debug_struct("CompileOptions")
             .field("has_checkpointer", &self.checkpointer.is_some())
             .field("max_concurrency", &self.max_concurrency)
+            .field("interrupt_before", &self.interrupt_before)
+            .field("interrupt_after", &self.interrupt_after)
             .finish()
     }
 }
@@ -316,6 +343,19 @@ where
     /// Validates the graph and compiles it into an executable [`CompiledGraph`].
     pub fn compile(self, options: CompileOptions) -> Result<CompiledGraph<S>> {
         self.validate()?;
+        let node_names: BTreeSet<&NodeId> = self.nodes.iter().map(|spec| &spec.name).collect();
+        for (boundary, nodes) in [
+            ("interrupt_before", &options.interrupt_before),
+            ("interrupt_after", &options.interrupt_after),
+        ] {
+            for node in nodes {
+                if !node_names.contains(node) {
+                    return Err(GraphError::InvalidGraph(format!(
+                        "{boundary} references unknown node `{node}`"
+                    )));
+                }
+            }
+        }
         let mut builder = Engine::builder();
         for (name, factory) in self.schema.into_channels() {
             builder = builder.add_channel(name, move || (factory)());
@@ -328,6 +368,12 @@ where
         }
         for (source, router) in self.conditional_edges {
             builder = builder.add_conditional_edges(source, move |state| router(state));
+        }
+        if !options.interrupt_before.is_empty() {
+            builder = builder.with_interrupt_before(options.interrupt_before);
+        }
+        if !options.interrupt_after.is_empty() {
+            builder = builder.with_interrupt_after(options.interrupt_after);
         }
         if let Some(checkpointer) = options.checkpointer {
             builder = builder.with_checkpointer(checkpointer);
@@ -407,15 +453,20 @@ impl<S> CompiledGraph<S> {
         self.engine
     }
 
-    /// Invokes the compiled graph with JSON input and returns final state JSON.
-    pub async fn invoke(&self, input: Value, config: &RunnableConfig) -> Result<Value> {
+    /// Invokes the compiled graph with JSON input or a command and returns
+    /// final state JSON.
+    pub async fn invoke(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+    ) -> Result<Value> {
         self.engine.invoke(input, config).await
     }
 
     /// Streams mode-filtered events for a compiled graph run.
     pub async fn stream(
         &self,
-        input: Value,
+        input: impl Into<GraphInput>,
         config: &RunnableConfig,
         modes: impl Into<StreamModes>,
     ) -> Result<StreamHandle> {

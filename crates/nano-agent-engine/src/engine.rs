@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nano_agent_channels::{ErasedChannel, Topic};
@@ -17,8 +18,8 @@ use nano_agent_stream::{
 };
 use nano_agent_types::constants::{INTERRUPT, is_reserved_node_name};
 use nano_agent_types::{
-    Goto, GraphError, Interrupt, NodeId, Result, RetryPolicy, RunnableConfig, StateSnapshot,
-    TaskSnapshot, TimeoutKind, TimeoutPolicy,
+    Command, Goto, GraphError, GraphTarget, Interrupt, NodeId, Result, Resume, RetryPolicy,
+    RunnableConfig, StateSnapshot, TaskSnapshot, TimeoutKind, TimeoutPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,11 +48,34 @@ pub type ChannelFactory = Arc<dyn Fn() -> ErasedChannel + Send + Sync>;
 /// Conditional edge router evaluated against readable user state.
 pub type RouterFn = Arc<dyn Fn(&BTreeMap<String, Value>) -> Result<Vec<Goto>> + Send + Sync>;
 
+/// Input accepted by graph invocations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphInput {
+    /// Plain state values written to channels before the first step.
+    Values(Value),
+    /// A control command carrying updates, routing, or resume values.
+    Command(Command),
+}
+
+impl From<Value> for GraphInput {
+    fn from(value: Value) -> Self {
+        Self::Values(value)
+    }
+}
+
+impl From<Command> for GraphInput {
+    fn from(command: Command) -> Self {
+        Self::Command(command)
+    }
+}
+
 struct EngineDefinition {
     channels: BTreeMap<String, ChannelFactory>,
     nodes: BTreeMap<NodeId, NodeSpec>,
     edges: BTreeMap<NodeId, Vec<NodeId>>,
     conditional_edges: BTreeMap<NodeId, Vec<RouterFn>>,
+    interrupt_before: BTreeSet<NodeId>,
+    interrupt_after: BTreeSet<NodeId>,
     max_concurrency: usize,
 }
 
@@ -62,6 +86,8 @@ pub struct EngineBuilder {
     nodes: Vec<NodeSpec>,
     edges: Vec<(NodeId, NodeId)>,
     conditional_edges: Vec<(NodeId, RouterFn)>,
+    interrupt_before: BTreeSet<NodeId>,
+    interrupt_after: BTreeSet<NodeId>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
     max_concurrency: usize,
 }
@@ -74,6 +100,8 @@ impl EngineBuilder {
             nodes: Vec::new(),
             edges: Vec::new(),
             conditional_edges: Vec::new(),
+            interrupt_before: BTreeSet::new(),
+            interrupt_after: BTreeSet::new(),
             checkpointer: None,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
         }
@@ -106,6 +134,26 @@ impl EngineBuilder {
         F: Fn(&BTreeMap<String, Value>) -> Result<Vec<Goto>> + Send + Sync + 'static,
     {
         self.conditional_edges.push((from.into(), Arc::new(router)));
+        self
+    }
+
+    /// Registers nodes that should interrupt before executing.
+    pub fn with_interrupt_before<I, S>(mut self, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<NodeId>,
+    {
+        self.interrupt_before = nodes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Registers nodes that should interrupt after executing.
+    pub fn with_interrupt_after<I, S>(mut self, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<NodeId>,
+    {
+        self.interrupt_after = nodes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -197,12 +245,27 @@ impl EngineBuilder {
             conditional_edges.entry(from).or_default().push(router);
         }
 
+        for (boundary, nodes_to_check) in [
+            ("interrupt_before", &self.interrupt_before),
+            ("interrupt_after", &self.interrupt_after),
+        ] {
+            for node in nodes_to_check {
+                if node.is_start() || node.is_end() || !nodes.contains_key(node) {
+                    return Err(GraphError::InvalidGraph(format!(
+                        "{boundary} references unknown node `{node}`"
+                    )));
+                }
+            }
+        }
+
         Ok(Engine {
             definition: Arc::new(EngineDefinition {
                 channels,
                 nodes,
                 edges,
                 conditional_edges,
+                interrupt_before: self.interrupt_before,
+                interrupt_after: self.interrupt_after,
                 max_concurrency: self.max_concurrency,
             }),
             checkpointer: self.checkpointer,
@@ -253,11 +316,18 @@ struct EngineExt {
     interrupts: Vec<Interrupt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     interrupted_nodes: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    node_interrupts: BTreeMap<NodeId, Vec<Interrupt>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    resumes: BTreeMap<NodeId, Vec<Value>>,
 }
 
 impl EngineExt {
     fn is_empty(&self) -> bool {
-        self.interrupts.is_empty() && self.interrupted_nodes.is_empty()
+        self.interrupts.is_empty()
+            && self.interrupted_nodes.is_empty()
+            && self.node_interrupts.is_empty()
+            && self.resumes.is_empty()
     }
 
     fn from_metadata(metadata: &CheckpointMetadata) -> Result<Self> {
@@ -270,6 +340,40 @@ impl EngineExt {
                 })
             }
             _ => Ok(Self::default()),
+        }
+    }
+
+    fn attach_to(&self, metadata: &mut CheckpointMetadata) -> Result<()> {
+        if !self.is_empty() {
+            metadata
+                .extra
+                .insert(ENGINE_EXT_KEY.to_owned(), serde_json::to_value(self)?);
+        }
+        Ok(())
+    }
+
+    fn interrupts_for(&self, node: &NodeId) -> Vec<Interrupt> {
+        match self.node_interrupts.get(node) {
+            Some(interrupts) => interrupts.clone(),
+            None if self.interrupted_nodes.len() <= 1 => self.interrupts.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    fn from_parts(
+        rerun_nodes: &BTreeSet<NodeId>,
+        node_interrupts: &BTreeMap<NodeId, Vec<Interrupt>>,
+        resumes: &mut BTreeMap<NodeId, Vec<Value>>,
+    ) -> Self {
+        resumes.retain(|node, _| rerun_nodes.contains(node) && node_interrupts.contains_key(node));
+        Self {
+            interrupts: node_interrupts
+                .values()
+                .flat_map(|interrupts| interrupts.iter().cloned())
+                .collect(),
+            interrupted_nodes: rerun_nodes.iter().cloned().collect(),
+            node_interrupts: node_interrupts.clone(),
+            resumes: resumes.clone(),
         }
     }
 }
@@ -288,6 +392,19 @@ struct CheckpointDraft<'a> {
     metadata: CheckpointMetadata,
     new_versions: ChannelVersions,
     updated_channels: Option<Vec<String>>,
+}
+
+struct LoopCheckpoint<'a> {
+    config: &'a mut RunnableConfig,
+    checkpoint_id: &'a mut Option<String>,
+    channels: &'a BTreeMap<String, ErasedChannel>,
+    channel_versions: &'a ChannelVersions,
+    versions_seen: &'a BTreeMap<String, ChannelVersions>,
+    metadata: CheckpointMetadata,
+    new_versions: ChannelVersions,
+    updated_channels: Option<Vec<String>>,
+    node_interrupts: &'a BTreeMap<NodeId, Vec<Interrupt>>,
+    rerun_nodes: &'a BTreeSet<NodeId>,
 }
 
 struct TaskResult {
@@ -320,27 +437,37 @@ impl Engine {
 
     /// Invokes the graph and returns its final state.
     ///
-    /// A non-null input must be a JSON object mapping channel names to update
-    /// values. Passing `null` resumes from the latest checkpoint of the
-    /// configured thread, continuing interrupted nodes or pending triggers.
-    /// When a run pauses on node interrupts, the returned object includes the
+    /// Input can be a JSON value or a [`GraphInput`] / [`Command`]. A non-null
+    /// JSON value must be an object mapping channel names to update values.
+    /// Passing `null` resumes from the latest checkpoint of the configured
+    /// thread, continuing interrupted nodes or pending triggers. A command may
+    /// update state, route to explicit targets, or carry resume values for
+    /// pending interrupts. Resuming an interrupt requires a checkpointer.
+    ///
+    /// When a run pauses on interrupts, the returned object includes the
     /// pending interrupt list under `__interrupt__`.
-    pub async fn invoke(&self, input: Value, config: &RunnableConfig) -> Result<Value> {
+    pub async fn invoke(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+    ) -> Result<Value> {
         let writer = StreamWriter::noop();
-        self.run(input, config, &writer).await
+        self.run(input.into(), config, &writer).await
     }
 
     /// Streams events for a graph run while executing it in the background.
     ///
-    /// Events are filtered by `modes`. The returned handle yields
+    /// Events are filtered by `modes`. Input accepts the same values and
+    /// commands as [`invoke`](Self::invoke). The returned handle yields
     /// [`nano_agent_types::StreamPart`] values and resolves its final state
     /// through [`StreamHandle::collect`] or [`StreamHandle::finish`].
     pub async fn stream(
         &self,
-        input: Value,
+        input: impl Into<GraphInput>,
         config: &RunnableConfig,
         modes: impl Into<StreamModes>,
     ) -> Result<StreamHandle> {
+        let input = input.into();
         let (writer, receiver) = stream_channel(modes);
         let engine = self.clone();
         let config = config.clone();
@@ -353,10 +480,19 @@ impl Engine {
 
     async fn run(
         &self,
-        input: Value,
+        input: GraphInput,
         config: &RunnableConfig,
         writer: &StreamWriter,
     ) -> Result<Value> {
+        let (input_values, command) = match input {
+            GraphInput::Values(values) => (Some(values), None),
+            GraphInput::Command(command) => {
+                if command.graph == Some(GraphTarget::Parent) {
+                    return Err(GraphError::ParentCommand);
+                }
+                (None, Some(command))
+            }
+        };
         let loaded = match &self.checkpointer {
             Some(saver) => saver.get_tuple(config).await?,
             None => None,
@@ -403,60 +539,121 @@ impl Engine {
         }
 
         let metadata_step = loaded.as_ref().and_then(|tuple| tuple.metadata.step);
-        let mut step;
+        let mut step = 0usize;
         let mut resumed_tasks = None;
+        let mut resume_history = ext.resumes.clone();
+        let mut start_input = false;
+        let mut input_update = None;
+        let mut explicit_goto = None;
 
-        if input.is_null() {
-            if !from_checkpoint {
-                return Err(GraphError::EmptyInput);
-            }
-            if !ext.interrupted_nodes.is_empty() && !ext.interrupts.is_empty() {
-                step = metadata_step
-                    .unwrap_or(0)
-                    .max(0)
-                    .unsigned_abs()
-                    .try_into()
-                    .unwrap_or(usize::MAX);
-                resumed_tasks =
-                    Some(self.prepare_resumed_tasks(step, &channels, &ext.interrupted_nodes)?);
+        if let Some(command) = command {
+            if let Some(resume) = &command.resume {
+                if self.checkpointer.is_none() {
+                    return Err(GraphError::InvalidGraph(
+                        "resuming an interrupt requires a checkpointer".into(),
+                    ));
+                }
+                if !from_checkpoint {
+                    return Err(GraphError::UnknownInterrupt(
+                        "no checkpoint exists for the configured thread".into(),
+                    ));
+                }
+                let answers = resolve_resume_answers(&ext, resume)?;
+                for (node, values) in answers {
+                    resume_history.entry(node).or_default().extend(values);
+                }
+                pending_sends.clear();
+                if let Some(update) = &command.update {
+                    apply_input_values(&mut channels, &mut channel_versions, update.clone())?;
+                }
+                if !command.goto.is_empty() {
+                    let mut branch_writes = BTreeMap::new();
+                    self.append_routes(command.goto.iter().cloned(), &mut branch_writes)?;
+                    apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
+                }
+                if !ext.interrupted_nodes.is_empty() && !ext.interrupts.is_empty() {
+                    step = paused_step(metadata_step);
+                    resumed_tasks = Some(self.prepare_resumed_tasks(
+                        step,
+                        &channels,
+                        &ext.interrupted_nodes,
+                    )?);
+                } else {
+                    step = next_step(metadata_step);
+                }
             } else {
-                let next_step = metadata_step
-                    .map(|step| step.saturating_add(1))
-                    .unwrap_or(0)
-                    .max(0);
-                step = usize::try_from(next_step).unwrap_or(usize::MAX);
+                if command.update.is_none() && command.goto.is_empty() {
+                    return Err(GraphError::EmptyInput);
+                }
+                pending_sends.clear();
+                input_update = command.update;
+                if !command.goto.is_empty() {
+                    explicit_goto = Some(command.goto);
+                }
+                start_input = true;
             }
-        } else {
-            pending_sends.clear();
-            let changed = apply_input_values(&mut channels, &mut channel_versions, input)?;
-            let state_map = collect_state_values(&channels)?;
-            let routes = evaluate_edges(
-                &self.definition.edges,
-                &self.definition.conditional_edges,
-                &NodeId::start(),
-                None,
-                &state_map,
-            )?;
+        } else if let Some(values) = input_values {
+            if values.is_null() {
+                if !from_checkpoint {
+                    return Err(GraphError::EmptyInput);
+                }
+                if !ext.interrupted_nodes.is_empty() && !ext.interrupts.is_empty() {
+                    step = paused_step(metadata_step);
+                    resumed_tasks = Some(self.prepare_resumed_tasks(
+                        step,
+                        &channels,
+                        &ext.interrupted_nodes,
+                    )?);
+                } else {
+                    step = next_step(metadata_step);
+                }
+            } else {
+                pending_sends.clear();
+                input_update = Some(values);
+                start_input = true;
+            }
+        }
+
+        if start_input {
+            let mut new_versions = BTreeMap::new();
+            if let Some(update) = input_update {
+                new_versions.extend(apply_input_values(
+                    &mut channels,
+                    &mut channel_versions,
+                    update,
+                )?);
+            }
             let mut branch_writes = BTreeMap::new();
-            for route in routes {
-                append_route_writes(&mut branch_writes, route)?;
+            match explicit_goto {
+                Some(routes) => self.append_routes(routes, &mut branch_writes)?,
+                None => {
+                    let state_map = collect_state_values(&channels)?;
+                    let routes = evaluate_edges(
+                        &self.definition.edges,
+                        &self.definition.conditional_edges,
+                        &NodeId::start(),
+                        None,
+                        &state_map,
+                    )?;
+                    self.append_routes(routes, &mut branch_writes)?;
+                }
             }
             let branch_changed =
                 apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
-            let mut new_versions = changed;
             new_versions.extend(branch_changed);
             let updated = user_updated_channels(&new_versions);
             let metadata = CheckpointMetadata::new()
                 .with_source(CheckpointSource::Input)
                 .with_step(-1);
             let metadata_value = serde_json::to_value(&metadata)?;
-            let initial_values = Value::Object(state_map.into_iter().collect());
+            let initial_values =
+                Value::Object(collect_state_values(&channels)?.into_iter().collect());
             let (next, task_snapshots) = self.next_snapshot(
                 0,
                 &channels,
                 &channel_versions,
                 &versions_seen,
-                &[],
+                &BTreeMap::new(),
                 &BTreeSet::new(),
             )?;
             let parent_config = current_checkpoint_id
@@ -517,22 +714,79 @@ impl Engine {
                 break;
             }
 
+            let before_nodes: BTreeSet<NodeId> = tasks
+                .iter()
+                .filter(|task| {
+                    !task.resumed && self.definition.interrupt_before.contains(&task.node)
+                })
+                .map(|task| task.node.clone())
+                .collect();
+            if !before_nodes.is_empty() {
+                if self.checkpointer.is_none() {
+                    return Err(GraphError::InvalidGraph(
+                        "interrupt_before requires a checkpointer".into(),
+                    ));
+                }
+                let mut node_interrupts = BTreeMap::new();
+                for node in &before_nodes {
+                    node_interrupts
+                        .insert(node.clone(), vec![boundary_interrupt("before", node, step)]);
+                }
+                let current_ext =
+                    EngineExt::from_parts(&before_nodes, &node_interrupts, &mut resume_history);
+                let mut metadata = CheckpointMetadata::new()
+                    .with_source(CheckpointSource::Loop)
+                    .with_step(i64::try_from(step).unwrap_or(i64::MAX));
+                current_ext.attach_to(&mut metadata)?;
+                let state_value = self
+                    .save_loop_checkpoint(
+                        step,
+                        LoopCheckpoint {
+                            config: &mut latest_config,
+                            checkpoint_id: &mut current_checkpoint_id,
+                            channels: &channels,
+                            channel_versions: &channel_versions,
+                            versions_seen: &versions_seen,
+                            metadata,
+                            new_versions: BTreeMap::new(),
+                            updated_channels: None,
+                            node_interrupts: &node_interrupts,
+                            rerun_nodes: &before_nodes,
+                        },
+                        writer,
+                    )
+                    .await?;
+                let interrupts = current_ext.interrupts.clone();
+                writer.send_values(state_value, interrupts.clone());
+                return self.output_with_interrupts(&channels, &interrupts);
+            }
+
             for task in &tasks {
                 versions_seen.insert(task.node.to_string(), channel_versions.clone());
             }
 
             let state_snapshot = Arc::new(collect_state_values(&channels)?);
             let results = self
-                .execute_tasks(tasks, state_snapshot, &latest_config, step, writer)
+                .execute_tasks(
+                    tasks,
+                    state_snapshot,
+                    &latest_config,
+                    step,
+                    writer,
+                    &resume_history,
+                )
                 .await?;
 
             let mut writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-            let mut interrupts = Vec::new();
-            let mut interrupted_nodes = BTreeSet::new();
+            let mut rerun_nodes = BTreeSet::new();
+            let mut node_interrupts: BTreeMap<NodeId, Vec<Interrupt>> = BTreeMap::new();
             for result in &results {
                 if !result.output.interrupts.is_empty() {
-                    interrupted_nodes.insert(result.task.node.clone());
-                    interrupts.extend(result.output.interrupts.iter().cloned());
+                    rerun_nodes.insert(result.task.node.clone());
+                    node_interrupts
+                        .entry(result.task.node.clone())
+                        .or_default()
+                        .extend(result.output.interrupts.iter().cloned());
                 }
                 let spec = self
                     .definition
@@ -565,6 +819,23 @@ impl Engine {
                 }
             }
 
+            let mut after_seen = BTreeSet::new();
+            for result in &results {
+                if self.definition.interrupt_after.contains(&result.task.node)
+                    && after_seen.insert(result.task.node.clone())
+                {
+                    node_interrupts
+                        .entry(result.task.node.clone())
+                        .or_default()
+                        .push(boundary_interrupt("after", &result.task.node, step));
+                }
+            }
+            if !node_interrupts.is_empty() && self.checkpointer.is_none() {
+                return Err(GraphError::InvalidGraph(
+                    "node interrupts require a checkpointer".into(),
+                ));
+            }
+
             let changed = apply_writes(&mut channels, &writes, &mut channel_versions)?;
             for (name, version) in &changed {
                 if let Some(node_name) = internal_node_name(name) {
@@ -578,7 +849,7 @@ impl Engine {
             let state_after = collect_state_values(&channels)?;
             let mut branch_writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for result in &results {
-                if interrupted_nodes.contains(&result.task.node) {
+                if !result.output.interrupts.is_empty() {
                     continue;
                 }
                 let routes = evaluate_edges(
@@ -588,28 +859,7 @@ impl Engine {
                     Some(&result.output),
                     &state_after,
                 )?;
-                for route in routes {
-                    if let Goto::Node(target) = &route
-                        && !target.is_end()
-                        && !target.is_start()
-                        && !self.definition.nodes.contains_key(target)
-                    {
-                        return Err(GraphError::InvalidGraph(format!(
-                            "route references unknown node `{target}`"
-                        )));
-                    }
-                    if let Goto::Send(send) = &route
-                        && !send.node.is_end()
-                        && !send.node.is_start()
-                        && !self.definition.nodes.contains_key(&send.node)
-                    {
-                        return Err(GraphError::InvalidGraph(format!(
-                            "route references unknown node `{}`",
-                            send.node
-                        )));
-                    }
-                    append_route_writes(&mut branch_writes, route)?;
-                }
+                self.append_routes(routes, &mut branch_writes)?;
             }
 
             let branch_changed =
@@ -629,61 +879,31 @@ impl Engine {
                 writer.send_updates(data);
             }
 
-            let state_value = Value::Object(state_after.into_iter().collect());
-            let (next, task_snapshots) = self.next_snapshot(
-                step.saturating_add(1),
-                &channels,
-                &channel_versions,
-                &versions_seen,
-                &interrupts,
-                &interrupted_nodes,
-            )?;
-
+            let current_ext =
+                EngineExt::from_parts(&rerun_nodes, &node_interrupts, &mut resume_history);
+            let interrupts = current_ext.interrupts.clone();
             let mut metadata = CheckpointMetadata::new()
                 .with_source(CheckpointSource::Loop)
                 .with_step(i64::try_from(step).unwrap_or(i64::MAX));
-            let current_ext = if interrupts.is_empty() {
-                EngineExt::default()
-            } else {
-                EngineExt {
-                    interrupts: interrupts.clone(),
-                    interrupted_nodes: interrupted_nodes.into_iter().collect(),
-                }
-            };
-            if !current_ext.is_empty() {
-                metadata.extra.insert(
-                    ENGINE_EXT_KEY.to_owned(),
-                    serde_json::to_value(&current_ext)?,
-                );
-            }
-            let metadata_value = serde_json::to_value(&metadata)?;
-            let parent_config = current_checkpoint_id
-                .as_ref()
-                .map(|_| latest_config.clone());
-            let draft = CheckpointDraft {
-                channels: &channels,
-                channel_versions: &channel_versions,
-                versions_seen: &versions_seen,
-                metadata,
-                new_versions,
-                updated_channels: updated,
-            };
-            if let Some(stored) = self
-                .persist_checkpoint(&latest_config, current_checkpoint_id.as_deref(), draft)
-                .await?
-            {
-                let payload = CheckpointPayload {
-                    config: Some(stored.clone()),
-                    metadata: metadata_value,
-                    values: state_value.clone(),
-                    next,
-                    parent_config,
-                    tasks: task_snapshots,
-                };
-                emit_checkpoint(writer, payload, step);
-                current_checkpoint_id = stored.checkpoint_id.clone();
-                latest_config = stored;
-            }
+            current_ext.attach_to(&mut metadata)?;
+            let state_value = self
+                .save_loop_checkpoint(
+                    step,
+                    LoopCheckpoint {
+                        config: &mut latest_config,
+                        checkpoint_id: &mut current_checkpoint_id,
+                        channels: &channels,
+                        channel_versions: &channel_versions,
+                        versions_seen: &versions_seen,
+                        metadata,
+                        new_versions,
+                        updated_channels: updated,
+                        node_interrupts: &node_interrupts,
+                        rerun_nodes: &rerun_nodes,
+                    },
+                    writer,
+                )
+                .await?;
 
             writer.send_values(state_value, interrupts.clone());
 
@@ -754,9 +974,10 @@ impl Engine {
             values,
         )?;
         let updated = user_updated_channels(&changed);
-        let metadata = CheckpointMetadata::new()
+        let mut metadata = CheckpointMetadata::new()
             .with_source(CheckpointSource::Update)
             .with_step(tuple.metadata.step.unwrap_or(-1));
+        restored.ext.attach_to(&mut metadata)?;
         let draft = CheckpointDraft {
             channels: &restored.channels,
             channel_versions: &restored.channel_versions,
@@ -768,6 +989,88 @@ impl Engine {
         self.persist_checkpoint(config, Some(&tuple.checkpoint.id), draft)
             .await?
             .ok_or_else(|| GraphError::Internal("checkpointer disappeared".into()))
+    }
+
+    fn append_routes(
+        &self,
+        routes: impl IntoIterator<Item = Goto>,
+        branch_writes: &mut BTreeMap<String, Vec<Value>>,
+    ) -> Result<()> {
+        for route in routes {
+            if let Goto::Node(target) = &route
+                && !target.is_end()
+                && !target.is_start()
+                && !self.definition.nodes.contains_key(target)
+            {
+                return Err(GraphError::InvalidGraph(format!(
+                    "route references unknown node `{target}`"
+                )));
+            }
+            if let Goto::Send(send) = &route
+                && !send.node.is_end()
+                && !send.node.is_start()
+                && !self.definition.nodes.contains_key(&send.node)
+            {
+                return Err(GraphError::InvalidGraph(format!(
+                    "route references unknown node `{}`",
+                    send.node
+                )));
+            }
+            append_route_writes(branch_writes, route)?;
+        }
+        Ok(())
+    }
+
+    async fn save_loop_checkpoint(
+        &self,
+        step: usize,
+        checkpoint: LoopCheckpoint<'_>,
+        writer: &StreamWriter,
+    ) -> Result<Value> {
+        let state_value = Value::Object(
+            collect_state_values(checkpoint.channels)?
+                .into_iter()
+                .collect(),
+        );
+        let (next, task_snapshots) = self.next_snapshot(
+            step.saturating_add(1),
+            checkpoint.channels,
+            checkpoint.channel_versions,
+            checkpoint.versions_seen,
+            checkpoint.node_interrupts,
+            checkpoint.rerun_nodes,
+        )?;
+        let metadata_value = serde_json::to_value(&checkpoint.metadata)?;
+        let parent_config = checkpoint
+            .checkpoint_id
+            .as_ref()
+            .map(|_| (*checkpoint.config).clone());
+        let parent_id = checkpoint.checkpoint_id.clone();
+        let draft = CheckpointDraft {
+            channels: checkpoint.channels,
+            channel_versions: checkpoint.channel_versions,
+            versions_seen: checkpoint.versions_seen,
+            metadata: checkpoint.metadata,
+            new_versions: checkpoint.new_versions,
+            updated_channels: checkpoint.updated_channels,
+        };
+        if let Some(stored) = self
+            .persist_checkpoint(checkpoint.config, parent_id.as_deref(), draft)
+            .await?
+        {
+            let payload = CheckpointPayload {
+                config: Some(stored.clone()),
+                metadata: metadata_value,
+                values: state_value.clone(),
+                next,
+                parent_config,
+                tasks: task_snapshots,
+            };
+            emit_checkpoint(writer, payload, step);
+            *checkpoint.checkpoint_id = stored.checkpoint_id.clone();
+            *checkpoint.config = stored;
+        }
+        Ok(state_value)
     }
 
     fn fresh_channels(&self) -> BTreeMap<String, ErasedChannel> {
@@ -881,6 +1184,7 @@ impl Engine {
         config: &RunnableConfig,
         step: usize,
         writer: &StreamWriter,
+        resume_history: &BTreeMap<NodeId, Vec<Value>>,
     ) -> Result<Vec<TaskResult>> {
         tasks.sort_by(|left, right| left.id.cmp(&right.id));
         let semaphore = Arc::new(Semaphore::new(self.definition.max_concurrency));
@@ -904,13 +1208,17 @@ impl Engine {
             );
             let task_id = task.id.clone();
             let task_node = task.node.clone();
+            let resume_values = resume_history.get(&task.node).cloned().unwrap_or_default();
             let state = Arc::clone(&state);
             let config = config.clone();
             let semaphore = Arc::clone(&semaphore);
             let task_writer = writer.clone();
             join_set.spawn(async move {
                 let outcome = match semaphore.acquire_owned().await {
-                    Ok(_permit) => execute_task(task, spec, state, config, step, task_writer).await,
+                    Ok(_permit) => {
+                        execute_task(task, spec, state, config, step, task_writer, resume_values)
+                            .await
+                    }
                     Err(_) => Err(GraphError::Internal("concurrency semaphore closed".into())),
                 };
                 (task_id, task_node, outcome)
@@ -1001,10 +1309,10 @@ impl Engine {
         channels: &BTreeMap<String, ErasedChannel>,
         channel_versions: &ChannelVersions,
         versions_seen: &BTreeMap<String, ChannelVersions>,
-        interrupts: &[Interrupt],
+        node_interrupts: &BTreeMap<NodeId, Vec<Interrupt>>,
         interrupted_nodes: &BTreeSet<NodeId>,
     ) -> Result<(Vec<NodeId>, Vec<TaskSnapshot>)> {
-        if !interrupts.is_empty() && !interrupted_nodes.is_empty() {
+        if !node_interrupts.is_empty() && !interrupted_nodes.is_empty() {
             let mut next = Vec::new();
             let mut tasks = Vec::new();
             for node in interrupted_nodes {
@@ -1014,7 +1322,7 @@ impl Engine {
                     name: node.clone(),
                     path: Vec::new(),
                     error: None,
-                    interrupts: interrupts.to_vec(),
+                    interrupts: node_interrupts.get(node).cloned().unwrap_or_default(),
                     state: None,
                     result: None,
                 });
@@ -1058,10 +1366,10 @@ impl Engine {
                 next.push(node.clone());
                 task_snapshots.push(TaskSnapshot {
                     id: format!("resume:{node}"),
-                    name: node,
+                    name: node.clone(),
                     path: Vec::new(),
                     error: None,
-                    interrupts: restored.ext.interrupts.clone(),
+                    interrupts: restored.ext.interrupts_for(&node),
                     state: None,
                     result: None,
                 });
@@ -1102,6 +1410,102 @@ impl Engine {
             interrupts: restored.ext.interrupts,
         })
     }
+}
+
+fn paused_step(metadata_step: Option<i64>) -> usize {
+    let step = metadata_step.unwrap_or(0).max(0).unsigned_abs();
+    usize::try_from(step).unwrap_or(usize::MAX)
+}
+
+fn next_step(metadata_step: Option<i64>) -> usize {
+    let step = metadata_step
+        .map(|step| step.saturating_add(1))
+        .unwrap_or(0)
+        .max(0);
+    usize::try_from(step).unwrap_or(usize::MAX)
+}
+
+fn boundary_interrupt(kind: &str, node: &NodeId, step: usize) -> Interrupt {
+    Interrupt::new(serde_json::json!({
+        "type": format!("interrupt_{kind}"),
+        "node": node.as_str(),
+    }))
+    .with_id(format!("interrupt_{kind}:{node}:{step}"))
+}
+
+fn resolve_resume_answers(
+    ext: &EngineExt,
+    resume: &Resume,
+) -> Result<BTreeMap<NodeId, Vec<Value>>> {
+    let pending: BTreeMap<String, &Interrupt> = ext
+        .interrupts
+        .iter()
+        .map(|interrupt| (interrupt.id.clone(), interrupt))
+        .collect();
+    if pending.is_empty() {
+        return Err(GraphError::UnknownInterrupt(
+            "no pending interrupts on the configured thread".into(),
+        ));
+    }
+
+    let mut by_node: BTreeMap<NodeId, Vec<Interrupt>> = BTreeMap::new();
+    for node in &ext.interrupted_nodes {
+        let interrupts = ext.interrupts_for(node);
+        if !interrupts.is_empty() {
+            by_node.insert(node.clone(), interrupts);
+        }
+    }
+
+    let answers = match resume {
+        Resume::Single(value) => {
+            if pending.len() > 1 {
+                return Err(GraphError::UnknownInterrupt(
+                    "multiple pending interrupts require a resume map".into(),
+                ));
+            }
+            let id = pending.keys().next().cloned().unwrap_or_default();
+            BTreeMap::from([(id, value.clone())])
+        }
+        Resume::ById(map) => {
+            if map.is_empty() {
+                return Err(GraphError::UnknownInterrupt("resume map is empty".into()));
+            }
+            for id in map.keys() {
+                if !pending.contains_key(id) {
+                    return Err(GraphError::UnknownInterrupt(format!(
+                        "interrupt `{id}` is not pending"
+                    )));
+                }
+            }
+            for (node, interrupts) in &by_node {
+                for interrupt in interrupts {
+                    if !map.contains_key(&interrupt.id) {
+                        return Err(GraphError::UnknownInterrupt(format!(
+                            "missing resume value for interrupt `{}` on node `{node}`",
+                            interrupt.id
+                        )));
+                    }
+                }
+            }
+            map.clone()
+        }
+    };
+
+    let mut resolved = BTreeMap::new();
+    for (node, interrupts) in by_node {
+        let mut values = Vec::with_capacity(interrupts.len());
+        for interrupt in interrupts {
+            let value = answers.get(&interrupt.id).ok_or_else(|| {
+                GraphError::UnknownInterrupt(format!(
+                    "missing resume value for interrupt `{}` on node `{node}`",
+                    interrupt.id
+                ))
+            })?;
+            values.push(value.clone());
+        }
+        resolved.insert(node, values);
+    }
+    Ok(resolved)
 }
 
 fn user_updated_channels(changes: &ChannelVersions) -> Option<Vec<String>> {
@@ -1160,6 +1564,7 @@ async fn execute_task(
     config: RunnableConfig,
     step: usize,
     writer: StreamWriter,
+    resume_values: Vec<Value>,
 ) -> Result<TaskResult> {
     let max_attempts = spec
         .retry
@@ -1180,6 +1585,9 @@ async fn execute_task(
             resumed: task.resumed,
             writer: writer.clone(),
             heartbeat: heartbeat.clone(),
+            resume_values: Arc::new(resume_values.clone()),
+            interrupt_calls: Arc::new(AtomicUsize::new(0)),
+            interrupt_prefix: format!("{}:{step}", task.node),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());
         let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;
