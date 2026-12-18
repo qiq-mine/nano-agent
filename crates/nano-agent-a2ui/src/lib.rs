@@ -21,7 +21,13 @@
 
 #![warn(missing_docs)]
 
+pub mod catalog;
 pub mod messages;
+
+pub use catalog::{
+    BASIC_CATALOG_ID, BASIC_COMPONENTS, BASIC_FUNCTIONS, Catalog, ValidationError, select_catalog,
+    surface_catalog_supported, validate_against_schema,
+};
 
 pub use messages::{
     Action, AgentFunctionResponse, AgentMessage, CallAgentFunction, CallRendererFunction,
