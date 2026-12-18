@@ -52,6 +52,25 @@ let output = compiled
 assert_eq!(output["count"], json!(6));
 ```
 
+## 基准（2026-12-18）
+
+同一张图在本仓库（release）和 langgraph 1.3.4 上各跑一遍。预热 20 次，再取 50 次的中位数。原始样本在 [benches/results/2026-12-18.json](benches/results/2026-12-18.json)。
+
+机器：TaiShan-v110（virt-4.1 CPU @ 2.0GHz），8 核，62 GiB，aarch64，rustc 1.99.0，CPython 3.14.4。Postgres 是本机 `127.0.0.1:54329` 上的 Postgres 16。检查点写入只计 `put`，载荷是一个整数通道加 64 字节说明。超步吞吐是 32 个节点的链，递归上限 40。interrupt 往返使用内存检查点。
+
+| 指标 | nano-agent 0.1.0 | langgraph 1.3.4 |
+| --- | ---: | ---: |
+| 32 节点链吞吐（节点/秒） | 15534 | 2286 |
+| 单节点 invoke（微秒） | 46.5 | 1131 |
+| checkpoint put，内存（微秒） | 2.56 | 25.1 |
+| checkpoint put，SQLite（微秒） | 67.0 | 91.8 |
+| checkpoint put，Postgres（微秒） | 2561 | 1249 |
+| interrupt 暂停（微秒） | 66.4 | 2373 |
+| interrupt 恢复（微秒） | 63.4 | 1925 |
+| interrupt 往返（微秒） | 130 | 4330 |
+
+Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
+
 常用入口：
 
 - `nano_agent::graph`：`StateGraph`、`CompileOptions`
