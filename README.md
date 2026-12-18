@@ -1,6 +1,8 @@
 # nano-agent
 
-有状态、可暂停、可恢复的图编排引擎，按超步执行。这是一个独立发布的 Rust 库，通过门面 crate `nano-agent` 使用。
+有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。
+
+行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
 S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超步引擎、状态图 DSL、流式输出、中断与恢复、跨会话存储、节点缓存、函数式入口，以及预置对话组件。异步节点用 `StateGraph::add_async_node` 注册，和同步闭包并存。恢复按任务（节点名 + task id + send 参数）重建，不按节点名折叠。
 
@@ -70,6 +72,10 @@ assert_eq!(output["count"], json!(6));
 | interrupt 往返（微秒） | 130 | 4330 |
 
 Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
+
+## 许可证
+
+[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者选择。
 
 常用入口：
 
