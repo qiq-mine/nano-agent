@@ -40,6 +40,20 @@ jobs:
       - run: cargo test --workspace --locked -- --test-threads=8
       - run: cargo doc --workspace --locked --no-deps
 
+  conformance:
+    name: reference conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python -m venv .venv && .venv/bin/pip install -r tests/conformance/requirements.txt
+      - run: .venv/bin/python tests/conformance/reference_cases.py > /tmp/ref.json
+      - run: cargo run -p nano-agent --example conformance --locked --quiet > /tmp/ours.json
+      - run: .venv/bin/python tests/conformance/compare.py /tmp/ref.json /tmp/ours.json
+
   msrv:
     name: msrv 1.88
     runs-on: ubuntu-latest
