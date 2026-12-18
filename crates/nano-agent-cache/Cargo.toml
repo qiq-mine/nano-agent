@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-cache"
+description = "Node result cache trait and in-memory backend for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "cache"]
+categories = ["caching"]
 
 [dependencies]
 async-trait.workspace = true

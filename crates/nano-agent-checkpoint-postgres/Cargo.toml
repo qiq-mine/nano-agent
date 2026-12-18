@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-checkpoint-postgres"
+description = "Postgres checkpoint saver for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "checkpoint", "postgres"]
+categories = ["database"]
 
 [dependencies]
 async-trait.workspace = true

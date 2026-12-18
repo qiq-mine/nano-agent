@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-prebuilt"
+description = "Prebuilt chat, tool, and approval helpers for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "chat", "tools"]
+categories = ["asynchronous"]
 
 [dependencies]
 async-trait.workspace = true

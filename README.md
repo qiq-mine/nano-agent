@@ -73,6 +73,10 @@ assert_eq!(output["count"], json!(6));
 
 Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
+## 版本
+
+当前版本 **0.1.0**。0.x 阶段，破坏性变更升次版本号（0.1.0 → 0.2.0），兼容改动升修订号。变更记在 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 许可证
 
 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者选择。

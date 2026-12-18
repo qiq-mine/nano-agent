@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-stream"
+description = "Stream modes, parts, and handles for nano-agent graph runs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "streaming"]
+categories = ["asynchronous"]
 
 [dependencies]
 nano-agent-types.workspace = true
