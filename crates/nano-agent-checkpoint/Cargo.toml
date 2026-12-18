@@ -7,12 +7,12 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-nano-agent-channels.workspace = true
 nano-agent-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+nano-agent-channels.workspace = true
 tokio.workspace = true
 
 [lints]
