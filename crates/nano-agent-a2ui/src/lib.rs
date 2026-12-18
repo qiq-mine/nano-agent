@@ -24,7 +24,10 @@
 pub mod bridge;
 pub mod builder;
 pub mod catalog;
+pub mod generate;
 pub mod messages;
+
+pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, parse_agent_messages};
 pub mod registry;
 
 pub use bridge::{

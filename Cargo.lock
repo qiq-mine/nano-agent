@@ -675,6 +675,7 @@ dependencies = [
 name = "nano-agent-a2ui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "nano-agent-checkpoint",
  "nano-agent-engine",
  "nano-agent-graph",
