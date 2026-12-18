@@ -17,17 +17,17 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-nano-agent-types = { path = "crates/nano-agent-types" }
-nano-agent-channels = { path = "crates/nano-agent-channels" }
-nano-agent-checkpoint = { path = "crates/nano-agent-checkpoint" }
-nano-agent-engine = { path = "crates/nano-agent-engine" }
-nano-agent-graph = { path = "crates/nano-agent-graph" }
-nano-agent-stream = { path = "crates/nano-agent-stream" }
-nano-agent-store = { path = "crates/nano-agent-store" }
-nano-agent-cache = { path = "crates/nano-agent-cache" }
-nano-agent-checkpoint-sqlite = { path = "crates/nano-agent-checkpoint-sqlite" }
-nano-agent-checkpoint-postgres = { path = "crates/nano-agent-checkpoint-postgres" }
-nano-agent-prebuilt = { path = "crates/nano-agent-prebuilt" }
+nano-agent-types = { version = "0.1.0", path = "crates/nano-agent-types" }
+nano-agent-channels = { version = "0.1.0", path = "crates/nano-agent-channels" }
+nano-agent-checkpoint = { version = "0.1.0", path = "crates/nano-agent-checkpoint" }
+nano-agent-engine = { version = "0.1.0", path = "crates/nano-agent-engine" }
+nano-agent-graph = { version = "0.1.0", path = "crates/nano-agent-graph" }
+nano-agent-stream = { version = "0.1.0", path = "crates/nano-agent-stream" }
+nano-agent-store = { version = "0.1.0", path = "crates/nano-agent-store" }
+nano-agent-cache = { version = "0.1.0", path = "crates/nano-agent-cache" }
+nano-agent-checkpoint-sqlite = { version = "0.1.0", path = "crates/nano-agent-checkpoint-sqlite" }
+nano-agent-checkpoint-postgres = { version = "0.1.0", path = "crates/nano-agent-checkpoint-postgres" }
+nano-agent-prebuilt = { version = "0.1.0", path = "crates/nano-agent-prebuilt" }
 async-trait = "0.1"
 deadpool-postgres = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }

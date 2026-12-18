@@ -2,6 +2,8 @@
 
 还没有执行 `cargo publish`。下面的顺序是依赖顺序：后一个 crate 的 registry 依赖要等前一个已经在 crates.io 上。
 
+`nano-agent` 这个名字在 crates.io 上已经被另一个无关的 crate 占用（0.1.0–0.1.2，2026-03 发布）。门面 crate 在改名之前不能发布。其余 `nano-agent-*` 名字目前没有被占用。改名会改变用户依赖的包名，所以先停在这里等确认。
+
 1. `nano-agent-types`
 2. `nano-agent-channels`
 3. `nano-agent-checkpoint`（dev-dependency 用到 channels）
