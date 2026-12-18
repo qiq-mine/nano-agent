@@ -20,9 +20,14 @@ nano-agent-types.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[[example]]
+name = "approval_agent"
+path = "examples/approval_agent/main.rs"
 
 [lints]
 workspace = true
