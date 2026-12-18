@@ -263,6 +263,84 @@ pub(crate) fn apply_branch_writes(
     branch_writes: &BTreeMap<String, Vec<Value>>,
     channel_versions: &mut BTreeMap<String, u64>,
 ) -> Result<BTreeMap<String, u64>> {
+    apply_branch_writes_inner(channels, branch_writes, channel_versions)
+}
+
+/// Applies user-channel writes and leaves internal branch channels untouched.
+///
+/// A resumed super-step must not expire routing payloads written by tasks
+/// that were not part of the resume set. Those payloads stay pending until a
+/// later, non-resumed super-step consumes them.
+pub(crate) fn apply_user_writes(
+    channels: &mut BTreeMap<String, ErasedChannel>,
+    writes: &BTreeMap<String, Vec<Value>>,
+    channel_versions: &mut BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>> {
+    for name in writes.keys() {
+        if !channels.contains_key(name) {
+            return Err(GraphError::InvalidUpdate(format!(
+                "unknown channel `{name}`"
+            )));
+        }
+    }
+    let mut changed = BTreeMap::new();
+    for (name, channel) in channels.iter_mut() {
+        if is_internal_channel(name) {
+            continue;
+        }
+        let updates = writes.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let updated = channel
+            .update(updates)
+            .map_err(|error| error.into_graph_error(name.clone()))?;
+        if updated {
+            let next = bump_version(channel_versions, name)?;
+            changed.insert(name.clone(), next);
+        }
+    }
+    Ok(changed)
+}
+
+/// Applies branch writes without dropping payloads already waiting on the channel.
+///
+/// Non-accumulating branch topics replace their contents on every update. On a
+/// resumed super-step the previous payloads belong to tasks that have not run
+/// yet, so a new route has to be merged with them.
+pub(crate) fn apply_branch_writes_preserving(
+    channels: &mut BTreeMap<String, ErasedChannel>,
+    branch_writes: &BTreeMap<String, Vec<Value>>,
+    channel_versions: &mut BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut merged = BTreeMap::new();
+    for (name, updates) in branch_writes {
+        if !is_internal_channel(name) {
+            return Err(GraphError::InvalidUpdate(format!(
+                "`{name}` is not an internal branch channel"
+            )));
+        }
+        let mut combined = Vec::new();
+        if let Some(channel) = channels.get(name)
+            && channel.is_available()
+        {
+            let value = channel
+                .get()
+                .map_err(|error| error.into_graph_error(name.clone()))?;
+            match value {
+                Value::Array(existing) => combined.extend(existing),
+                Value::Null => {}
+                other => combined.push(other),
+            }
+        }
+        combined.extend(updates.iter().cloned());
+        merged.insert(name.clone(), combined);
+    }
+    apply_branch_writes_inner(channels, &merged, channel_versions)
+}
+
+fn apply_branch_writes_inner(
+    channels: &mut BTreeMap<String, ErasedChannel>,
+    branch_writes: &BTreeMap<String, Vec<Value>>,
+    channel_versions: &mut BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>> {
     let mut changed = BTreeMap::new();
     for (name, updates) in branch_writes {
         if !is_internal_channel(name) {

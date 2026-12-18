@@ -31,9 +31,9 @@ use tokio::task::JoinSet;
 use crate::context::{Heartbeat, NodeContext};
 use crate::node::{NodeError, NodeOutput, NodeResult, NodeSpec};
 use crate::schedule::{
-    append_route_writes, apply_branch_writes, apply_input_values, apply_writes,
-    branch_channel_name, collect_state_values, evaluate_edges, internal_node_name,
-    is_internal_channel, prepare_next_tasks, project_state_input,
+    append_route_writes, apply_branch_writes, apply_branch_writes_preserving, apply_input_values,
+    apply_user_writes, apply_writes, branch_channel_name, collect_state_values, evaluate_edges,
+    internal_node_name, is_internal_channel, prepare_next_tasks, project_state_input,
 };
 
 /// Default maximum number of super-steps before failing.
@@ -736,8 +736,8 @@ impl Engine {
                     limit: recursion_limit,
                 });
             }
-            let tasks = match resumed_tasks.take() {
-                Some(tasks) => tasks,
+            let (tasks, preserve_pending_routes) = match resumed_tasks.take() {
+                Some(tasks) => (tasks, true),
                 None => {
                     let tasks = prepare_next_tasks(
                         step,
@@ -748,7 +748,7 @@ impl Engine {
                         &pending_sends,
                     )?;
                     pending_sends.clear();
-                    tasks
+                    (tasks, false)
                 }
             };
             if tasks.is_empty() {
@@ -877,7 +877,14 @@ impl Engine {
                 ));
             }
 
-            let changed = apply_writes(&mut channels, &writes, &mut channel_versions)?;
+            // A resumed super-step re-runs only the interrupted tasks. Branch
+            // payloads written by siblings that already finished (or that have
+            // not run yet, in the interrupt_before case) must stay pending.
+            let changed = if preserve_pending_routes {
+                apply_user_writes(&mut channels, &writes, &mut channel_versions)?
+            } else {
+                apply_writes(&mut channels, &writes, &mut channel_versions)?
+            };
             for (name, version) in &changed {
                 if let Some(node_name) = internal_node_name(name) {
                     versions_seen
@@ -903,8 +910,15 @@ impl Engine {
                 self.append_routes(routes, &mut branch_writes)?;
             }
 
-            let branch_changed =
-                apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
+            let branch_changed = if preserve_pending_routes {
+                apply_branch_writes_preserving(
+                    &mut channels,
+                    &branch_writes,
+                    &mut channel_versions,
+                )?
+            } else {
+                apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?
+            };
             let mut new_versions = changed;
             new_versions.extend(branch_changed);
             let updated = user_updated_channels(&new_versions);
