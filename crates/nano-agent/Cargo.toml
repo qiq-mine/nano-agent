@@ -1,9 +1,14 @@
 [package]
 name = "nano-agent"
+description = "Stateful graph orchestration: super-steps, interrupts, and checkpoints."
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "workflow", "checkpoint"]
+categories = ["asynchronous"]
 
 [dependencies]
 nano-agent-cache.workspace = true

@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-engine"
+description = "Super-step execution engine for nano-agent graphs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "workflow", "async"]
+categories = ["asynchronous"]
 
 [dependencies]
 nano-agent-cache.workspace = true

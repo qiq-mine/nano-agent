@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-checkpoint"
+description = "Checkpoint trait, memory saver, and serialization for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "checkpoint", "persistence"]
+categories = ["asynchronous"]
 
 [dependencies]
 async-trait.workspace = true

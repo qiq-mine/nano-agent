@@ -1,9 +1,13 @@
 [package]
 name = "nano-agent-graph"
+description = "Typed state-graph builder and compiler for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
+keywords = ["graph", "agent", "workflow", "dsl"]
+categories = ["asynchronous"]
 
 [dependencies]
 nano-agent-cache.workspace = true
