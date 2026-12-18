@@ -24,8 +24,14 @@
 pub mod bridge;
 pub mod builder;
 pub mod catalog;
+pub mod functions;
 pub mod generate;
 pub mod messages;
+
+pub use functions::{
+    AgentFunction, FnAgentFunction, FunctionRegistry, HANDLER_ERROR, PendingCalls, PendingError,
+    UNKNOWN_FUNCTION,
+};
 
 pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, parse_agent_messages};
 pub mod registry;

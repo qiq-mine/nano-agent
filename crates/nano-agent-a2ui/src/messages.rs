@@ -137,6 +137,12 @@ pub struct FunctionError {
     pub message: String,
 }
 
+impl std::fmt::Display for FunctionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
 impl FunctionError {
     /// Creates an error with the given code and message.
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
