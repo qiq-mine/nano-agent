@@ -44,6 +44,8 @@
 /// Workspace version shared by all crates.
 pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// A2UI protocol types and graph bridge.
+pub use nano_agent_a2ui as a2ui;
 /// In-memory node result cache.
 pub use nano_agent_cache as cache;
 /// Channel trait and the built-in state reducers.

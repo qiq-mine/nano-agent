@@ -11,6 +11,7 @@ keywords = ["graph", "agent", "workflow", "checkpoint"]
 categories = ["asynchronous"]
 
 [dependencies]
+nano-agent-a2ui.workspace = true
 nano-agent-cache.workspace = true
 nano-agent-channels.workspace = true
 nano-agent-checkpoint.workspace = true

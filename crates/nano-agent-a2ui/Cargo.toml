@@ -1,0 +1,19 @@
+[package]
+name = "nano-agent-a2ui"
+description = "A2UI (Agent-to-User Interface) protocol types and bridge for nano-agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["a2ui", "generative-ui", "agent"]
+categories = ["asynchronous"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+nano-agent-types.workspace = true
+
+[lints]
+workspace = true

@@ -653,6 +653,7 @@ name = "nano-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "nano-agent-a2ui",
  "nano-agent-cache",
  "nano-agent-channels",
  "nano-agent-checkpoint",
@@ -668,6 +669,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nano-agent-a2ui"
+version = "0.1.0"
+dependencies = [
+ "nano-agent-types",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
