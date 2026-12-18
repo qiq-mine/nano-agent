@@ -21,10 +21,17 @@
 
 #![warn(missing_docs)]
 
+pub mod bridge;
 pub mod builder;
 pub mod catalog;
 pub mod messages;
 pub mod registry;
+
+pub use bridge::{
+    BridgeError, DataModelProjection, action_to_command, action_to_command_for_interrupt, ask_ui,
+    bind_interrupt, outbound_messages, render, request_approval_ui, resume_value, send, send_all,
+    translate,
+};
 
 pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface_id};
 
