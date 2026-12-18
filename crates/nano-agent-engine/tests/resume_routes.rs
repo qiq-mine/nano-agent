@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nano_agent_channels::{ErasedChannel, LastValue, Topic};
 use nano_agent_checkpoint::{CheckpointSaver, MemorySaver};
-use nano_agent_engine::{Engine, NodeOutput, NodeSpec};
+use nano_agent_engine::{Engine, NodeError, NodeOutput, NodeSpec};
 use nano_agent_types::constants::{END, INTERRUPT, START};
-use nano_agent_types::{Command, Resume, RunnableConfig};
+use nano_agent_types::{Command, ErrorCode, NodeId, Resume, RunnableConfig, Send};
 use serde_json::{Value, json};
 
 fn saver() -> Arc<dyn CheckpointSaver> {
@@ -155,4 +155,142 @@ async fn resume_command_goto_target_runs() {
     assert_eq!(done["stage"], json!("asked"));
     assert_eq!(done["extra"], json!(true));
     assert_eq!(extra_runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn one_of_three_sends_resumes_with_its_original_arg() {
+    let engine = Engine::builder()
+        .add_channel("results", || {
+            ErasedChannel::new(Topic::<i64>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("producer", |_ctx, _input| {
+            Ok(NodeOutput::new()
+                .with_send(Send::new("worker", json!(1)))
+                .with_send(Send::new("worker", json!(2)))
+                .with_send(Send::new("worker", json!(3))))
+        }))
+        .add_node(NodeSpec::from_fn("worker", |ctx, _input| {
+            let arg = ctx
+                .send_arg()
+                .and_then(Value::as_i64)
+                .ok_or_else(|| NodeError::failed("missing send arg"))?;
+            if arg == 2 {
+                let _answer = ctx.interrupt(json!({ "arg": 2 }))?;
+            }
+            Ok(NodeOutput::update("results", json!(arg)))
+        }))
+        .add_edge(START, "producer")
+        .add_edge("worker", END)
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid multi-send graph");
+    let config = config("three-sends-one-interrupt");
+
+    let paused = engine
+        .invoke(json!({}), &config)
+        .await
+        .expect("one worker pauses");
+    assert_eq!(paused[INTERRUPT].as_array().map(Vec::len), Some(1));
+    assert_eq!(paused["results"], json!([1, 3]));
+
+    let snapshot = engine.get_state(&config).await.expect("paused snapshot");
+    assert_eq!(snapshot.tasks.len(), 1);
+    assert_eq!(snapshot.tasks[0].name, NodeId::new("worker"));
+    assert_eq!(snapshot.tasks[0].state, Some(json!(2)));
+    assert_eq!(snapshot.tasks[0].interrupts.len(), 1);
+
+    let done = engine
+        .invoke(Command::resume(Resume::single(json!(true))), &config)
+        .await
+        .expect("resume the interrupted send");
+    assert!(done.get(INTERRUPT).is_none());
+    assert_eq!(done["results"], json!([1, 3, 2]));
+}
+
+#[tokio::test]
+async fn parallel_sends_interrupt_by_id_without_crosstalk() {
+    let engine = Engine::builder()
+        .add_channel("pairs", || {
+            ErasedChannel::new(Topic::<Value>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("producer", |_ctx, _input| {
+            Ok(NodeOutput::new()
+                .with_send(Send::new("worker", json!("a")))
+                .with_send(Send::new("worker", json!("b")))
+                .with_send(Send::new("worker", json!("c"))))
+        }))
+        .add_node(NodeSpec::from_fn("worker", |ctx, _input| {
+            let arg = ctx
+                .send_arg()
+                .cloned()
+                .ok_or_else(|| NodeError::failed("missing send arg"))?;
+            let answer = ctx.interrupt(json!({ "arg": arg }))?;
+            Ok(NodeOutput::update(
+                "pairs",
+                json!({ "arg": arg, "answer": answer }),
+            ))
+        }))
+        .add_edge(START, "producer")
+        .add_edge("worker", END)
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid multi-interrupt send graph");
+    let config = config("three-sends-all-interrupt");
+
+    let paused = engine
+        .invoke(json!({}), &config)
+        .await
+        .expect("every send pauses");
+    let interrupts = paused[INTERRUPT].as_array().expect("interrupt array");
+    assert_eq!(interrupts.len(), 3);
+    let mut ids = interrupts
+        .iter()
+        .map(|interrupt| interrupt["id"].as_str().expect("id").to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "interrupt ids must distinguish tasks");
+
+    let error = engine
+        .invoke(Command::resume(Resume::single(json!("ambiguous"))), &config)
+        .await
+        .expect_err("single resume is ambiguous");
+    assert_eq!(error.error_code(), ErrorCode::UnknownInterrupt);
+    assert!(
+        error.to_string().contains("ambiguous"),
+        "expected an ambiguity error, got {error}"
+    );
+
+    let mut answers = std::collections::BTreeMap::new();
+    for interrupt in interrupts {
+        let id = interrupt["id"].as_str().expect("id").to_owned();
+        let arg = interrupt["value"]["arg"].as_str().expect("arg");
+        let answer = match arg {
+            "a" => "A",
+            "b" => "B",
+            "c" => "C",
+            other => panic!("unexpected arg {other}"),
+        };
+        answers.insert(id, json!(answer));
+    }
+    let done = engine
+        .invoke(Command::resume(Resume::by_id(answers)), &config)
+        .await
+        .expect("by-id resume");
+    let pairs = done["pairs"].as_array().expect("pairs");
+    assert_eq!(pairs.len(), 3);
+    for pair in pairs {
+        let arg = pair["arg"].as_str().expect("arg");
+        let answer = pair["answer"].as_str().expect("answer");
+        let expected = match arg {
+            "a" => "A",
+            "b" => "B",
+            "c" => "C",
+            other => panic!("unexpected arg {other}"),
+        };
+        assert_eq!(
+            answer, expected,
+            "answer for {arg} crossed with another task"
+        );
+    }
 }

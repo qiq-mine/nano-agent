@@ -51,7 +51,7 @@ async fn ctx_interrupt_resumes_with_single_value_and_by_id() {
     let interrupts = paused[INTERRUPT].as_array().expect("interrupt array");
     assert_eq!(interrupts.len(), 1);
     assert_eq!(interrupts[0]["value"]["question"], json!("approve?"));
-    assert_eq!(interrupt_id(&paused), "ask:0:0");
+    assert_eq!(interrupt_id(&paused), "0:ask:0:0");
 
     let snapshot = engine.get_state(&config).await.expect("paused snapshot");
     assert_eq!(snapshot.next, vec![NodeId::new("ask")]);
