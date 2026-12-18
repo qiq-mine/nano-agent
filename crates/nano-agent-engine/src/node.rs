@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -108,6 +109,24 @@ where
     }
 }
 
+struct AsyncFnNode<F> {
+    func: F,
+}
+
+#[async_trait]
+impl<F, Fut> NodeFn for AsyncFnNode<F>
+where
+    F: Fn(&NodeContext, Value) -> Fut + Send + Sync,
+    Fut: Future<Output = NodeResult<NodeOutput>> + Send + 'static,
+{
+    type State = Value;
+    type Output = NodeOutput;
+
+    async fn call(&self, ctx: &NodeContext, input: Value) -> NodeResult<NodeOutput> {
+        (self.func)(ctx, input).await
+    }
+}
+
 /// Structured result produced by a node.
 ///
 /// `updates` writes state channels, `goto` and `sends` route execution, and
@@ -199,6 +218,26 @@ impl NodeSpec {
         F: Fn(&NodeContext, Value) -> NodeResult<NodeOutput> + Send + Sync + 'static,
     {
         Self::new(name, FnNode::new(func))
+    }
+
+    /// Creates a node from a closure that returns a future.
+    ///
+    /// The future must be `'static`. Clone any data taken from `ctx` before
+    /// the first `.await`; [`NodeContext`] is cheap to clone.
+    ///
+    /// ```
+    /// use nano_agent_engine::{NodeOutput, NodeSpec};
+    ///
+    /// let _spec = NodeSpec::from_async_fn("worker", |_ctx, _input| async {
+    ///     Ok(NodeOutput::new())
+    /// });
+    /// ```
+    pub fn from_async_fn<F, Fut>(name: impl Into<NodeId>, func: F) -> Self
+    where
+        F: Fn(&NodeContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NodeResult<NodeOutput>> + Send + 'static,
+    {
+        Self::new(name, AsyncFnNode { func })
     }
 
     /// Creates a node from an already erased runnable.
