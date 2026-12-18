@@ -21,8 +21,11 @@
 
 #![warn(missing_docs)]
 
+pub mod builder;
 pub mod catalog;
 pub mod messages;
+
+pub use builder::{SurfaceBuilder, component, data_path, event_action};
 
 pub use catalog::{
     BASIC_CATALOG_ID, BASIC_COMPONENTS, BASIC_FUNCTIONS, Catalog, ValidationError, select_catalog,
