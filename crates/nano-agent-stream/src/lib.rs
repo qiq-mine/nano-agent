@@ -39,7 +39,7 @@ pub use nano_agent_types::{
 /// Default buffer size for [`stream_channel`].
 pub const DEFAULT_STREAM_BUFFER: usize = 1024;
 
-const fn mode_bit(mode: StreamMode) -> u8 {
+const fn mode_bit(mode: StreamMode) -> u16 {
     match mode {
         StreamMode::Values => 1 << 0,
         StreamMode::Updates => 1 << 1,
@@ -49,20 +49,33 @@ const fn mode_bit(mode: StreamMode) -> u8 {
         StreamMode::Messages => 1 << 5,
         StreamMode::Custom => 1 << 6,
         StreamMode::Tools => 1 << 7,
+        StreamMode::A2ui => 1 << 8,
     }
+}
+
+const fn all_mode_bits() -> u16 {
+    let mut bits = 0u16;
+    let mut index = 0;
+    while index < StreamMode::ALL.len() {
+        bits |= mode_bit(StreamMode::ALL[index]);
+        index += 1;
+    }
+    bits
 }
 
 /// A compact set of enabled [`StreamMode`] values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StreamModes {
-    bits: u8,
+    bits: u16,
 }
 
 impl StreamModes {
     /// An empty mode set.
     pub const NONE: Self = Self { bits: 0 };
     /// All stream modes.
-    pub const ALL: Self = Self { bits: u8::MAX };
+    pub const ALL: Self = Self {
+        bits: all_mode_bits(),
+    };
 
     /// Returns an empty mode set.
     pub const fn none() -> Self {
@@ -286,6 +299,17 @@ impl StreamWriter {
             return false;
         }
         self.send_part(StreamPart::Custom {
+            ns: self.namespace.clone(),
+            data: data.into(),
+        })
+    }
+
+    /// Emits an A2UI agent-to-renderer envelope in `a2ui` mode.
+    pub fn send_a2ui(&self, data: impl Into<Value>) -> bool {
+        if !self.enabled(StreamMode::A2ui) {
+            return false;
+        }
+        self.send_part(StreamPart::A2ui {
             ns: self.namespace.clone(),
             data: data.into(),
         })
@@ -628,6 +652,19 @@ mod tests {
         assert!(child.send(json!(1)));
         let part = receiver.recv().await.expect("namespaced part");
         assert_eq!(part.namespace(), &["child".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn writer_emits_a2ui_parts_when_enabled() {
+        let (writer, mut receiver) = stream_channel([StreamMode::A2ui]);
+        assert!(!writer.send_custom(json!({ "version": "1.0" })));
+        assert!(writer.send_a2ui(json!({
+            "version": "1.0",
+            "deleteSurface": { "surfaceId": "s1" }
+        })));
+        let part = receiver.recv().await.expect("a2ui part");
+        assert_eq!(part.mode(), StreamMode::A2ui);
+        assert_eq!(StreamModes::all().len(), StreamMode::ALL.len());
     }
 
     #[tokio::test]

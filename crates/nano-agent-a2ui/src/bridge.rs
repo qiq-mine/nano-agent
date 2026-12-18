@@ -13,7 +13,7 @@
 
 use nano_agent_engine::{NodeContext, NodeError, NodeResult};
 use nano_agent_prebuilt::interrupt::approval_answer;
-use nano_agent_types::{Command, Interrupt, Resume, StreamPart};
+use nano_agent_types::{Command, Interrupt, Resume, StreamMode, StreamPart};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -42,10 +42,13 @@ pub enum BridgeError {
 
 /// Sends one agent message through the node's stream writer.
 ///
-/// Returns `false` when streaming is disabled for the mode in use, the
-/// receiver is gone, or the bounded buffer is full.
+/// Uses the native `a2ui` stream mode when the run enabled it, and falls
+/// back to `custom` otherwise (the P0 transport). Returns `false` when
+/// neither mode is enabled, the receiver is gone, or the bounded buffer
+/// is full.
 pub fn send(ctx: &NodeContext, message: &AgentMessage) -> bool {
     match serde_json::to_value(message) {
+        Ok(value) if ctx.writer().enabled(StreamMode::A2ui) => ctx.writer().send_a2ui(value),
         Ok(value) => ctx.writer().send_custom(value),
         Err(_) => false,
     }
@@ -118,8 +121,9 @@ pub fn request_approval_ui(
 /// `custom` parts whose payload is an A2UI envelope (or wraps one under an
 /// `"a2ui"` key) yield that message; all other parts yield nothing.
 pub fn outbound_messages(part: &StreamPart) -> Vec<AgentMessage> {
-    let StreamPart::Custom { data, .. } = part else {
-        return Vec::new();
+    let data = match part {
+        StreamPart::Custom { data, .. } | StreamPart::A2ui { data, .. } => data,
+        _ => return Vec::new(),
     };
     parse_custom(data).into_iter().collect()
 }
@@ -260,6 +264,13 @@ mod tests {
             data: json!({ "progress": 50 }),
         };
         assert!(outbound_messages(&plain).is_empty());
+
+        // Native a2ui-mode parts carry the same envelope.
+        let native = StreamPart::A2ui {
+            ns: Vec::new(),
+            data: serde_json::to_value(AgentMessage::delete_surface("s3")).expect("envelope"),
+        };
+        assert_eq!(outbound_messages(&native).len(), 1);
     }
 
     #[test]

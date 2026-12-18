@@ -33,11 +33,13 @@ pub enum StreamMode {
     Custom,
     /// Tool call lifecycle events.
     Tools,
+    /// A2UI agent-to-renderer messages (payload is the protocol envelope).
+    A2ui,
 }
 
 impl StreamMode {
     /// All stream modes in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Values,
         Self::Updates,
         Self::Checkpoints,
@@ -46,6 +48,7 @@ impl StreamMode {
         Self::Messages,
         Self::Custom,
         Self::Tools,
+        Self::A2ui,
     ];
 
     /// Returns the lowercase string form of this mode.
@@ -59,6 +62,7 @@ impl StreamMode {
             Self::Messages => "messages",
             Self::Custom => "custom",
             Self::Tools => "tools",
+            Self::A2ui => "a2ui",
         }
     }
 }
@@ -87,6 +91,7 @@ impl FromStr for StreamMode {
             "messages" => Ok(Self::Messages),
             "custom" => Ok(Self::Custom),
             "tools" => Ok(Self::Tools),
+            "a2ui" => Ok(Self::A2ui),
             other => Err(UnknownStreamMode(other.to_owned())),
         }
     }
@@ -291,6 +296,14 @@ pub enum StreamPart {
         /// Tool event payload.
         data: ToolStreamEvent,
     },
+    /// A2UI agent-to-renderer message envelope as JSON.
+    A2ui {
+        /// Namespace path of the emitting graph.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ns: Vec<String>,
+        /// A2UI envelope (`{"version":"1.0", <message-key>: {...}}`).
+        data: Value,
+    },
 }
 
 impl StreamPart {
@@ -305,6 +318,7 @@ impl StreamPart {
             Self::Tasks { .. } => StreamMode::Tasks,
             Self::Debug { .. } => StreamMode::Debug,
             Self::Tools { .. } => StreamMode::Tools,
+            Self::A2ui { .. } => StreamMode::A2ui,
         }
     }
 
@@ -318,7 +332,8 @@ impl StreamPart {
             | Self::Checkpoints { ns, .. }
             | Self::Tasks { ns, .. }
             | Self::Debug { ns, .. }
-            | Self::Tools { ns, .. } => ns,
+            | Self::Tools { ns, .. }
+            | Self::A2ui { ns, .. } => ns,
         }
     }
 }
@@ -451,6 +466,16 @@ mod tests {
                 },
             },
             "tools",
+        );
+        roundtrip(
+            &StreamPart::A2ui {
+                ns: vec!["sub".into()],
+                data: json!({
+                    "version": "1.0",
+                    "deleteSurface": { "surfaceId": "s1" }
+                }),
+            },
+            "a2ui",
         );
     }
 
