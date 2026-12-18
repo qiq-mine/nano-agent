@@ -1,8 +1,11 @@
 # 图编排引擎 Rust 重构计划
 
+> 状态：S0–S10 已合并。本文保留当时的模块划分，不再作为待办清单。  
+> 当前能力、crate 表和基准数字见仓库根目录 README。  
 > 对照的图编排库源码提交：`e9711e6a0177877dde3ba2dfa08dbba69f678a7e`（2026-12-15）  
-> 目标仓库：本仓库（nano-agent）  
 > 写法约定：文档只按功能模块描述，不出现对照库的产品名。
+
+已知还没做的能力记在 issue 里，不在这里继续扩范围：子图节点（#29）、`Command` goto 的超步划分（#30）、`interrupt_before` 的合成载荷（#31）。
 
 ## 1. 背景与目标
 
@@ -50,7 +53,7 @@
 
 ## 4. 建议的 Rust 工程布局
 
-建议用 Cargo workspace（名称可再定，这里按职责占位）：
+Cargo workspace 按下面的职责拆分。sqlite、postgres、prebuilt 三个 crate 已经在仓库里，不再是后期计划。
 
 ```text
 nano-agent/
@@ -68,11 +71,11 @@ nano-agent/
     rust-图编排重构计划.md   # 本文
 ```
 
-后期可再拆：
+已经落地的后端和预置 crate：
 
 - `nano-agent-checkpoint-sqlite`
 - `nano-agent-checkpoint-postgres`
-- `nano-agent-prebuilt`（工具节点等）
+- `nano-agent-prebuilt`（工具节点、模型循环、审批中断）
 
 依赖方向（单向）：
 
@@ -392,19 +395,19 @@ pub trait NodeFn: Send + Sync {
 
 ## 6. 阶段总表（推荐节奏）
 
-| 阶段 | 模块 | 交付物 | 预估重心 |
-|------|------|--------|----------|
-| S0 | 仓库骨架 | workspace、CI、空门面 crate | 轻 |
-| S1 | A 类型 | 类型与错误、JSON 往返 | 轻 |
-| S2 | B 通道 | 内置通道 + 测试 | 中 |
-| S3 | C 检查点 | trait + MemorySaver + serde | 中 |
-| S4 | D 引擎 | 超步循环、invoke、基础恢复 | **重** |
-| S5 | E DSL | StateGraph → compile | 中 |
-| S6 | F 流式 | stream API | 中 |
-| S7 | G 中断与命令 | 人工介入闭环 | 中 |
-| S8 | H 存储与缓存 | Store/Cache 内存实现 | 中 |
-| S9 | I 函数式 | 可选 | 轻 |
-| S10 | J 后端与预置 | SQLite/Postgres、prebuilt | 重 |
+| 阶段 | 状态 | 模块 | 交付物 |
+|------|------|------|--------|
+| S0 | 已完成 | 仓库 | workspace、CI、门面 crate |
+| S1 | 已完成 | A 类型 | 类型与错误、JSON 往返 |
+| S2 | 已完成 | B 通道 | 内置通道 + 测试 |
+| S3 | 已完成 | C 检查点 | trait + MemorySaver + serde |
+| S4 | 已完成 | D 引擎 | 超步循环、invoke、基础恢复 |
+| S5 | 已完成 | E DSL | StateGraph → compile |
+| S6 | 已完成 | F 流式 | stream API |
+| S7 | 已完成 | G 中断与命令 | 人工介入闭环 |
+| S8 | 已完成 | H 存储与缓存 | Store/Cache 内存实现 |
+| S9 | 已完成 | I 函数式 | 入口与任务 |
+| S10 | 已完成 | J 后端与预置 | SQLite/Postgres、prebuilt |
 
 每阶段结束：合并前必须有「可运行示例 + 自动化测试」；示例放在 `examples/`。
 
@@ -436,12 +439,14 @@ pub trait NodeFn: Send + Sync {
 4. **conformance**：多种 `CheckpointSaver` 共用一套测试。
 5. **文档测试**：`rustdoc` 示例 `cargo test --doc`。
 
-## 10. 建议的第一步（S0 + S1）
+## 10. 第一步记录（S0 + S1，已完成）
 
-1. 建好 workspace 与空 crate，开 `deny(warnings)` 与基础 CI。
+下面是开工时的步骤，都已经做完：
+
+1. 建好 workspace 与 crate，开 `deny(warnings)` 与基础 CI。
 2. 落地 `nano-agent-types`：`NodeId`、`Send`、`Command`、`Interrupt`、`RetryPolicy`、错误枚举。
-3. 写本文档的「类型对照表」附录（实现时补全）。
-4. 不接模型、不接网络，只保证类型与仓库可编译。
+3. 类型对照表见 [类型对照表.md](类型对照表.md)。
+4. 模型调用留在示例里，用环境变量读密钥，不进库的依赖。
 
 ---
 
