@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -182,6 +183,55 @@ where
             func(ctx, state)
         };
         self.nodes.push(NodeSpec::from_fn(name, runnable));
+        self
+    }
+
+    /// Adds a node whose body returns a future.
+    ///
+    /// Existing synchronous [`add_node`](Self::add_node) closures are unchanged.
+    /// The future must be `'static`, so clone [`NodeContext`] before the first
+    /// `.await` when the body needs it across an await point.
+    ///
+    /// ```
+    /// use nano_agent_engine::NodeOutput;
+    /// use nano_agent_graph::{GraphState, StateGraph, StateSchema};
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    /// struct Unit;
+    ///
+    /// impl GraphState for Unit {
+    ///     fn schema() -> StateSchema {
+    ///         StateSchema::new()
+    ///     }
+    /// }
+    ///
+    /// let _graph = StateGraph::<Unit>::new().add_async_node("worker", |_ctx, _state| async {
+    ///     Ok(NodeOutput::new())
+    /// });
+    /// ```
+    pub fn add_async_node<F, Fut>(mut self, name: impl Into<NodeId>, func: F) -> Self
+    where
+        S: 'static,
+        F: Fn(&NodeContext, S) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NodeResult<NodeOutput>> + Send + 'static,
+    {
+        let name = name.into();
+        let runnable = move |ctx: &NodeContext, _input: Value| {
+            let started = match S::from_state(ctx.state()) {
+                Ok(state) => Ok(func(ctx, state)),
+                Err(error) => Err(NodeError::failed(format!(
+                    "failed to decode graph state: {error}"
+                ))),
+            };
+            async move {
+                match started {
+                    Ok(future) => future.await,
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        self.nodes.push(NodeSpec::from_async_fn(name, runnable));
         self
     }
 
