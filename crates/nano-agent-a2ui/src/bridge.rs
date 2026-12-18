@@ -94,7 +94,7 @@ pub fn ask_ui(
 /// Renders an approval surface and pauses for the answer.
 ///
 /// The answering action's context must decode like
-/// [`approval_answer`](nano_agent_prebuilt::interrupt::approval_answer):
+/// `approval_answer`:
 /// a boolean, or an object with an `approved` boolean.
 pub fn request_approval_ui(
     ctx: &NodeContext,
