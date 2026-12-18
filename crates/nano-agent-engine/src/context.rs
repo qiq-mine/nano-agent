@@ -106,8 +106,10 @@ impl NodeContext {
     /// [`NodeError::Interrupted`] carrying `value` as the interrupt payload.
     /// When the node is re-executed with `nano_agent_types::Command::resume`,
     /// the matching answer is returned as `Ok` so the node can continue.
-    /// Interrupt identifiers are assigned deterministically from the node,
-    /// super-step, and call order within the node.
+    /// Interrupt identifiers are `{task_id}:{call}`. `task_id` is the
+    /// deterministic id of this task (`{step}:{node}:{index}`) and `call` is
+    /// the zero-based index of [`interrupt`](Self::interrupt) inside that
+    /// task, so tasks that share a node do not collide.
     pub fn interrupt(&self, value: impl Into<Value>) -> NodeResult<Value> {
         let call = self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(answer) = self.resume_values.get(call) {
