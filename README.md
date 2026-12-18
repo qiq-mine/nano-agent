@@ -87,6 +87,7 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 - `nano_agent::checkpoint::MemorySaver`：进程内检查点
 - `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
 - `nano_agent::prebuilt`：消息、工具节点、模型循环
+- `nano_agent::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
 - `nano_agent::engine`：直接搭引擎，不经过 DSL
 
 ## 本地开发
@@ -123,3 +124,4 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-agent-store` | 跨会话存储 |
 | `nano-agent-cache` | 节点结果缓存 |
 | `nano-agent-prebuilt` | 预置对话组件（工具、模型循环、审批中断） |
+| `nano-agent-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |
