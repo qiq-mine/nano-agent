@@ -24,6 +24,9 @@
 pub mod builder;
 pub mod catalog;
 pub mod messages;
+pub mod registry;
+
+pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface_id};
 
 pub use builder::{SurfaceBuilder, component, data_path, event_action};
 
