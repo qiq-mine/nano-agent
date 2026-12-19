@@ -1,0 +1,155 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+@layer base {
+  :root,
+  .light,
+  [data-theme="light"] {
+    color-scheme: light;
+
+    /* Warm editorial palette from docs/design.md */
+    --color-primary: #cc785c;
+    --color-primary-active: #a9583e;
+    --color-primary-disabled: #e6dfd8;
+    --color-ink: #141413;
+    --color-body: #3d3d3a;
+    --color-body-strong: #252523;
+    --color-muted: #6c6a64;
+    --color-muted-soft: #8e8b82;
+    --color-hairline: #e6dfd8;
+    --color-hairline-soft: #ebe6df;
+    --color-canvas: #faf9f5;
+    --color-surface-soft: #f5f0e8;
+    --color-surface-card: #efe9de;
+    --color-surface-cream-strong: #e8e0d2;
+    --color-surface-dark: #181715;
+    --color-surface-dark-elevated: #252320;
+    --color-surface-dark-soft: #1f1e1b;
+    --color-on-primary: #ffffff;
+    --color-on-dark: #faf9f5;
+    --color-on-dark-soft: #a09d96;
+    --color-accent-teal: #5db8a6;
+    --color-accent-amber: #e8a55a;
+    --color-success: #5db872;
+    --color-warning: #d4a017;
+    --color-error: #c64545;
+
+    /* HeroUI v3 theme variable bindings */
+    --background: #faf9f5;
+    --foreground: #141413;
+    --surface: #efe9de;
+    --surface-foreground: #141413;
+    --surface-secondary: #f5f0e8;
+    --surface-secondary-foreground: #141413;
+    --surface-tertiary: #e8e0d2;
+    --surface-tertiary-foreground: #141413;
+    --overlay: #faf9f5;
+    --overlay-foreground: #141413;
+    --muted: #6c6a64;
+    --default: #efe9de;
+    --default-foreground: #141413;
+    --accent: #cc785c;
+    --accent-foreground: #ffffff;
+    --accent-hover: #a9583e;
+    --success: #5db872;
+    --success-foreground: #141413;
+    --warning: #d4a017;
+    --warning-foreground: #141413;
+    --danger: #c64545;
+    --danger-foreground: #ffffff;
+    --border: #e6dfd8;
+    --separator: #ebe6df;
+    --focus: #cc785c;
+    --link: #cc785c;
+    --field-background: #faf9f5;
+    --field-foreground: #141413;
+    --field-placeholder: #8e8b82;
+    --field-border: #e6dfd8;
+    --field-border-width: 1px;
+    --radius: 0.5rem;
+    --field-radius: 0.5rem;
+    --surface-shadow: none;
+    --field-shadow: none;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-body);
+    font-family: "StyreneB", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+  }
+}
+
+/* Typography voice from docs/design.md */
+.font-display {
+  font-family: "Copernicus", "Tiempos Headline", "Cormorant Garamond", Georgia, serif;
+  font-weight: 400;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.display-xl {
+  font-family: "Copernicus", "Tiempos Headline", "Cormorant Garamond", Georgia, serif;
+  font-size: clamp(2.15rem, 4vw, 3.25rem);
+  font-weight: 400;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  color: var(--color-ink);
+}
+
+.display-md {
+  font-family: "Copernicus", "Tiempos Headline", "Cormorant Garamond", Georgia, serif;
+  font-size: clamp(1.65rem, 2.5vw, 2.25rem);
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  color: var(--color-ink);
+}
+
+.display-sm {
+  font-family: "Copernicus", "Tiempos Headline", "Cormorant Garamond", Georgia, serif;
+  font-size: 1.75rem;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+.caption-uppercase {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+}
+
+/* Editorial input focus ring (3px coral @ 15% alpha per docs/design.md) */
+.editorial-input {
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  border: 1px solid var(--color-hairline);
+  border-radius: 8px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.editorial-input:focus,
+.editorial-input:focus-within {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(204, 120, 92, 0.15);
+}
+
+/* Dark product chrome card */
+.dark-chrome-surface {
+  background-color: var(--color-surface-dark);
+  color: var(--color-on-dark);
+  border-radius: 12px;
+}
+
+.dark-chrome-code {
+  background-color: var(--color-surface-dark-soft);
+  border: 1px solid rgba(250, 249, 245, 0.08);
+  border-radius: 8px;
+}

@@ -1,2 +1,5 @@
 /target
 **/*.rs.bk
+/app/node_modules
+/app/dist
+
