@@ -65,6 +65,12 @@ pub const BASIC_FUNCTIONS: &[&str] = &[
     "not",
 ];
 
+/// Catalog id of nano-agent's extended A2UI catalog (basic plus `Diff`).
+pub const EXTENDED_CATALOG_ID: &str = "https://nano-agent.dev/a2ui/catalogs/extended/v1";
+
+/// Component names added by [`Catalog::extended`] beyond [`BASIC_COMPONENTS`].
+pub const EXTENDED_COMPONENTS: &[&str] = &["Diff"];
+
 /// Error returned when a message violates a catalog or surface structure.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ValidationError {
@@ -226,6 +232,402 @@ enum FunctionUse {
     AgentReceive,
 }
 
+fn basic_component_schemas() -> BTreeMap<String, Value> {
+    let dynamic_string = || json!({ "oneOf": [{ "type": "string" }, { "type": "object" }] });
+    let dynamic_boolean = || json!({ "oneOf": [{ "type": "boolean" }, { "type": "object" }] });
+    let dynamic_number = || json!({ "oneOf": [{ "type": "number" }, { "type": "object" }] });
+    let dynamic_string_list = || json!({ "oneOf": [{ "type": "array" }, { "type": "object" }] });
+    let weight = || json!({ "type": "number" });
+    let date_time_bound = || {
+        json!({
+            "allOf": [
+                dynamic_string(),
+                {
+                    "if": { "type": "string" },
+                    "then": {
+                        "oneOf": [
+                            { "format": "date" },
+                            { "format": "time" },
+                            { "format": "date-time" }
+                        ]
+                    }
+                }
+            ]
+        })
+    };
+    let icon_names = json!([
+        "accountCircle",
+        "add",
+        "arrowBack",
+        "arrowForward",
+        "attachFile",
+        "calendarToday",
+        "call",
+        "camera",
+        "check",
+        "close",
+        "delete",
+        "download",
+        "edit",
+        "event",
+        "error",
+        "fastForward",
+        "favorite",
+        "favoriteOff",
+        "folder",
+        "help",
+        "home",
+        "info",
+        "locationOn",
+        "lock",
+        "lockOpen",
+        "mail",
+        "menu",
+        "moreVert",
+        "moreHoriz",
+        "notificationsOff",
+        "notifications",
+        "pause",
+        "payment",
+        "person",
+        "phone",
+        "photo",
+        "play",
+        "print",
+        "refresh",
+        "rewind",
+        "search",
+        "send",
+        "settings",
+        "share",
+        "shoppingCart",
+        "skipNext",
+        "skipPrevious",
+        "star",
+        "starHalf",
+        "starOff",
+        "stop",
+        "upload",
+        "visibility",
+        "visibilityOff",
+        "volumeDown",
+        "volumeMute",
+        "volumeOff",
+        "volumeUp",
+        "warning"
+    ]);
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        "Text".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Text" },
+                "text": dynamic_string(),
+                "variant": { "type": "string", "enum": ["caption", "body"] },
+                "weight": weight()
+            },
+            "required": ["component", "text"]
+        }),
+    );
+    schemas.insert(
+        "Image".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Image" },
+                "url": dynamic_string(),
+                "description": dynamic_string(),
+                "fit": {
+                    "type": "string",
+                    "enum": ["contain", "cover", "fill", "none", "scaleDown"]
+                },
+                "variant": {
+                    "type": "string",
+                    "enum": ["icon", "avatar", "smallFeature", "mediumFeature", "largeFeature", "header"]
+                },
+                "weight": weight()
+            },
+            "required": ["component", "url"]
+        }),
+    );
+    schemas.insert(
+        "Icon".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Icon" },
+                "name": {
+                    "oneOf": [
+                        { "type": "string", "enum": icon_names },
+                        { "type": "object" }
+                    ]
+                },
+                "weight": weight()
+            },
+            "required": ["component", "name"]
+        }),
+    );
+    schemas.insert(
+        "Video".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Video" },
+                "url": dynamic_string(),
+                "posterUrl": dynamic_string(),
+                "weight": weight()
+            },
+            "required": ["component", "url"]
+        }),
+    );
+    schemas.insert(
+        "AudioPlayer".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "AudioPlayer" },
+                "url": dynamic_string(),
+                "description": dynamic_string(),
+                "weight": weight()
+            },
+            "required": ["component", "url"]
+        }),
+    );
+    for name in ["Row", "Column"] {
+        schemas.insert(
+            name.to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "component": { "const": name },
+                    "children": dynamic_string_list(),
+                    "justify": {
+                        "type": "string",
+                        "enum": ["center", "end", "spaceAround", "spaceBetween", "spaceEvenly", "start", "stretch"]
+                    },
+                    "align": { "type": "string", "enum": ["start", "center", "end", "stretch"] },
+                    "weight": weight()
+                },
+                "required": ["component", "children"]
+            }),
+        );
+    }
+    schemas.insert(
+        "List".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "List" },
+                "children": dynamic_string_list(),
+                "direction": { "type": "string", "enum": ["vertical", "horizontal"] },
+                "align": { "type": "string", "enum": ["start", "center", "end", "stretch"] },
+                "weight": weight()
+            },
+            "required": ["component", "children"]
+        }),
+    );
+    schemas.insert(
+        "Card".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Card" },
+                "child": dynamic_string(),
+                "weight": weight()
+            },
+            "required": ["component", "child"]
+        }),
+    );
+    schemas.insert(
+        "Tabs".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Tabs" },
+                "tabs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": dynamic_string(),
+                            "child": dynamic_string()
+                        },
+                        "required": ["title", "child"],
+                        "additionalProperties": false
+                    }
+                },
+                "weight": weight()
+            },
+            "required": ["component", "tabs"]
+        }),
+    );
+    schemas.insert(
+        "Modal".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Modal" },
+                "trigger": dynamic_string(),
+                "content": dynamic_string(),
+                "weight": weight()
+            },
+            "required": ["component", "trigger", "content"]
+        }),
+    );
+    schemas.insert(
+        "Divider".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Divider" },
+                "axis": { "type": "string", "enum": ["horizontal", "vertical"] },
+                "weight": weight()
+            },
+            "required": ["component"]
+        }),
+    );
+    schemas.insert(
+        "Button".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Button" },
+                "child": dynamic_string(),
+                "variant": { "type": "string", "enum": ["default", "primary", "borderless"] },
+                "action": { "type": "object" },
+                "weight": weight()
+            },
+            "required": ["component", "child", "action"]
+        }),
+    );
+    schemas.insert(
+        "TextField".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "TextField" },
+                "label": dynamic_string(),
+                "value": dynamic_string(),
+                "placeholder": dynamic_string(),
+                "variant": {
+                    "type": "string",
+                    "enum": ["longText", "number", "shortText", "obscured"]
+                },
+                "weight": weight()
+            },
+            "required": ["component", "label", "value"]
+        }),
+    );
+    schemas.insert(
+        "CheckBox".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "CheckBox" },
+                "label": dynamic_string(),
+                "value": dynamic_boolean(),
+                "weight": weight()
+            },
+            "required": ["component", "label", "value"]
+        }),
+    );
+    schemas.insert(
+        "ChoicePicker".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "ChoicePicker" },
+                "label": dynamic_string(),
+                "variant": {
+                    "type": "string",
+                    "enum": ["multipleSelection", "mutuallyExclusive"]
+                },
+                "options": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": dynamic_string(),
+                            "value": { "type": "string" }
+                        },
+                        "required": ["label", "value"],
+                        "additionalProperties": false
+                    }
+                },
+                "value": dynamic_string_list(),
+                "displayStyle": { "type": "string", "enum": ["checkbox", "chips"] },
+                "filterable": { "type": "boolean" },
+                "weight": weight()
+            },
+            "required": ["component", "options", "value"]
+        }),
+    );
+    schemas.insert(
+        "Slider".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "Slider" },
+                "label": dynamic_string(),
+                "min": { "type": "number" },
+                "max": { "type": "number" },
+                "value": dynamic_number(),
+                "steps": { "type": "integer", "minimum": 1 },
+                "weight": weight()
+            },
+            "required": ["component", "value", "max"]
+        }),
+    );
+    schemas.insert(
+        "DateTimeInput".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "component": { "const": "DateTimeInput" },
+                "value": dynamic_string(),
+                "enableDate": { "type": "boolean" },
+                "enableTime": { "type": "boolean" },
+                "min": date_time_bound(),
+                "max": date_time_bound(),
+                "label": dynamic_string(),
+                "weight": weight()
+            },
+            "required": ["component", "value"]
+        }),
+    );
+    schemas
+}
+
+fn diff_component_schema() -> Value {
+    let dynamic_string = || json!({ "oneOf": [{ "type": "string" }, { "type": "object" }] });
+    json!({
+        "type": "object",
+        "properties": {
+            "component": { "const": "Diff" },
+            "title": dynamic_string(),
+            "lines": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": dynamic_string(),
+                        "kind": {
+                            "type": "string",
+                            "enum": ["unchanged", "added", "removed", "from_ctx"]
+                        }
+                    },
+                    "required": ["text"],
+                    "additionalProperties": false
+                }
+            },
+            "weight": { "type": "number" }
+        },
+        "required": ["component", "lines"]
+    })
+}
+
 impl Catalog {
     /// Parses a catalog document from JSON text.
     pub fn from_json(text: &str) -> Result<Self, ValidationError> {
@@ -353,9 +755,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// The official basic catalog (names plus function boundary metadata).
+    /// The official basic catalog (component schemas plus function boundary metadata).
     pub fn basic() -> Self {
-        let component_schema = || json!({ "type": "object" });
         let function_schema = |name: &str| {
             let return_type = match name {
                 "formatString" | "formatNumber" | "formatCurrency" | "formatDate" | "pluralize" => {
@@ -391,15 +792,33 @@ impl Catalog {
                 instead of embedding data in components. Use only component and function \
                 names from this catalog; never emit HTML or script."
                 .to_owned(),
-            components: BASIC_COMPONENTS
-                .iter()
-                .map(|name| ((*name).to_owned(), component_schema()))
-                .collect(),
+            components: basic_component_schemas(),
             functions: BASIC_FUNCTIONS
                 .iter()
                 .map(|name| ((*name).to_owned(), function_schema(name)))
                 .collect(),
         }
+    }
+
+    /// The basic catalog plus the declarative `Diff` component.
+    ///
+    /// `Diff` is a nano-agent extension component for rewrite/added/from_ctx
+    /// highlighting (`lines: [{ text, kind }]` with `kind` one of
+    /// `unchanged`, `added`, `removed`, `from_ctx`). Renderers advertise
+    /// support through [`RendererCapabilities`] using [`EXTENDED_CATALOG_ID`];
+    /// callers that need stock-only UI can continue using [`Catalog::basic`].
+    pub fn extended() -> Self {
+        let mut catalog = Self::basic();
+        catalog.id = EXTENDED_CATALOG_ID.to_owned();
+        catalog.instructions.push_str(
+            "\nThe extended catalog also declares Diff for change highlighting: \
+             {\"component\":\"Diff\",\"lines\":[{\"text\":\"...\",\"kind\":\"added\"}]}; \
+             kind is one of unchanged, added, removed, from_ctx.",
+        );
+        catalog
+            .components
+            .insert("Diff".to_owned(), diff_component_schema());
+        catalog
     }
 
     /// Returns whether the catalog declares `name` as a component.
@@ -716,6 +1135,12 @@ impl Catalog {
                     )?;
                 }
             }
+        }
+        if component_catalog == self.id
+            && let Some(component_type) = component.component_type()
+            && let Some(schema) = self.components.get(component_type)
+        {
+            validate_against_schema(&Value::Object(component.0.clone()), schema)?;
         }
         Ok(())
     }
@@ -1496,7 +1921,10 @@ fn invalid_child_list(
 /// Supports `type` (string or array), `const`, `enum`, `required`,
 /// `properties`, `additionalProperties`, `items`, `minItems`, `maxItems`,
 /// `minProperties`, `maxProperties`, `minLength`, `maxLength`, numeric
-/// bounds, `allOf`, `anyOf`, `oneOf`, `not`, and `if`/`then`/`else`.
+/// bounds, `allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`, string
+/// `format` (`date`, `time`, `date-time`), and string `pattern` (the
+/// dependency-free regular-expression subset documented in `pattern.rs`).
+/// Unknown `format` names are ignored, per JSON Schema annotation semantics.
 pub fn validate_against_schema(value: &Value, schema: &Value) -> Result<(), ValidationError> {
     validate_at(value, schema, schema, "$", 0)
 }
@@ -1693,6 +2121,26 @@ fn validate_at(
                         format!("string must have at most {max_length} characters"),
                     ));
                 }
+                if let Some(pattern) = object.get("pattern").and_then(Value::as_str) {
+                    match crate::pattern::is_match(pattern, text) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(schema_error(
+                                location,
+                                format!("string does not match pattern {pattern:?}"),
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(schema_error(
+                                location,
+                                format!("invalid pattern {pattern:?}: {error}"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(format) = object.get("format").and_then(Value::as_str) {
+                    validate_string_format(text, format, location)?;
+                }
             }
             if let Some(number) = value.as_f64() {
                 validate_number(number, object, location)?;
@@ -1810,6 +2258,136 @@ fn validate_number(
         return Err(schema_error(location, format!("value must be < {maximum}")));
     }
     Ok(())
+}
+
+fn validate_string_format(text: &str, format: &str, location: &str) -> Result<(), ValidationError> {
+    let valid = match format {
+        "date" => is_valid_date(text),
+        "time" => is_valid_time(text, false),
+        "date-time" => is_valid_date_time(text),
+        _ => return Ok(()),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(schema_error(
+            location,
+            format!("string does not match format `{format}`"),
+        ))
+    }
+}
+
+fn is_valid_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Some(year) = parse_ascii_digits(&bytes[0..4]) else {
+        return false;
+    };
+    let Some(month) = parse_ascii_digits(&bytes[5..7]) else {
+        return false;
+    };
+    let Some(day) = parse_ascii_digits(&bytes[8..10]) else {
+        return false;
+    };
+    let Some(max_day) = days_in_month(year, month) else {
+        return false;
+    };
+    day >= 1 && day <= max_day
+}
+
+fn is_valid_date_time(text: &str) -> bool {
+    let Some((date, rest)) = text.split_once(['T', 't']) else {
+        return false;
+    };
+    is_valid_date(date) && is_valid_time(rest, true)
+}
+
+fn is_valid_time(text: &str, require_offset: bool) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 5 || bytes[2] != b':' {
+        return false;
+    }
+    let Some(hour) = parse_ascii_digits(&bytes[0..2]) else {
+        return false;
+    };
+    let Some(minute) = parse_ascii_digits(&bytes[3..5]) else {
+        return false;
+    };
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+    let mut index = 5;
+    if bytes.get(index) == Some(&b':') {
+        if bytes.len() < index + 3 {
+            return false;
+        }
+        let Some(second) = parse_ascii_digits(&bytes[index + 1..index + 3]) else {
+            return false;
+        };
+        if second > 59 {
+            return false;
+        }
+        index += 3;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == start {
+            return false;
+        }
+    }
+    if index == bytes.len() {
+        return !require_offset;
+    }
+    match bytes[index] {
+        b'Z' | b'z' => index += 1,
+        b'+' | b'-' => {
+            if bytes.len() != index + 6 || bytes[index + 3] != b':' {
+                return false;
+            }
+            let Some(offset_hour) = parse_ascii_digits(&bytes[index + 1..index + 3]) else {
+                return false;
+            };
+            let Some(offset_minute) = parse_ascii_digits(&bytes[index + 4..index + 6]) else {
+                return false;
+            };
+            if offset_hour > 23 || offset_minute > 59 {
+                return false;
+            }
+            index += 6;
+        }
+        _ => return false,
+    }
+    index == bytes.len()
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut value = 0u32;
+    for byte in bytes {
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        _ => return None,
+    };
+    Some(days)
 }
 
 fn matches_type(value: &Value, types: &Value) -> bool {
@@ -2441,6 +3019,143 @@ mod tests {
             )),
             Err(ValidationError::InvalidField { .. })
         ));
+    }
+
+    #[test]
+    fn basic_component_schemas_validate_required_fields() {
+        let catalog = Catalog::basic();
+        for name in BASIC_COMPONENTS {
+            let schema = catalog.components.get(*name).expect("schema declared");
+            assert_ne!(schema, &json!({ "type": "object" }), "{name} schema");
+        }
+        let valid = vec![
+            Component::new("root", "Column").with("children", json!(["picker", "when"])),
+            Component::new("picker", "ChoicePicker")
+                .with("label", "Pick")
+                .with("options", json!([{ "label": "A", "value": "a" }]))
+                .with("value", json!({ "@path": "/pick" })),
+            Component::new("when", "DateTimeInput")
+                .with("label", "When")
+                .with("value", json!({ "@path": "/when" }))
+                .with("enableDate", true)
+                .with("min", "2026-01-01"),
+        ];
+        catalog
+            .validate_components("s", &valid, true)
+            .expect("valid form components");
+
+        let mut missing_value = valid.clone();
+        missing_value[1] = Component::new("picker", "ChoicePicker")
+            .with("options", json!([{ "label": "A", "value": "a" }]));
+        assert!(matches!(
+            catalog.validate_components("s", &missing_value, true),
+            Err(ValidationError::SchemaViolation { .. })
+        ));
+
+        let mut bad_option = valid.clone();
+        bad_option[1] = Component::new("picker", "ChoicePicker")
+            .with("options", json!([{ "label": "A", "value": 1 }]))
+            .with("value", json!([]));
+        assert!(matches!(
+            catalog.validate_components("s", &bad_option, true),
+            Err(ValidationError::SchemaViolation { .. })
+        ));
+
+        let mut bad_date = valid;
+        bad_date[2] = Component::new("when", "DateTimeInput")
+            .with("value", "")
+            .with("min", "2026-02-30");
+        assert!(matches!(
+            catalog.validate_components("s", &bad_date, true),
+            Err(ValidationError::SchemaViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn extended_catalog_declares_diff_component() {
+        let basic = Catalog::basic();
+        assert!(!basic.has_component("Diff"));
+        let extended = Catalog::extended();
+        assert_eq!(extended.id, EXTENDED_CATALOG_ID);
+        assert!(extended.has_component("Diff"));
+        for name in EXTENDED_COMPONENTS {
+            assert!(extended.has_component(name));
+        }
+        let components = vec![Component::new("root", "Diff").with(
+            "lines",
+            json!([
+                { "text": "same", "kind": "unchanged" },
+                { "text": "new", "kind": "added" },
+                { "text": "ctx", "kind": "from_ctx" }
+            ]),
+        )];
+        extended
+            .validate_components("s", &components, true)
+            .expect("diff surface");
+        let bad = vec![
+            Component::new("root", "Diff").with("lines", json!([{ "text": "x", "kind": "bogus" }])),
+        ];
+        assert!(matches!(
+            extended.validate_components("s", &bad, true),
+            Err(ValidationError::SchemaViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn schema_validation_checks_date_time_formats() {
+        let date = json!({ "type": "string", "format": "date" });
+        validate_against_schema(&json!("2024-02-29"), &date).expect("leap day");
+        validate_against_schema(&json!("2026-12-19"), &date).expect("date");
+        assert!(validate_against_schema(&json!("2025-02-29"), &date).is_err());
+        assert!(validate_against_schema(&json!("2026-13-01"), &date).is_err());
+        assert!(validate_against_schema(&json!("2026-1-01"), &date).is_err());
+
+        let time = json!({ "type": "string", "format": "time" });
+        validate_against_schema(&json!("12:30"), &time).expect("short time");
+        validate_against_schema(&json!("12:30:00.250Z"), &time).expect("offset time");
+        assert!(validate_against_schema(&json!("24:00:00"), &time).is_err());
+        assert!(validate_against_schema(&json!("12:60:00"), &time).is_err());
+
+        let date_time = json!({ "type": "string", "format": "date-time" });
+        validate_against_schema(&json!("2026-12-18T00:00:00Z"), &date_time).expect("utc");
+        validate_against_schema(&json!("2026-12-18T08:00:00+08:00"), &date_time).expect("offset");
+        assert!(validate_against_schema(&json!("2026-12-18 00:00:00"), &date_time).is_err());
+        assert!(validate_against_schema(&json!("2026-02-30T00:00:00Z"), &date_time).is_err());
+
+        validate_against_schema(
+            &json!("anything"),
+            &json!({ "type": "string", "format": "custom" }),
+        )
+        .expect("unknown format is an annotation");
+    }
+
+    #[test]
+    fn schema_validation_checks_pattern_subset() {
+        let identifier = json!({
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        });
+        validate_against_schema(&json!("valid_id"), &identifier).expect("identifier");
+        assert!(validate_against_schema(&json!("1bad"), &identifier).is_err());
+        assert!(validate_against_schema(&json!("has-dash"), &identifier).is_err());
+
+        let search = json!({ "pattern": "\\d{4}-\\d{2}-\\d{2}" });
+        validate_against_schema(&json!("date 2026-12-19 ok"), &search).expect("unanchored search");
+        assert!(validate_against_schema(&json!("date 26-12-19"), &search).is_err());
+
+        let alternation = json!({ "pattern": "^(cat|dog)s?$" });
+        validate_against_schema(&json!("cats"), &alternation).expect("alternation");
+        validate_against_schema(&json!("dog"), &alternation).expect("alternative");
+        assert!(validate_against_schema(&json!("cow"), &alternation).is_err());
+
+        let negated = json!({ "pattern": "^[^0-9]+$" });
+        validate_against_schema(&json!("abc"), &negated).expect("negated class");
+        assert!(validate_against_schema(&json!("ab1"), &negated).is_err());
+
+        let unsupported = json!({ "pattern": "(?=x)" });
+        let error =
+            validate_against_schema(&json!("x"), &unsupported).expect_err("lookahead rejected");
+        assert!(error.to_string().contains("unsupported group"));
     }
 
     #[test]

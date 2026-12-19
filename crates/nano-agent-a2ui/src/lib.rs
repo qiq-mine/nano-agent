@@ -27,6 +27,7 @@ pub mod catalog;
 pub mod functions;
 pub mod generate;
 pub mod messages;
+mod pattern;
 
 pub use functions::{
     AgentFunction, CALL_ID_CONFLICT, FnAgentFunction, FunctionRegistry, HANDLER_ERROR,
@@ -49,8 +50,9 @@ pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface
 pub use builder::{SurfaceBuilder, component, data_path, event_action};
 
 pub use catalog::{
-    BASIC_CATALOG_ID, BASIC_COMPONENTS, BASIC_FUNCTIONS, Catalog, ValidationError, select_catalog,
-    surface_catalog_supported, validate_against_schema,
+    BASIC_CATALOG_ID, BASIC_COMPONENTS, BASIC_FUNCTIONS, Catalog, EXTENDED_CATALOG_ID,
+    EXTENDED_COMPONENTS, ValidationError, select_catalog, surface_catalog_supported,
+    validate_against_schema,
 };
 
 pub use messages::{
