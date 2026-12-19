@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { EvalStage } from '../components/EvalStage';
 import { IntakeComposer } from '../components/IntakeComposer';
+import { ProtocolInspector } from '../components/ProtocolInspector';
 import type { Action } from '../a2ui/types';
 import { EVAL_CASES, type EvalCase } from '../intake/cases';
 import {
@@ -155,6 +156,17 @@ export function EvalA2uiDemoPage({ principal }: EvalA2uiDemoPageProps) {
           <EvalStage session={session} runError={runError} onAction={handleAction} />
         </div>
       </section>
+
+      {/* Band 3: Dark product chrome inspector, audit timeline & 20-case benchmark */}
+      <ProtocolInspector
+        session={session}
+        ctx={ctx}
+        input={input}
+        onJumpToCase={(evalCase) => {
+          handleSelectCase(evalCase);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
     </main>
   );
 }
