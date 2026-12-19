@@ -37,9 +37,11 @@ pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, pars
 pub mod registry;
 
 pub use bridge::{
-    BridgeError, DataModelProjection, action_to_command, action_to_command_for_interrupt, ask_ui,
-    bind_interrupt, outbound_messages, render, request_approval_ui, resume_value, send, send_all,
-    translate, try_send, try_send_all,
+    ActionMetadata, ActionResume, BridgeError, DataModelProjection, action_resume_value,
+    action_to_command, action_to_command_for_interrupt,
+    action_to_command_for_interrupt_with_metadata, ask_ui, ask_ui_with_schema, bind_interrupt,
+    outbound_messages, render, request_approval_ui, resume_value, send, send_all, translate,
+    try_send, try_send_all,
 };
 
 pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface_id};

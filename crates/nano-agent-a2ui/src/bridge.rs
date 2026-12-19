@@ -17,6 +17,7 @@ use nano_agent_engine::{NodeContext, NodeError, NodeResult};
 use nano_agent_prebuilt::interrupt::approval_answer;
 use nano_agent_stream::StreamSendError;
 use nano_agent_types::{Command, Interrupt, Resume, StreamMode, StreamPart};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -257,6 +258,29 @@ pub fn ask_ui(
     ask_ui_inner(ctx, surface_id, messages, payload, None)
 }
 
+/// Like [`ask_ui`], but attaches a `response_schema` to the interrupt so the
+/// renderer's action context is validated before it reaches the node.
+///
+/// The schema applies to [`Action::context_value`] (the resume value of
+/// [`ask_ui`]); use this for dynamically generated forms or confirmation
+/// cards that need inbound validation, mirroring
+/// [`request_approval_ui`]'s built-in approval schema.
+pub fn ask_ui_with_schema(
+    ctx: &NodeContext,
+    surface_id: &str,
+    messages: &[AgentMessage],
+    payload: impl Into<Value>,
+    response_schema: impl Into<Value>,
+) -> NodeResult<Value> {
+    ask_ui_inner(
+        ctx,
+        surface_id,
+        messages,
+        payload,
+        Some(response_schema.into()),
+    )
+}
+
 /// Renders an approval surface and pauses for the answer.
 ///
 /// Attaches the default approval response schema (a boolean, or an object
@@ -358,6 +382,84 @@ pub fn resume_value(action: &Action) -> Value {
     action.context_value()
 }
 
+/// Interaction metadata carried by a renderer [`Action`], without the
+/// resolved component context.
+///
+/// Attached to the enriched resume payload produced by
+/// [`action_to_command_for_interrupt_with_metadata`] so nodes can route on
+/// the action name/component and audit the interaction timestamp without
+/// duplicating that data in every button context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionMetadata {
+    /// Event name declared on the originating component.
+    pub name: String,
+    /// Surface where the interaction originated.
+    #[serde(rename = "surfaceId")]
+    pub surface_id: String,
+    /// Component that triggered the action.
+    #[serde(rename = "sourceComponentId")]
+    pub source_component_id: String,
+    /// Catalog of the originating component, when different from the surface default.
+    #[serde(rename = "catalogId", default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    /// ISO 8601 timestamp of the interaction.
+    pub timestamp: String,
+    /// Resolved human-readable message for the conversation, when present.
+    #[serde(
+        rename = "userMessage",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_message: Option<String>,
+    /// Optional action-level extension metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+impl From<&Action> for ActionMetadata {
+    fn from(action: &Action) -> Self {
+        Self {
+            name: action.name.clone(),
+            surface_id: action.surface_id.clone(),
+            source_component_id: action.source_component_id.clone(),
+            catalog_id: action.catalog_id.clone(),
+            timestamp: action.timestamp.clone(),
+            user_message: action.user_message.clone(),
+            metadata: action.metadata.clone(),
+        }
+    }
+}
+
+/// Resume payload combining the action context with its interaction metadata.
+///
+/// Serialized as `{"context": <action.context>, "action": <ActionMetadata>}`.
+/// The `context` field is the value validated against the interrupt's
+/// `response_schema`; the surrounding envelope never reaches that schema.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionResume {
+    /// Resolved `action.context`; this is the value checked by schema validation.
+    pub context: Value,
+    /// Interaction metadata from the action.
+    pub action: ActionMetadata,
+}
+
+impl ActionResume {
+    /// Builds a resume payload from a renderer action.
+    pub fn from_action(action: &Action) -> Self {
+        Self {
+            context: action.context_value(),
+            action: ActionMetadata::from(action),
+        }
+    }
+}
+
+/// The enriched resume payload for an action: context plus intact metadata
+/// (action name, source component id, timestamp, user message, and any
+/// action-level metadata).
+pub fn action_resume_value(action: &Action) -> Value {
+    json!(ActionResume::from_action(action))
+}
+
 fn validate_action_fields(action: &Action) -> Result<(), BridgeError> {
     if action.name.trim().is_empty() {
         return Err(BridgeError::EmptyActionField { field: "name" });
@@ -392,6 +494,32 @@ pub fn action_to_command(action: &Action, interrupt_id: &str) -> Result<Command,
     Ok(Command::resume(Resume::by_id(
         std::collections::BTreeMap::from([(interrupt_id.to_owned(), resume_value(action))]),
     )))
+}
+
+fn validate_action_for_interrupt(
+    action: &Action,
+    interrupt: &Interrupt,
+) -> Result<(), BridgeError> {
+    validate_action_fields(action)?;
+    if let Some(expected) = interrupt.value.get("surfaceId") {
+        let expected = expected.as_str().ok_or_else(|| {
+            BridgeError::MalformedInterruptMetadata("surfaceId must be a string".to_owned())
+        })?;
+        if expected != action.surface_id {
+            return Err(BridgeError::SurfaceMismatch {
+                expected: expected.to_owned(),
+                actual: action.surface_id.clone(),
+            });
+        }
+    }
+    check_expected_action(action, interrupt)?;
+    if let Some(schema) = &interrupt.response_schema {
+        validate_against_schema(&resume_value(action), schema)?;
+    }
+    if interrupt.id.is_empty() {
+        return Err(BridgeError::EmptyInterruptId);
+    }
+    Ok(())
 }
 
 fn check_expected_action(action: &Action, interrupt: &Interrupt) -> Result<(), BridgeError> {
@@ -435,31 +563,34 @@ fn check_expected_action(action: &Action, interrupt: &Interrupt) -> Result<(), B
 /// action name/source component, and that its context satisfies the
 /// interrupt's `response_schema`, if declared.
 /// Action context is untrusted input — treat it like a tool argument.
+///
+/// The resumed value is only [`Action::context_value`]. Use
+/// [`action_to_command_for_interrupt_with_metadata`] when the node also needs
+/// the action name, source component, or timestamp for routing/audit.
 pub fn action_to_command_for_interrupt(
     action: &Action,
     interrupt: &Interrupt,
 ) -> Result<Command, BridgeError> {
-    validate_action_fields(action)?;
-    if let Some(expected) = interrupt.value.get("surfaceId") {
-        let expected = expected.as_str().ok_or_else(|| {
-            BridgeError::MalformedInterruptMetadata("surfaceId must be a string".to_owned())
-        })?;
-        if expected != action.surface_id {
-            return Err(BridgeError::SurfaceMismatch {
-                expected: expected.to_owned(),
-                actual: action.surface_id.clone(),
-            });
-        }
-    }
-    check_expected_action(action, interrupt)?;
-    if let Some(schema) = &interrupt.response_schema {
-        validate_against_schema(&resume_value(action), schema)?;
-    }
-    if interrupt.id.is_empty() {
-        return Err(BridgeError::EmptyInterruptId);
-    }
+    validate_action_for_interrupt(action, interrupt)?;
     Ok(Command::resume(Resume::by_id(
         std::collections::BTreeMap::from([(interrupt.id.clone(), resume_value(action))]),
+    )))
+}
+
+/// Like [`action_to_command_for_interrupt`], but resumes with an
+/// [`ActionResume`] envelope carrying both the validated context and the
+/// action metadata (name, source component id, timestamp, user message, and
+/// action-level metadata).
+///
+/// The `response_schema` still validates only `action.context`; validation
+/// and expected-action checks are identical to the context-only variant.
+pub fn action_to_command_for_interrupt_with_metadata(
+    action: &Action,
+    interrupt: &Interrupt,
+) -> Result<Command, BridgeError> {
+    validate_action_for_interrupt(action, interrupt)?;
+    Ok(Command::resume(Resume::by_id(
+        std::collections::BTreeMap::from([(interrupt.id.clone(), action_resume_value(action))]),
     )))
 }
 
@@ -617,6 +748,40 @@ mod tests {
             action_to_command_for_interrupt(&action("approval:1", json!({})), &malformed),
             Err(BridgeError::MalformedInterruptMetadata(_))
         ));
+    }
+
+    #[test]
+    fn metadata_resume_command_preserves_action_details() {
+        let interrupt = Interrupt::new(json!({ "surfaceId": "approval:1" }))
+            .with_id("i1")
+            .with_response_schema(json!({
+                "type": "object",
+                "required": ["approved"],
+                "properties": { "approved": { "type": "boolean" } }
+            }));
+        let mut answer = action("approval:1", json!({ "approved": true }));
+        answer.user_message = Some("Approved".into());
+        answer.metadata = Some(json!({ "client": "web" }));
+
+        let command =
+            action_to_command_for_interrupt_with_metadata(&answer, &interrupt).expect("command");
+        let encoded = serde_json::to_value(&command).expect("serialize");
+        let value = &encoded["resume"]["value"]["i1"];
+        assert_eq!(value["context"], json!({ "approved": true }));
+        assert_eq!(value["action"]["name"], json!("approve"));
+        assert_eq!(value["action"]["surfaceId"], json!("approval:1"));
+        assert_eq!(value["action"]["sourceComponentId"], json!("btn"));
+        assert_eq!(value["action"]["timestamp"], json!("2026-12-18T00:00:00Z"));
+        assert_eq!(value["action"]["userMessage"], json!("Approved"));
+        assert_eq!(value["action"]["metadata"], json!({ "client": "web" }));
+
+        // The response schema still validates only the embedded context.
+        let error = action_to_command_for_interrupt_with_metadata(
+            &action("approval:1", json!({ "approved": "yes" })),
+            &interrupt,
+        )
+        .expect_err("schema violation");
+        assert!(matches!(error, BridgeError::Schema(_)));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use nano_agent_a2ui::{
-    Action, AgentMessage, Catalog, Component, SurfaceBuilder, action_to_command_for_interrupt,
-    ask_ui, bind_interrupt, emit_parsed_node, outbound_messages, request_approval_ui,
+    Action, AgentMessage, BridgeError, Catalog, Component, SurfaceBuilder,
+    action_to_command_for_interrupt, action_to_command_for_interrupt_with_metadata, ask_ui,
+    ask_ui_with_schema, bind_interrupt, emit_parsed_node, outbound_messages, request_approval_ui,
 };
 use nano_agent_checkpoint::MemorySaver;
 use nano_agent_engine::NodeOutput;
@@ -303,4 +304,95 @@ async fn ask_ui_and_emit_parsed_fail_when_delivery_is_disabled() {
         .await
         .expect_err("emit without transport must fail");
     assert!(error.to_string().contains("not enabled"), "{error}");
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct FormState {
+    answer: Value,
+}
+
+impl GraphState for FormState {
+    fn schema() -> StateSchema {
+        StateSchema::new().last_value::<Value>("answer")
+    }
+}
+
+#[tokio::test]
+async fn ask_ui_with_schema_validates_and_metadata_resume_carries_action() {
+    let compiled = StateGraph::<FormState>::new()
+        .add_node("ask", |ctx, _state| {
+            let answer = ask_ui_with_schema(
+                ctx,
+                "form:one",
+                &[AgentMessage::update_components(
+                    "form:one",
+                    vec![Component::new("root", "Text").with("text", "fill")],
+                )],
+                json!({ "kind": "form" }),
+                json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": { "name": { "type": "string", "minLength": 1 } }
+                }),
+            )?;
+            Ok(NodeOutput::update("answer", answer))
+        })
+        .add_edge(nano_agent_types::START, "ask")
+        .add_edge("ask", nano_agent_types::END)
+        .compile(CompileOptions::new().with_checkpointer(Arc::new(MemorySaver::new())))
+        .expect("compile");
+
+    let config = RunnableConfig::new().with_thread_id("schema-form-thread");
+    let (_parts, paused) = compiled
+        .stream(json!({}), &config, [StreamMode::Custom, StreamMode::Values])
+        .await
+        .expect("stream")
+        .collect()
+        .await
+        .expect("collect");
+    let pending: Interrupt =
+        serde_json::from_value(paused[INTERRUPT][0].clone()).expect("interrupt");
+    assert!(pending.response_schema.is_some());
+
+    let mut action = Action {
+        name: "submit".into(),
+        surface_id: "form:one".into(),
+        source_component_id: "root".into(),
+        catalog_id: None,
+        timestamp: "2026-12-18T00:00:00Z".into(),
+        context: json!({ "name": 7 }).as_object().cloned().expect("object"),
+        user_message: None,
+        metadata: None,
+    };
+    assert!(matches!(
+        action_to_command_for_interrupt_with_metadata(&action, &pending),
+        Err(BridgeError::Schema(_))
+    ));
+
+    action.context = json!({ "name": "Ada" })
+        .as_object()
+        .cloned()
+        .expect("object");
+    action.user_message = Some("Ada".into());
+    let command = action_to_command_for_interrupt_with_metadata(&action, &pending)
+        .expect("metadata resume command");
+    let (_parts, finished) = compiled
+        .stream(command, &config, [StreamMode::Custom, StreamMode::Values])
+        .await
+        .expect("resume")
+        .collect()
+        .await
+        .expect("collect resume");
+    assert_eq!(finished["answer"]["context"], json!({ "name": "Ada" }));
+    assert_eq!(finished["answer"]["action"]["name"], json!("submit"));
+    assert_eq!(
+        finished["answer"]["action"]["sourceComponentId"],
+        json!("root")
+    );
+    assert_eq!(
+        finished["answer"]["action"]["timestamp"],
+        json!("2026-12-18T00:00:00Z")
+    );
+    assert_eq!(finished["answer"]["action"]["userMessage"], json!("Ada"));
 }
