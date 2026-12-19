@@ -29,8 +29,8 @@ pub mod generate;
 pub mod messages;
 
 pub use functions::{
-    AgentFunction, FnAgentFunction, FunctionRegistry, HANDLER_ERROR, PendingCalls, PendingError,
-    UNKNOWN_FUNCTION,
+    AgentFunction, CALL_ID_CONFLICT, FnAgentFunction, FunctionRegistry, HANDLER_ERROR,
+    INVALID_FUNCTION_CALL, PendingCalls, PendingError, UNKNOWN_FUNCTION,
 };
 
 pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, parse_agent_messages};
@@ -39,7 +39,7 @@ pub mod registry;
 pub use bridge::{
     BridgeError, DataModelProjection, action_to_command, action_to_command_for_interrupt, ask_ui,
     bind_interrupt, outbound_messages, render, request_approval_ui, resume_value, send, send_all,
-    translate,
+    translate, try_send, try_send_all,
 };
 
 pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface_id};

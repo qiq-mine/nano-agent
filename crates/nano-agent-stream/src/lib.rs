@@ -8,7 +8,9 @@
 //! Events flow through a bounded channel with non-blocking pushes. If the
 //! buffer is full or the receiver has been dropped, the event is discarded
 //! instead of blocking graph execution; `StreamWriter` send methods return
-//! `false` in that case. Consumers should drain the handle promptly for
+//! `false` in that case. Critical callers can use the `try_send_*` variants,
+//! which report [`StreamSendError`] (mode disabled, buffer full, or
+//! disconnected). Consumers should drain the handle promptly for
 //! long-running or chatty graphs.
 //!
 //! ```
@@ -201,6 +203,29 @@ impl From<mpsc::error::TryRecvError> for TryStreamError {
     }
 }
 
+/// Reason a stream event could not be delivered to the bounded channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSendError {
+    /// The stream mode was not enabled on the writer.
+    ModeDisabled(StreamMode),
+    /// No receiver is connected to the writer.
+    Disconnected,
+    /// The bounded channel is full; the event was not queued.
+    Full(StreamMode),
+}
+
+impl fmt::Display for StreamSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModeDisabled(mode) => write!(f, "stream mode `{mode}` is not enabled"),
+            Self::Disconnected => f.write_str("stream receiver is not connected"),
+            Self::Full(mode) => write!(f, "stream buffer is full while emitting `{mode}`"),
+        }
+    }
+}
+
+impl std::error::Error for StreamSendError {}
+
 /// Mode-filtered event writer shared between the engine and node contexts.
 #[derive(Clone)]
 pub struct StreamWriter {
@@ -277,13 +302,26 @@ impl StreamWriter {
     /// Returns `false` when the mode is disabled, the receiver is gone, or the
     /// bounded buffer is full.
     pub fn send_part(&self, part: StreamPart) -> bool {
-        if !self.modes.contains(part.mode()) {
-            return false;
+        self.try_send_part(part).is_ok()
+    }
+
+    /// Emits an already constructed stream part, reporting why delivery failed.
+    ///
+    /// Unlike [`send_part`](Self::send_part), callers that cannot tolerate a
+    /// dropped event (for example A2UI pause messages) can distinguish a
+    /// disabled mode from a full or disconnected buffer.
+    pub fn try_send_part(&self, part: StreamPart) -> Result<(), StreamSendError> {
+        let mode = part.mode();
+        if !self.modes.contains(mode) {
+            return Err(StreamSendError::ModeDisabled(mode));
         }
         let Some(sender) = &self.sender else {
-            return false;
+            return Err(StreamSendError::Disconnected);
         };
-        sender.try_send(part).is_ok()
+        sender.try_send(part).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => StreamSendError::Full(mode),
+            mpsc::error::TrySendError::Closed(_) => StreamSendError::Disconnected,
+        })
     }
 
     /// Emits caller-defined data in `custom` mode.
@@ -295,10 +333,12 @@ impl StreamWriter {
 
     /// Emits caller-defined data in `custom` mode.
     pub fn send_custom(&self, data: impl Into<Value>) -> bool {
-        if !self.enabled(StreamMode::Custom) {
-            return false;
-        }
-        self.send_part(StreamPart::Custom {
+        self.try_send_custom(data).is_ok()
+    }
+
+    /// Emits caller-defined data in `custom` mode, reporting delivery failure.
+    pub fn try_send_custom(&self, data: impl Into<Value>) -> Result<(), StreamSendError> {
+        self.try_send_part(StreamPart::Custom {
             ns: self.namespace.clone(),
             data: data.into(),
         })
@@ -306,10 +346,13 @@ impl StreamWriter {
 
     /// Emits an A2UI agent-to-renderer envelope in `a2ui` mode.
     pub fn send_a2ui(&self, data: impl Into<Value>) -> bool {
-        if !self.enabled(StreamMode::A2ui) {
-            return false;
-        }
-        self.send_part(StreamPart::A2ui {
+        self.try_send_a2ui(data).is_ok()
+    }
+
+    /// Emits an A2UI agent-to-renderer envelope in `a2ui` mode, reporting
+    /// delivery failure.
+    pub fn try_send_a2ui(&self, data: impl Into<Value>) -> Result<(), StreamSendError> {
+        self.try_send_part(StreamPart::A2ui {
             ns: self.namespace.clone(),
             data: data.into(),
         })
@@ -683,6 +726,25 @@ mod tests {
         assert_eq!(
             receiver.try_recv().expect("third event").mode(),
             StreamMode::Custom
+        );
+    }
+
+    #[tokio::test]
+    async fn try_send_reports_mode_full_and_disconnected() {
+        let (writer, receiver) = stream_channel_with_capacity([StreamMode::Custom], 1);
+        assert_eq!(
+            writer.try_send_a2ui(json!({ "version": "1.0" })),
+            Err(StreamSendError::ModeDisabled(StreamMode::A2ui))
+        );
+        writer.try_send_custom(json!(1)).expect("first queued");
+        assert_eq!(
+            writer.try_send_custom(json!(2)),
+            Err(StreamSendError::Full(StreamMode::Custom))
+        );
+        drop(receiver);
+        assert_eq!(
+            writer.try_send_custom(json!(3)),
+            Err(StreamSendError::Disconnected)
         );
     }
 }

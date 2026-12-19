@@ -4,7 +4,7 @@
 //! prompt. Whatever the model returns is untrusted text until
 //! [`parse_agent_messages`] has decoded the envelopes and validated them
 //! against the catalog; only then should a node forward them with
-//! [`emit_parsed`] (via [`crate::bridge::send`]).
+//! [`emit_parsed`] (via [`crate::bridge::try_send_all`]).
 
 use async_trait::async_trait;
 use nano_agent_engine::{NodeContext, NodeResult};
@@ -13,7 +13,7 @@ use nano_agent_types::Result as GraphResult;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::bridge::send;
+use crate::bridge::{BridgeError, try_send_all};
 use crate::catalog::{Catalog, ValidationError};
 use crate::messages::AgentMessage;
 
@@ -29,6 +29,9 @@ pub enum GenerateError {
     /// A decoded message violated the catalog.
     #[error(transparent)]
     Validation(#[from] ValidationError),
+    /// A validated message could not be delivered to the stream.
+    #[error(transparent)]
+    Delivery(#[from] BridgeError),
 }
 
 /// A [`ChatModel`] decorator that teaches the model one catalog.
@@ -145,19 +148,24 @@ pub fn parse_agent_messages(
 
 /// Parses model output and forwards every message through `ctx`'s writer,
 /// returning how many messages were accepted by the stream.
+///
+/// Delivery is all-or-error: if any message cannot be queued (mode disabled,
+/// buffer full, serialization failure, or receiver gone), the call fails
+/// rather than reporting a partial count.
 pub fn emit_parsed(
     ctx: &NodeContext,
     text: &str,
     catalog: &Catalog,
 ) -> Result<usize, GenerateError> {
     let messages = parse_agent_messages(text, catalog)?;
-    Ok(messages.iter().filter(|message| send(ctx, message)).count())
+    try_send_all(ctx, &messages)?;
+    Ok(messages.len())
 }
 
 /// Convenience wrapper returning a [`NodeResult`] for node closures.
 pub fn emit_parsed_node(ctx: &NodeContext, text: &str, catalog: &Catalog) -> NodeResult<usize> {
     emit_parsed(ctx, text, catalog).map_err(|error| {
-        nano_agent_engine::NodeError::failed(format!("invalid A2UI model output: {error}"))
+        nano_agent_engine::NodeError::failed(format!("A2UI model output error: {error}"))
     })
 }
 

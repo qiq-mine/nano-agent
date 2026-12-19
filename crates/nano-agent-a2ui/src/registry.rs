@@ -65,11 +65,20 @@ pub enum RegistryError {
     },
 }
 
+#[derive(Debug, Default)]
+struct RegistryState {
+    surfaces: BTreeMap<String, SurfaceRecord>,
+    /// Interrupt bindings observed before the corresponding surface was
+    /// registered as live. They are adopted by `register_create` without
+    /// making the surface appear created.
+    pending: BTreeMap<String, String>,
+}
+
 /// Tracks live surfaces for one agent process. Clone-cheap via `Arc` at the
 /// call site; internally shared behind a mutex.
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceRegistry {
-    surfaces: Arc<Mutex<BTreeMap<String, SurfaceRecord>>>,
+    state: Arc<Mutex<RegistryState>>,
 }
 
 impl SurfaceRegistry {
@@ -78,8 +87,8 @@ impl SurfaceRegistry {
         Self::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SurfaceRecord>> {
-        self.surfaces
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -91,46 +100,73 @@ impl SurfaceRegistry {
     /// resumed nodes re-execute from the top and must not create it twice).
     /// A live record owned by another thread or catalog is a conflict,
     /// because a surface's catalog is fixed at creation time.
+    ///
+    /// If an interrupt was bound before this call via
+    /// [`bind_interrupts`](Self::bind_interrupts), the pending binding is
+    /// adopted while the surface still reports as newly created.
     pub fn register_create(&self, record: SurfaceRecord) -> Result<bool, RegistryError> {
-        let mut surfaces = self.lock();
-        if let Some(existing) = surfaces.get(&record.surface_id) {
-            let same_thread = existing.thread_id.is_none()
-                || record.thread_id.is_none()
-                || existing.thread_id == record.thread_id;
-            let same_catalog = existing.catalog_id.is_none()
-                || record.catalog_id.is_none()
-                || existing.catalog_id == record.catalog_id;
+        let mut state = self.lock();
+        if state.surfaces.contains_key(&record.surface_id) {
+            let same_thread = state
+                .surfaces
+                .get(&record.surface_id)
+                .is_some_and(|existing| {
+                    existing.thread_id.is_none()
+                        || record.thread_id.is_none()
+                        || existing.thread_id == record.thread_id
+                });
+            let same_catalog = state
+                .surfaces
+                .get(&record.surface_id)
+                .is_some_and(|existing| {
+                    existing.catalog_id.is_none()
+                        || record.catalog_id.is_none()
+                        || existing.catalog_id == record.catalog_id
+                });
             if same_thread && same_catalog {
+                let pending = state.pending.remove(&record.surface_id);
+                if let Some(pending) = pending
+                    && let Some(existing) = state.surfaces.get_mut(&record.surface_id)
+                    && existing.interrupt_id.is_none()
+                {
+                    existing.interrupt_id = Some(pending);
+                }
                 return Ok(false);
             }
             return Err(RegistryError::Conflict {
                 surface_id: record.surface_id,
             });
         }
-        surfaces.insert(record.surface_id.clone(), record);
+        let mut record = record;
+        let pending = state.pending.remove(&record.surface_id);
+        if record.interrupt_id.is_none() {
+            record.interrupt_id = pending;
+        }
+        state.surfaces.insert(record.surface_id.clone(), record);
         Ok(true)
     }
 
-    /// Records the interrupt a surface is waiting on.
+    /// Records the interrupt a live surface is waiting on.
     pub fn bind_interrupt(
         &self,
         surface_id: &str,
         interrupt_id: impl Into<String>,
     ) -> Result<(), RegistryError> {
-        let mut surfaces = self.lock();
-        let record = surfaces
-            .get_mut(surface_id)
-            .ok_or_else(|| RegistryError::UnknownSurface {
-                surface_id: surface_id.to_owned(),
+        let mut state = self.lock();
+        {
+            let record = state.surfaces.get_mut(surface_id).ok_or_else(|| {
+                RegistryError::UnknownSurface {
+                    surface_id: surface_id.to_owned(),
+                }
             })?;
-        record.interrupt_id = Some(interrupt_id.into());
+            record.interrupt_id = Some(interrupt_id.into());
+        }
+        state.pending.remove(surface_id);
         Ok(())
     }
 
     /// Binds interrupts found in a streamed `values` part (or any interrupt
     /// list) whose payload names a `surfaceId`, returning pairs bound.
-    /// Surfaces not yet registered are registered implicitly so resume
-    /// routing works even when the create path ran elsewhere.
     pub fn bind_stream_interrupts(&self, part: &StreamPart) -> usize {
         let StreamPart::Values { interrupts, .. } = part else {
             return 0;
@@ -139,17 +175,22 @@ impl SurfaceRegistry {
     }
 
     /// Binds a slice of interrupts by their payload `surfaceId`.
+    ///
+    /// Unknown surfaces are recorded as pending interrupt bindings only:
+    /// they are not treated as created, so a later real
+    /// [`register_create`](Self::register_create) still returns `Ok(true)`
+    /// and adopts the pending interrupt.
     pub fn bind_interrupts(&self, interrupts: &[Interrupt]) -> usize {
         let mut bound = 0;
+        let mut state = self.lock();
         for interrupt in interrupts {
             if let Some(surface_id) = interrupt_surface_id(&interrupt.value) {
-                let _ = self.register_create(SurfaceRecord::new(surface_id.clone()));
-                if self
-                    .bind_interrupt(&surface_id, interrupt.id.clone())
-                    .is_ok()
-                {
-                    bound += 1;
+                if let Some(record) = state.surfaces.get_mut(&surface_id) {
+                    record.interrupt_id = Some(interrupt.id.clone());
+                } else {
+                    state.pending.insert(surface_id, interrupt.id.clone());
                 }
+                bound += 1;
             }
         }
         bound
@@ -157,47 +198,61 @@ impl SurfaceRegistry {
 
     /// Removes a surface (after `deleteSurface`); its id may be reused.
     pub fn remove(&self, surface_id: &str) -> bool {
-        self.lock().remove(surface_id).is_some()
+        let mut state = self.lock();
+        state.pending.remove(surface_id);
+        state.surfaces.remove(surface_id).is_some()
     }
 
     /// Looks up one live surface.
     pub fn get(&self, surface_id: &str) -> Option<SurfaceRecord> {
-        self.lock().get(surface_id).cloned()
+        self.lock().surfaces.get(surface_id).cloned()
     }
 
     /// Returns whether the surface is currently live.
     pub fn contains(&self, surface_id: &str) -> bool {
-        self.lock().contains_key(surface_id)
+        self.lock().surfaces.contains_key(surface_id)
     }
 
     /// Returns the interrupt id a surface is waiting on, if bound.
     pub fn interrupt_for_surface(&self, surface_id: &str) -> Option<String> {
-        self.lock()
+        let state = self.lock();
+        state
+            .surfaces
             .get(surface_id)
             .and_then(|record| record.interrupt_id.clone())
+            .or_else(|| state.pending.get(surface_id).cloned())
     }
 
     /// Returns the surface waiting on `interrupt_id`, if any.
     pub fn surface_for_interrupt(&self, interrupt_id: &str) -> Option<String> {
-        self.lock()
+        let state = self.lock();
+        state
+            .surfaces
             .values()
             .find(|record| record.interrupt_id.as_deref() == Some(interrupt_id))
             .map(|record| record.surface_id.clone())
+            .or_else(|| {
+                state
+                    .pending
+                    .iter()
+                    .find(|(_, pending)| pending.as_str() == interrupt_id)
+                    .map(|(surface_id, _)| surface_id.clone())
+            })
     }
 
     /// Lists all live surface records.
     pub fn list(&self) -> Vec<SurfaceRecord> {
-        self.lock().values().cloned().collect()
+        self.lock().surfaces.values().cloned().collect()
     }
 
     /// Number of live surfaces.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().surfaces.len()
     }
 
     /// Returns `true` when no surface is live.
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().surfaces.is_empty()
     }
 }
 
@@ -211,8 +266,23 @@ pub fn interrupt_surface_id(value: &Value) -> Option<String> {
 
 /// Builds a collision-resistant surface id from a thread and a local name,
 /// e.g. subgraphs or concurrent agents sharing one renderer conversation.
+///
+/// `%` and `:` inside either component are percent-escaped, so distinct
+/// `(thread_id, name)` pairs cannot alias (for example `("a:b", "c")` and
+/// `("a", "b:c")`).
 pub fn scoped_surface_id(thread_id: &str, name: &str) -> String {
-    format!("{thread_id}:{name}")
+    fn escape(value: &str) -> String {
+        let mut escaped = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '%' => escaped.push_str("%25"),
+                ':' => escaped.push_str("%3A"),
+                _ => escaped.push(ch),
+            }
+        }
+        escaped
+    }
+    format!("{}:{}", escape(thread_id), escape(name))
 }
 
 #[cfg(test)]
@@ -252,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn binds_interrupt_from_payload() {
+    fn binds_interrupt_from_payload_without_faking_surface_creation() {
         let registry = SurfaceRegistry::new();
         let interrupt = Interrupt::new(json!({ "surfaceId": "approval:1", "kind": "approval" }))
             .with_id("0:review:0");
@@ -268,6 +338,26 @@ mod tests {
             registry.surface_for_interrupt("0:review:0").as_deref(),
             Some("approval:1")
         );
+        // Binding an interrupt before create does not make the surface live.
+        assert!(registry.is_empty());
+        assert!(registry.get("approval:1").is_none());
+
+        // The real create still emits and adopts the pending binding.
+        assert!(
+            registry
+                .register_create(SurfaceRecord::new("approval:1"))
+                .expect("real create")
+        );
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            registry.interrupt_for_surface("approval:1").as_deref(),
+            Some("0:review:0")
+        );
+        assert!(
+            !registry
+                .register_create(SurfaceRecord::new("approval:1"))
+                .expect("replay create")
+        );
 
         let part = StreamPart::Values {
             ns: Vec::new(),
@@ -275,6 +365,12 @@ mod tests {
             interrupts: vec![Interrupt::new(json!({ "surfaceId": "approval:2" })).with_id("i2")],
         };
         assert_eq!(registry.bind_stream_interrupts(&part), 1);
+        assert_eq!(registry.len(), 1);
+        assert!(
+            registry
+                .register_create(SurfaceRecord::new("approval:2"))
+                .expect("create 2")
+        );
         assert_eq!(registry.len(), 2);
     }
 
@@ -286,6 +382,12 @@ mod tests {
             scoped_surface_id("thread-1", "approval"),
             "thread-1:approval"
         );
+        assert_ne!(scoped_surface_id("a:b", "c"), scoped_surface_id("a", "b:c"));
+        assert_ne!(
+            scoped_surface_id("a%3Ab", "c"),
+            scoped_surface_id("a:b", "c")
+        );
+        assert_eq!(scoped_surface_id("a:b", "c"), "a%3Ab:c");
         assert_eq!(registry.interrupt_for_surface("nope"), None);
     }
 }

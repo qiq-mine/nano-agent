@@ -64,7 +64,8 @@ async fn main() -> nano_agent_types::Result<()> {
     let compiled = StateGraph::<ApprovalState>::new()
         .add_node("review", |ctx, state| {
             // Renders the card, then pauses. On resume the node replays;
-            // request_approval_ui suppresses re-emitting the surface.
+            // request_approval_ui suppresses re-emitting only the answered
+            // interrupt call, so a later ask_ui in the same node still emits.
             let approved = request_approval_ui(
                 ctx,
                 "approval:deploy",
@@ -116,6 +117,7 @@ async fn main() -> nano_agent_types::Result<()> {
         name: "approve".into(),
         surface_id: "approval:deploy".into(),
         source_component_id: "approve_btn".into(),
+        catalog_id: None,
         timestamp: "2026-12-18T00:00:00Z".into(),
         context: json!({ "approved": true })
             .as_object()

@@ -111,12 +111,42 @@ impl NodeContext {
     /// the zero-based index of [`interrupt`](Self::interrupt) inside that
     /// task, so tasks that share a node do not collide.
     pub fn interrupt(&self, value: impl Into<Value>) -> NodeResult<Value> {
+        self.interrupt_inner(value.into(), None)
+    }
+
+    /// Raises an interrupt that declares the JSON Schema of its resume value.
+    ///
+    /// This is [`interrupt`](Self::interrupt) with a
+    /// [`Interrupt::with_response_schema`] payload so transports can validate
+    /// untrusted resume input before resuming the node.
+    pub fn interrupt_with_response_schema(
+        &self,
+        value: impl Into<Value>,
+        schema: Value,
+    ) -> NodeResult<Value> {
+        self.interrupt_inner(value.into(), Some(schema))
+    }
+
+    /// Returns the zero-based index of the next interrupt this call will raise.
+    ///
+    /// A replayed node can compare this with
+    /// [`resume_values`](Self::resume_values) to tell whether the upcoming
+    /// `interrupt` call was already answered, without suppressing unrelated
+    /// later interactions in the same node.
+    pub fn interrupt_call_index(&self) -> usize {
+        self.interrupt_calls.load(Ordering::SeqCst)
+    }
+
+    fn interrupt_inner(&self, value: Value, schema: Option<Value>) -> NodeResult<Value> {
         let call = self.interrupt_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(answer) = self.resume_values.get(call) {
             return Ok(answer.clone());
         }
-        let interrupt =
-            Interrupt::new(value.into()).with_id(format!("{}:{call}", self.interrupt_prefix));
+        let mut interrupt =
+            Interrupt::new(value).with_id(format!("{}:{call}", self.interrupt_prefix));
+        if let Some(schema) = schema {
+            interrupt = interrupt.with_response_schema(schema);
+        }
         Err(NodeError::Interrupted(interrupt))
     }
 

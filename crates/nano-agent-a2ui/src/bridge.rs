@@ -7,12 +7,15 @@
 //! lines). Inbound, a transport turns a renderer `action` into a resume
 //! [`Command`] with [`action_to_command_for_interrupt`].
 //!
-//! Note the bounded stream channel drops events when full
-//! (`StreamWriter::send_*` returns `false`); transports consuming long runs
-//! must drain promptly so `createSurface` envelopes are not lost.
+//! The bounded stream channel rejects events when full. Critical paths
+//! (`ask_ui`, `request_approval_ui`, `render`, and `emit_parsed`) use the
+//! fallible [`try_send`] family and fail the node instead of silently
+//! pausing a renderer that never received the surface; transports should
+//! still drain promptly.
 
 use nano_agent_engine::{NodeContext, NodeError, NodeResult};
 use nano_agent_prebuilt::interrupt::approval_answer;
+use nano_agent_stream::StreamSendError;
 use nano_agent_types::{Command, Interrupt, Resume, StreamMode, StreamPart};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -38,45 +41,163 @@ pub enum BridgeError {
     /// An empty interrupt id was supplied.
     #[error("interrupt id is empty")]
     EmptyInterruptId,
+    /// A required action field was empty.
+    #[error("action field `{field}` is empty")]
+    EmptyActionField {
+        /// Name of the empty field.
+        field: &'static str,
+    },
+    /// The action was not declared on the interrupt's surface.
+    #[error(
+        "action `{name}` from component `{source_component_id}` was not declared on the waiting surface"
+    )]
+    UnexpectedAction {
+        /// Action name carried by the event.
+        name: String,
+        /// Source component id carried by the event.
+        source_component_id: String,
+    },
+    /// Interrupt metadata describing expected actions was malformed.
+    #[error("malformed interrupt action metadata: {0}")]
+    MalformedInterruptMetadata(String),
+    /// An A2UI stream event could not be delivered.
+    #[error(transparent)]
+    Stream(#[from] StreamSendError),
+    /// An A2UI message could not be serialized.
+    #[error("failed to serialize A2UI message: {0}")]
+    Serialization(String),
+}
+
+impl From<BridgeError> for NodeError {
+    fn from(error: BridgeError) -> Self {
+        NodeError::failed(format!("A2UI bridge error: {error}"))
+    }
+}
+
+/// Sends one agent message through the node's stream writer, reporting why
+/// delivery failed.
+///
+/// Uses the native `a2ui` stream mode when the run configured it, and falls
+/// back to `custom` otherwise (the P0 transport). Unlike the boolean
+/// [`send`] helper, critical paths can distinguish a disabled mode, a full
+/// buffer, and a disconnected receiver.
+pub fn try_send(ctx: &NodeContext, message: &AgentMessage) -> Result<(), BridgeError> {
+    let value = serde_json::to_value(message)
+        .map_err(|error| BridgeError::Serialization(error.to_string()))?;
+    let writer = ctx.writer();
+    if writer.modes().contains(StreamMode::A2ui) {
+        writer.try_send_a2ui(value)?;
+    } else {
+        writer.try_send_custom(value)?;
+    }
+    Ok(())
 }
 
 /// Sends one agent message through the node's stream writer.
 ///
-/// Uses the native `a2ui` stream mode when the run enabled it, and falls
-/// back to `custom` otherwise (the P0 transport). Returns `false` when
-/// neither mode is enabled, the receiver is gone, or the bounded buffer
-/// is full.
+/// Returns `false` when neither mode is enabled, the receiver is gone, or
+/// the bounded buffer is full. Critical A2UI pauses use [`try_send`] or
+/// [`try_send_all`] so a lost message fails the node instead of silently
+/// pausing a renderer that never received the surface.
 pub fn send(ctx: &NodeContext, message: &AgentMessage) -> bool {
-    match serde_json::to_value(message) {
-        Ok(value) if ctx.writer().enabled(StreamMode::A2ui) => ctx.writer().send_a2ui(value),
-        Ok(value) => ctx.writer().send_custom(value),
-        Err(_) => false,
+    try_send(ctx, message).is_ok()
+}
+
+/// Sends every message, reporting the first delivery failure.
+pub fn try_send_all(ctx: &NodeContext, messages: &[AgentMessage]) -> Result<usize, BridgeError> {
+    for message in messages {
+        try_send(ctx, message)?;
     }
+    Ok(messages.len())
 }
 
 /// Sends every message, returning how many the writer accepted.
+///
+/// Stops counting at the first message the writer rejected; callers that
+/// cannot tolerate loss should use [`try_send_all`].
 pub fn send_all(ctx: &NodeContext, messages: &[AgentMessage]) -> usize {
-    messages.iter().filter(|message| send(ctx, message)).count()
+    let mut sent = 0;
+    for message in messages {
+        if send(ctx, message) {
+            sent += 1;
+        } else {
+            break;
+        }
+    }
+    sent
 }
 
-/// Emits `messages` without pausing; the caller decides replay policy.
+/// Emits `messages` without pausing, failing when any message is lost.
 pub fn render(ctx: &NodeContext, messages: &[AgentMessage]) -> NodeResult<usize> {
-    Ok(send_all(ctx, messages))
+    Ok(try_send_all(ctx, messages)?)
 }
 
-/// Emits `messages` (unless this node call is a post-resume replay) and
-/// then raises an interrupt carrying `surfaceId`, pausing the graph until
-/// an [`action_to_command_for_interrupt`] command resumes it. Returns the
-/// resume value — by contract [`Action::context_value`] of the action that
-/// answered the surface.
-pub fn ask_ui(
+/// Derives the agent-event actions declared by `messages` for `surface_id`.
+fn expected_actions(messages: &[AgentMessage], surface_id: &str) -> Vec<(String, String)> {
+    let mut actions = Vec::new();
+    let mut collect = |components: &[crate::messages::Component]| {
+        for component in components {
+            let Some(source_id) = component.id() else {
+                continue;
+            };
+            let Some(event) = component
+                .get("action")
+                .and_then(Value::as_object)
+                .and_then(|action| action.get("event"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let Some(name) = event.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.trim().is_empty() || source_id.is_empty() {
+                continue;
+            }
+            let pair = (name.to_owned(), source_id.to_owned());
+            if !actions.contains(&pair) {
+                actions.push(pair);
+            }
+        }
+    };
+    for message in messages {
+        match message {
+            AgentMessage::CreateSurface(payload) if payload.surface_id == surface_id => {
+                collect(&payload.components);
+            }
+            AgentMessage::UpdateComponents(payload) if payload.surface_id == surface_id => {
+                collect(&payload.components);
+            }
+            _ => {}
+        }
+    }
+    actions
+}
+
+fn approval_response_schema() -> Value {
+    json!({
+        "oneOf": [
+            { "type": "boolean" },
+            {
+                "type": "object",
+                "required": ["approved"],
+                "properties": { "approved": { "type": "boolean" } }
+            }
+        ]
+    })
+}
+
+fn ask_ui_inner(
     ctx: &NodeContext,
     surface_id: &str,
     messages: &[AgentMessage],
     payload: impl Into<Value>,
+    response_schema: Option<Value>,
 ) -> NodeResult<Value> {
-    if !ctx.resumed() {
-        send_all(ctx, messages);
+    let call_index = ctx.interrupt_call_index();
+    let already_answered = ctx.resume_values().get(call_index).is_some();
+    if !already_answered {
+        try_send_all(ctx, messages)?;
     }
     let mut payload = payload.into();
     match &mut payload {
@@ -88,21 +209,67 @@ pub fn ask_ui(
             *other = json!({ "surfaceId": surface_id, "value": inner });
         }
     }
-    ctx.interrupt(payload)
+    if !already_answered {
+        let actions = expected_actions(messages, surface_id);
+        if !actions.is_empty()
+            && let Value::Object(map) = &mut payload
+        {
+            map.insert(
+                "expectedActions".to_owned(),
+                Value::Array(
+                    actions
+                        .into_iter()
+                        .map(|(name, source_component_id)| {
+                            json!({
+                                "name": name,
+                                "sourceComponentId": source_component_id
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
+    }
+    if let Some(schema) = response_schema {
+        ctx.interrupt_with_response_schema(payload, schema)
+    } else {
+        ctx.interrupt(payload)
+    }
+}
+
+/// Emits `messages` unless this interrupt call was already answered on
+/// replay, then raises an interrupt carrying `surfaceId` and the declared
+/// surface actions, pausing the graph until an
+/// [`action_to_command_for_interrupt`] command resumes it.
+///
+/// Replay detection is per interrupt call (via [`NodeContext::interrupt_call_index`]),
+/// so a node that pauses on a second UI request still emits that request's
+/// messages after resuming from the first. Delivery failure of any message
+/// fails the node before the interrupt is raised. Returns the resume value —
+/// by contract [`Action::context_value`] of the action that answered the
+/// surface.
+pub fn ask_ui(
+    ctx: &NodeContext,
+    surface_id: &str,
+    messages: &[AgentMessage],
+    payload: impl Into<Value>,
+) -> NodeResult<Value> {
+    ask_ui_inner(ctx, surface_id, messages, payload, None)
 }
 
 /// Renders an approval surface and pauses for the answer.
 ///
-/// The answering action's context must decode like
-/// `approval_answer`:
-/// a boolean, or an object with an `approved` boolean.
+/// Attaches the default approval response schema (a boolean, or an object
+/// with an `approved` boolean) to the interrupt so untrusted resume input is
+/// validated before it reaches the node. Delivery failure of any message
+/// fails the node before pausing.
 pub fn request_approval_ui(
     ctx: &NodeContext,
     surface_id: &str,
     messages: &[AgentMessage],
     prompt: impl Into<Value>,
 ) -> NodeResult<bool> {
-    let answer = ask_ui(
+    let answer = ask_ui_inner(
         ctx,
         surface_id,
         messages,
@@ -110,6 +277,7 @@ pub fn request_approval_ui(
             "kind": "approval",
             "prompt": prompt.into(),
         }),
+        Some(approval_response_schema()),
     )?;
     approval_answer(&answer).ok_or_else(|| {
         NodeError::failed("approval resume must be a boolean or object with `approved`")
@@ -190,36 +358,109 @@ pub fn resume_value(action: &Action) -> Value {
     action.context_value()
 }
 
+fn validate_action_fields(action: &Action) -> Result<(), BridgeError> {
+    if action.name.trim().is_empty() {
+        return Err(BridgeError::EmptyActionField { field: "name" });
+    }
+    if action.surface_id.trim().is_empty() {
+        return Err(BridgeError::EmptyActionField { field: "surfaceId" });
+    }
+    if action.source_component_id.trim().is_empty() {
+        return Err(BridgeError::EmptyActionField {
+            field: "sourceComponentId",
+        });
+    }
+    if action.timestamp.trim().is_empty() {
+        return Err(BridgeError::EmptyActionField { field: "timestamp" });
+    }
+    if action
+        .catalog_id
+        .as_deref()
+        .is_some_and(|catalog| catalog.trim().is_empty())
+    {
+        return Err(BridgeError::EmptyActionField { field: "catalogId" });
+    }
+    Ok(())
+}
+
 /// Builds a resume command targeting `interrupt_id` with the action context.
 pub fn action_to_command(action: &Action, interrupt_id: &str) -> Result<Command, BridgeError> {
     if interrupt_id.is_empty() {
         return Err(BridgeError::EmptyInterruptId);
     }
+    validate_action_fields(action)?;
     Ok(Command::resume(Resume::by_id(
         std::collections::BTreeMap::from([(interrupt_id.to_owned(), resume_value(action))]),
     )))
 }
 
-/// Builds a resume command for `interrupt`, after checking that the action
-/// came from the interrupt's surface (when its payload names one) and that
-/// its context satisfies the interrupt's `response_schema`, if declared.
+fn check_expected_action(action: &Action, interrupt: &Interrupt) -> Result<(), BridgeError> {
+    let Some(expected) = interrupt.value.get("expectedActions") else {
+        return Ok(());
+    };
+    let expected = expected.as_array().ok_or_else(|| {
+        BridgeError::MalformedInterruptMetadata("expectedActions must be an array".to_owned())
+    })?;
+    for entry in expected {
+        let object = entry.as_object().ok_or_else(|| {
+            BridgeError::MalformedInterruptMetadata(
+                "expectedActions entries must be objects".to_owned(),
+            )
+        })?;
+        let name = object.get("name").and_then(Value::as_str).ok_or_else(|| {
+            BridgeError::MalformedInterruptMetadata(
+                "expectedActions entry is missing string name".to_owned(),
+            )
+        })?;
+        let source_component_id = object
+            .get("sourceComponentId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BridgeError::MalformedInterruptMetadata(
+                    "expectedActions entry is missing string sourceComponentId".to_owned(),
+                )
+            })?;
+        if name == action.name && source_component_id == action.source_component_id {
+            return Ok(());
+        }
+    }
+    Err(BridgeError::UnexpectedAction {
+        name: action.name.clone(),
+        source_component_id: action.source_component_id.clone(),
+    })
+}
+
+/// Builds a resume command for `interrupt`, after checking required action
+/// fields, that the action came from the interrupt's surface and declared
+/// action name/source component, and that its context satisfies the
+/// interrupt's `response_schema`, if declared.
 /// Action context is untrusted input — treat it like a tool argument.
 pub fn action_to_command_for_interrupt(
     action: &Action,
     interrupt: &Interrupt,
 ) -> Result<Command, BridgeError> {
-    if let Some(expected) = interrupt.value.get("surfaceId").and_then(Value::as_str)
-        && expected != action.surface_id
-    {
-        return Err(BridgeError::SurfaceMismatch {
-            expected: expected.to_owned(),
-            actual: action.surface_id.clone(),
-        });
+    validate_action_fields(action)?;
+    if let Some(expected) = interrupt.value.get("surfaceId") {
+        let expected = expected.as_str().ok_or_else(|| {
+            BridgeError::MalformedInterruptMetadata("surfaceId must be a string".to_owned())
+        })?;
+        if expected != action.surface_id {
+            return Err(BridgeError::SurfaceMismatch {
+                expected: expected.to_owned(),
+                actual: action.surface_id.clone(),
+            });
+        }
     }
+    check_expected_action(action, interrupt)?;
     if let Some(schema) = &interrupt.response_schema {
         validate_against_schema(&resume_value(action), schema)?;
     }
-    action_to_command(action, &interrupt.id)
+    if interrupt.id.is_empty() {
+        return Err(BridgeError::EmptyInterruptId);
+    }
+    Ok(Command::resume(Resume::by_id(
+        std::collections::BTreeMap::from([(interrupt.id.clone(), resume_value(action))]),
+    )))
 }
 
 /// Binds an interrupt to its payload surface in `registry`.
@@ -237,6 +478,7 @@ mod tests {
             name: "approve".into(),
             surface_id: surface.into(),
             source_component_id: "btn".into(),
+            catalog_id: None,
             timestamp: "2026-12-18T00:00:00Z".into(),
             context: context.as_object().cloned().unwrap_or_default(),
             user_message: None,
@@ -332,5 +574,57 @@ mod tests {
         )
         .expect_err("schema violation");
         assert!(matches!(error, BridgeError::Schema(_)));
+    }
+
+    #[test]
+    fn action_validation_rejects_empty_fields_and_undeclared_actions() {
+        let interrupt = Interrupt::new(json!({
+            "surfaceId": "approval:1",
+            "expectedActions": [{ "name": "approve", "sourceComponentId": "btn" }]
+        }))
+        .with_id("i1");
+        let mut empty_name = action("approval:1", json!({}));
+        empty_name.name = "  ".into();
+        assert_eq!(
+            action_to_command_for_interrupt(&empty_name, &interrupt).expect_err("empty name"),
+            BridgeError::EmptyActionField { field: "name" }
+        );
+        let mut empty_source = action("approval:1", json!({}));
+        empty_source.source_component_id = String::new();
+        assert_eq!(
+            action_to_command_for_interrupt(&empty_source, &interrupt).expect_err("empty source"),
+            BridgeError::EmptyActionField {
+                field: "sourceComponentId"
+            }
+        );
+
+        let mut wrong_source = action("approval:1", json!({}));
+        wrong_source.source_component_id = "other_btn".into();
+        assert!(matches!(
+            action_to_command_for_interrupt(&wrong_source, &interrupt),
+            Err(BridgeError::UnexpectedAction { .. })
+        ));
+
+        let mut wrong_name = action("approval:1", json!({}));
+        wrong_name.name = "reject".into();
+        assert!(matches!(
+            action_to_command_for_interrupt(&wrong_name, &interrupt),
+            Err(BridgeError::UnexpectedAction { .. })
+        ));
+
+        let malformed = Interrupt::new(json!({ "surfaceId": 42 })).with_id("i2");
+        assert!(matches!(
+            action_to_command_for_interrupt(&action("approval:1", json!({})), &malformed),
+            Err(BridgeError::MalformedInterruptMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn approval_schema_accepts_boolean_or_approved_object() {
+        let schema = approval_response_schema();
+        validate_against_schema(&json!(true), &schema).expect("boolean");
+        validate_against_schema(&json!({ "approved": false }), &schema).expect("object");
+        assert!(validate_against_schema(&json!({}), &schema).is_err());
+        assert!(validate_against_schema(&json!({ "approved": "yes" }), &schema).is_err());
     }
 }

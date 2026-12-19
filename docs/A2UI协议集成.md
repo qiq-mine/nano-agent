@@ -11,21 +11,26 @@ A2UI 是 Agent 与渲染器之间的声明式 UI 协议：Agent 发送扁平组�
 | 模块 | 内容 |
 | --- | --- |
 | `messages` | v1.0 线协议：`AgentMessage`（createSurface/updateComponents/updateDataModel/deleteSurface/callRendererFunction/agentFunctionResponse）、`RendererMessage`（action/callAgentFunction/rendererFunctionResponse）、`Component`、`FunctionCall`、渲染器能力 `RendererCapabilities` |
-| `catalog` | `Catalog` 契约、官方 basic catalog（18 组件/14 函数）、能力协商 `select_catalog`、结构校验（root/唯一 id/子引用/`@path`）、resume 载荷的最小 JSON Schema 校验 |
+| `catalog` | `Catalog` 契约、官方 basic catalog（18 组件/14 函数）、能力协商 `select_catalog`、结构校验（组件 id 模式/root/唯一 id/子引用/`ChildList` 对象/`@path` 与 JSON Pointer 转义/`@call`/action/函数存在性与 `allowedCallers`/`requiresUserActivation`）、双向消息校验 `validate_message`/`validate_renderer_message`、函数参数与 resume 载荷的 JSON Schema 校验（类型数组、`const`/`enum`、`properties`/`additionalProperties`、`items`、数值/长度/数量边界、`allOf`/`anyOf`/`oneOf`/`not`、`if`/`then`/`else`） |
 | `builder` | `SurfaceBuilder` 确定性建面：扁平列表、`event_action`、数据模型累积 |
-| `registry` | `SurfaceRegistry`：create 去重（重放幂等）、`(surface, thread, catalog)` 归属冲突、surface↔interrupt 配对 |
-| `bridge` | 出站 `send`/`render`/`ask_ui`/`request_approval_ui`、`outbound_messages`/`translate`（含状态通道白名单投影）、入站 `action_to_command_for_interrupt` |
-| `generate` | `A2uiModel` 包装任意 `ChatModel` 注入 catalog 系统提示；`parse_agent_messages` 解析单对象/数组/JSONL 的模型输出并校验；`emit_parsed` 经校验后下发 |
-| `functions` | v1.0 函数调用：`FunctionRegistry` 白名单分发 `callAgentFunction`；`PendingCalls` 关联 `callRendererFunction` 与回包（恰好一次） |
+| `registry` | `SurfaceRegistry`：create 去重（重放幂等）、`(surface, thread, catalog)` 归属冲突、surface↔interrupt 配对；提前出现的 interrupt 先记为 pending，不伪造 surface 创建，待真正 `register_create` 时接管 |
+| `bridge` | 出站 `send`/`try_send`/`try_send_all`/`render`/`ask_ui`/`request_approval_ui`、`outbound_messages`/`translate`（含状态通道白名单投影）、入站 `action_to_command_for_interrupt`（校验 action 必填字段、surface、声明过的 action/来源组件与 `response_schema`） |
+| `generate` | `A2uiModel` 包装任意 `ChatModel` 注入 catalog 系统提示；`parse_agent_messages` 解析单对象/数组/JSONL 的模型输出并校验；`emit_parsed` 经校验后下发，任意消息投递失败即报错 |
+| `functions` | v1.0 函数调用：`FunctionRegistry` 白名单分发 `callAgentFunction`（`dispatch_with_catalog` 校验函数/Schema；按 `functionCallId` 幂等缓存并拒绝同 id 冲突）；`PendingCalls` 关联 `callRendererFunction` 与回包（恰好一次，拒绝重复 pending 注册，跨实例/重启不重置 id） |
 
 ## 与引擎的对应
 
 - 出站消息走流：运行启用 `StreamMode::A2ui` 时为原生模式，未启用时桥接
-  回退到 `StreamMode::Custom`（见 `bridge::send`）。
-- 暂停在 `NodeContext::interrupt()`：`ask_ui` 先发消息再 raise 中断，
-  负载含 `surfaceId`；恢复重放时 `ctx.resumed()` 为真，不重发同一 surface。
+  回退到 `StreamMode::Custom`；关键路径使用可失败的 `try_send`/`try_send_all`
+  （`StreamSendError` 区分模式未启用、缓冲区满、接收端断开），失败即中止。
+- 暂停在 `NodeContext::interrupt_with_response_schema()`：`ask_ui` 先发消息再
+  raise 中断，负载含 `surfaceId` 与从消息推导的 `expectedActions`；
+  重放时按当前中断调用序号对照 `resume_values` 判断该次调用是否已应答，
+  只跳过已应答调用的重发（同一节点后续新的 `ask_ui` 仍会发送）。
+  `request_approval_ui` 默认附带批准/拒绝的 `response_schema`。
 - 恢复用 `Command::resume(Resume::ById)`：`action` 的已解析 `context`
-  即 resume 值，先按中断的 `response_schema` 校验、再核对 surfaceId。
+  即 resume 值；先校验必填字段、surfaceId、声明过的 action 名称/来源组件
+  （若中断带 `expectedActions`）与中断 `response_schema`。
 - 会话边界是 `RunnableConfig.thread_id` + checkpoint；A2UI 面板状态在
   渲染器侧，`sendDataModel:true` 时渲染器会把完整数据模型以
   `a2uiRendererDataModel` 元数据随后续消息带回。
@@ -36,15 +41,19 @@ A2UI 是 Agent 与渲染器之间的声明式 UI 协议：Agent 发送扁平组�
 
 1. **启动 run**：`compiled.stream(input, &config, [StreamMode::A2ui, StreamMode::Values])`，
    逐个取流片段，以 `outbound_messages`/`translate` 得到信封，逐行
-   以 SSE/WebSocket 发给渲染器。注意流缓冲有界且会丢事件，必须持续排空。
+   以 SSE/WebSocket 发给渲染器。流缓冲有界；持续排空，否则关键 A2UI
+   暂停路径会把投递失败上报为节点错误而不是静默丢失。
 2. **收到 action**：从暂停状态取 `Interrupt`（id + payload），先协商
    渲染器能力（`a2uiRendererCapabilities` → `select_catalog`，不支持则
    降级纯文本），再由 `action_to_command_for_interrupt` 生成命令，
    以相同 `thread_id` 调 `compiled.stream(command, …)` 继续并继续推流。
 3. **函数调用（v1.0）**：渲染器 `callAgentFunction` 交给
-   `FunctionRegistry::dispatch`（白名单外回 `UNKNOWN_FUNCTION`）；
-   Agent 需要渲染器函数时用 `PendingCalls::begin` 生成消息推流，
-   收到 `rendererFunctionResponse` 后 `complete` 取结果。
+   `FunctionRegistry::dispatch_with_catalog`（校验函数存在性/调用方权限/
+   参数 Schema；白名单外回 `UNKNOWN_FUNCTION`，非法调用回
+   `INVALID_FUNCTION_CALL`，同 id 不同调用回 `CALL_ID_CONFLICT`，同 id
+   重试返回首次结果不重复执行）；Agent 需要渲染器函数时用
+   `PendingCalls::begin` 生成消息推流，收到 `rendererFunctionResponse` 后
+   `complete` 取结果。
 
 ## 注意事项
 

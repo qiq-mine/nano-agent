@@ -76,7 +76,7 @@ impl Component {
 }
 
 /// A catalog function call: `{"@call": name, "catalogId": ..., "args": {...}}`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct FunctionCall {
     /// Function name declared by the catalog.
     #[serde(rename = "@call")]
@@ -87,6 +87,67 @@ pub struct FunctionCall {
     /// Arguments object; binds may use `{"@path": ...}` values.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub args: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FunctionCallWire {
+    #[serde(rename = "@call")]
+    name: String,
+    #[serde(rename = "catalogId", default)]
+    catalog_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_args")]
+    args: Value,
+}
+
+fn deserialize_args<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "function `args` must be a JSON object",
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionCall {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = FunctionCallWire::deserialize(deserializer)?;
+        validate_function_call_parts(&wire.name, wire.catalog_id.as_deref())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            name: wire.name,
+            catalog_id: wire.catalog_id,
+            args: wire.args,
+        })
+    }
+}
+
+fn validate_function_call_parts(name: &str, catalog_id: Option<&str>) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("function call `@call` must not be empty".to_owned());
+    }
+    if name.starts_with('@') && name != "@index" {
+        return Err(format!(
+            "reserved function call `{name}` is not supported; only `@index` may start with `@`"
+        ));
+    }
+    if name == "@index" && catalog_id.is_some() {
+        return Err("system function `@index` must not declare `catalogId`".to_owned());
+    }
+    if let Some(catalog_id) = catalog_id
+        && catalog_id.is_empty()
+    {
+        return Err("function call `catalogId` must not be empty".to_owned());
+    }
+    Ok(())
 }
 
 impl FunctionCall {
@@ -130,6 +191,7 @@ impl FunctionCall {
 
 /// Structured error returned for a function call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionError {
     /// Machine-readable error code.
     pub code: String,
@@ -155,6 +217,7 @@ impl FunctionError {
 
 /// Payload of a `createSurface` message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSurface {
     /// Unique surface identifier within the renderer conversation.
     #[serde(rename = "surfaceId")]
@@ -182,6 +245,7 @@ const fn is_false(value: &bool) -> bool {
 
 /// Payload of an `updateComponents` message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateComponents {
     /// Target surface.
     #[serde(rename = "surfaceId")]
@@ -192,6 +256,7 @@ pub struct UpdateComponents {
 
 /// Payload of an `updateDataModel` message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateDataModel {
     /// Target surface.
     #[serde(rename = "surfaceId")]
@@ -205,6 +270,7 @@ pub struct UpdateDataModel {
 
 /// Payload of a `deleteSurface` message.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteSurface {
     /// Surface to unmount.
     #[serde(rename = "surfaceId")]
@@ -212,7 +278,7 @@ pub struct DeleteSurface {
 }
 
 /// Payload of a `callRendererFunction` message (v1.0).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CallRendererFunction {
     /// Surface whose data model is the evaluation context, when scoped.
     #[serde(rename = "surfaceId", default, skip_serializing_if = "Option::is_none")]
@@ -225,18 +291,170 @@ pub struct CallRendererFunction {
     pub call_function: FunctionCall,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRendererFunctionWire {
+    #[serde(rename = "surfaceId", default)]
+    surface_id: Option<String>,
+    #[serde(rename = "functionCallId")]
+    function_call_id: String,
+    #[serde(rename = "callFunction")]
+    call_function: FunctionCall,
+}
+
+impl<'de> Deserialize<'de> for CallRendererFunction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = CallRendererFunctionWire::deserialize(deserializer)?;
+        if wire
+            .call_function
+            .catalog_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            return Err(serde::de::Error::custom(
+                "callRendererFunction.callFunction.catalogId is required in A2UI v1.0",
+            ));
+        }
+        Ok(Self {
+            surface_id: wire.surface_id,
+            function_call_id: wire.function_call_id,
+            call_function: wire.call_function,
+        })
+    }
+}
+
 /// Payload of an `agentFunctionResponse` message (v1.0).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentFunctionResponse {
     /// Correlation id of the renderer's `callAgentFunction`.
-    #[serde(rename = "functionCallId")]
     pub function_call_id: String,
     /// Return value on success; mutually exclusive with `error`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Structured error on failure; mutually exclusive with `value`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<FunctionError>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FunctionResponseWire {
+    #[serde(rename = "functionCallId")]
+    function_call_id: String,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    value: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "deserialize_present_error")]
+    error: Option<Option<FunctionError>>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Value>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_error<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<FunctionError>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<FunctionError>::deserialize(deserializer).map(Some)
+}
+
+impl FunctionResponseWire {
+    fn into_parts(self) -> Result<(String, Option<Value>, Option<FunctionError>), String> {
+        if matches!(self.error, Some(None)) {
+            return Err("function response `error` must be an object".to_owned());
+        }
+        let has_value = self.value.is_some();
+        let has_error = self.error.is_some();
+        if has_value == has_error {
+            return Err(
+                "function response must contain exactly one of `value` or `error`".to_owned(),
+            );
+        }
+        let value = match self.value {
+            Some(Some(value)) => Some(value),
+            Some(None) => Some(Value::Null),
+            None => None,
+        };
+        let error = self.error.flatten();
+        Ok((self.function_call_id, value, error))
+    }
+}
+
+fn deserialize_function_response<'de, D>(
+    deserializer: D,
+) -> Result<(String, Option<Value>, Option<FunctionError>), D::Error>
+where
+    D: Deserializer<'de>,
+{
+    FunctionResponseWire::deserialize(deserializer)?
+        .into_parts()
+        .map_err(serde::de::Error::custom)
+}
+
+fn serialize_function_response<S>(
+    function_call_id: &str,
+    value: Option<&Value>,
+    error: Option<&FunctionError>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if value.is_some() == error.is_some() {
+        return Err(serde::ser::Error::custom(
+            "function response must contain exactly one of `value` or `error`",
+        ));
+    }
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire<'a> {
+        #[serde(rename = "functionCallId")]
+        function_call_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a FunctionError>,
+    }
+    Wire {
+        function_call_id,
+        value,
+        error,
+    }
+    .serialize(serializer)
+}
+
+impl Serialize for AgentFunctionResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serialize_function_response(
+            &self.function_call_id,
+            self.value.as_ref(),
+            self.error.as_ref(),
+            serializer,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentFunctionResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let (function_call_id, value, error) = deserialize_function_response(deserializer)?;
+        Ok(Self {
+            function_call_id,
+            value,
+            error,
+        })
+    }
 }
 
 impl AgentFunctionResponse {
@@ -413,6 +631,7 @@ impl<'de> Deserialize<'de> for AgentMessage {
 
 /// Payload of a renderer `action` message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Action {
     /// Event name declared on the originating component.
     pub name: String,
@@ -422,10 +641,12 @@ pub struct Action {
     /// Component that triggered the action.
     #[serde(rename = "sourceComponentId")]
     pub source_component_id: String,
+    /// Catalog of the originating component, when it differs from the surface default.
+    #[serde(rename = "catalogId", default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
     /// ISO 8601 timestamp of the interaction.
     pub timestamp: String,
     /// Resolved `action.event.context` values.
-    #[serde(default)]
     pub context: Map<String, Value>,
     /// Resolved human-readable message for the conversation, when present.
     #[serde(
@@ -448,6 +669,7 @@ impl Action {
 
 /// Payload of a renderer `callAgentFunction` message (v1.0).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CallAgentFunction {
     /// Surface where the call originated.
     #[serde(rename = "surfaceId")]
@@ -461,17 +683,42 @@ pub struct CallAgentFunction {
 }
 
 /// Payload of a renderer `rendererFunctionResponse` message (v1.0).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RendererFunctionResponse {
     /// Correlation id of the agent's `callRendererFunction`.
-    #[serde(rename = "functionCallId")]
     pub function_call_id: String,
     /// Return value on success; mutually exclusive with `error`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Structured error on failure; mutually exclusive with `value`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<FunctionError>,
+}
+
+impl Serialize for RendererFunctionResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serialize_function_response(
+            &self.function_call_id,
+            self.value.as_ref(),
+            self.error.as_ref(),
+            serializer,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for RendererFunctionResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let (function_call_id, value, error) = deserialize_function_response(deserializer)?;
+        Ok(Self {
+            function_call_id,
+            value,
+            error,
+        })
+    }
 }
 
 impl RendererFunctionResponse {
@@ -700,6 +947,7 @@ mod tests {
             name: "select_flight".into(),
             surface_id: "flight_search".into(),
             source_component_id: "btn_select_lh458".into(),
+            catalog_id: None,
             timestamp: "2026-11-02T10:15:30.000Z".into(),
             context: serde_json::from_value(json!({ "flightId": "LH458", "price": 680 }))
                 .expect("context map"),
@@ -787,5 +1035,141 @@ mod tests {
         assert_eq!(component.id(), Some("btn"));
         assert_eq!(component.component_type(), Some("Button"));
         assert_eq!(component.get("missing"), None);
+    }
+
+    #[test]
+    fn function_responses_require_exactly_one_of_value_or_error() {
+        let null_value: AgentMessage = serde_json::from_value(json!({
+            "version": "1.0",
+            "agentFunctionResponse": {
+                "functionCallId": "c1",
+                "value": null
+            }
+        }))
+        .expect("explicit null value is valid");
+        let AgentMessage::AgentFunctionResponse(response) = &null_value else {
+            panic!("expected response");
+        };
+        assert_eq!(response.value, Some(Value::Null));
+        assert!(response.error.is_none());
+        let encoded = serde_json::to_value(&null_value).expect("serialize");
+        assert!(encoded["agentFunctionResponse"].get("value").is_some());
+        assert!(encoded["agentFunctionResponse"].get("error").is_none());
+
+        for (name, payload) in [
+            ("neither", json!({ "functionCallId": "c1" })),
+            (
+                "both",
+                json!({
+                    "functionCallId": "c1",
+                    "value": 1,
+                    "error": { "code": "E", "message": "m" }
+                }),
+            ),
+            (
+                "null error",
+                json!({ "functionCallId": "c1", "error": null }),
+            ),
+            (
+                "unknown field",
+                json!({ "functionCallId": "c1", "value": 1, "extra": true }),
+            ),
+        ] {
+            assert!(
+                serde_json::from_value::<AgentMessage>(json!({
+                    "version": "1.0",
+                    "agentFunctionResponse": payload
+                }))
+                .is_err(),
+                "{name} should be rejected"
+            );
+        }
+
+        let invalid = AgentFunctionResponse::default();
+        assert!(serde_json::to_value(AgentMessage::AgentFunctionResponse(invalid)).is_err());
+
+        assert!(
+            serde_json::from_value::<RendererMessage>(json!({
+                "version": "1.0",
+                "rendererFunctionResponse": {
+                    "functionCallId": "c1",
+                    "value": 1,
+                    "error": { "code": "E", "message": "m" }
+                }
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn function_calls_validate_catalog_id_and_unknown_fields() {
+        let missing_catalog = serde_json::from_value::<AgentMessage>(json!({
+            "version": "1.0",
+            "callRendererFunction": {
+                "functionCallId": "c1",
+                "callFunction": { "@call": "openUrl" }
+            }
+        }));
+        assert!(missing_catalog.is_err());
+
+        let empty_catalog = serde_json::from_value::<AgentMessage>(json!({
+            "version": "1.0",
+            "callRendererFunction": {
+                "functionCallId": "c1",
+                "callFunction": { "@call": "openUrl", "catalogId": "" }
+            }
+        }));
+        assert!(empty_catalog.is_err());
+
+        assert!(
+            serde_json::from_value::<RendererMessage>(json!({
+                "version": "1.0",
+                "callAgentFunction": {
+                    "surfaceId": "s1",
+                    "functionCallId": "c1",
+                    "callFunction": { "@call": "lookup", "args": [] }
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<RendererMessage>(json!({
+                "version": "1.0",
+                "callAgentFunction": {
+                    "surfaceId": "s1",
+                    "functionCallId": "c1",
+                    "callFunction": { "@call": "lookup", "extra": 1 }
+                }
+            }))
+            .is_err()
+        );
+
+        assert!(
+            serde_json::from_value::<RendererMessage>(json!({
+                "version": "1.0",
+                "action": {
+                    "name": "approve",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "btn",
+                    "timestamp": "2026-12-18T00:00:00Z",
+                    "context": {}
+                }
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<RendererMessage>(json!({
+                "version": "1.0",
+                "action": {
+                    "name": "approve",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "btn",
+                    "timestamp": "2026-12-18T00:00:00Z",
+                    "context": {},
+                    "extra": true
+                }
+            }))
+            .is_err()
+        );
     }
 }
