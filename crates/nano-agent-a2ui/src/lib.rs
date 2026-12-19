@@ -47,7 +47,9 @@ pub use bridge::{
 
 pub use registry::{RegistryError, SurfaceRecord, SurfaceRegistry, scoped_surface_id};
 
-pub use builder::{SurfaceBuilder, component, data_path, event_action};
+pub use builder::{
+    ChoiceOption, DiffKind, DiffLine, SurfaceBuilder, component, data_path, event_action,
+};
 
 pub use catalog::{
     BASIC_CATALOG_ID, BASIC_COMPONENTS, BASIC_FUNCTIONS, Catalog, EXTENDED_CATALOG_ID,

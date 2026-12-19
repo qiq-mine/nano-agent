@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::catalog::BASIC_CATALOG_ID;
+use crate::catalog::{BASIC_CATALOG_ID, EXTENDED_CATALOG_ID};
 use crate::messages::{AgentMessage, Component, CreateSurface};
 
 /// Builds a data binding `{"@path": path}`.
@@ -38,6 +38,69 @@ pub fn component(
     component
 }
 
+/// One option in a [`SurfaceBuilder::choice_picker`] component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceOption {
+    /// Display label (literal or `{"@path": ...}` binding).
+    pub label: Value,
+    /// Stable value returned when this option is selected.
+    pub value: String,
+}
+
+impl ChoiceOption {
+    /// Creates an option from a literal/bound label and stable value.
+    pub fn new(label: impl Into<Value>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Highlight class for one [`DiffLine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    /// Unchanged context line.
+    Unchanged,
+    /// Content added by the rewrite.
+    Added,
+    /// Content removed by the rewrite.
+    Removed,
+    /// Content filled in from earlier conversation context (`from_ctx`).
+    FromContext,
+}
+
+impl DiffKind {
+    /// Wire value used by the extended catalog `Diff` component.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Added => "added",
+            Self::Removed => "removed",
+            Self::FromContext => "from_ctx",
+        }
+    }
+}
+
+/// One line in a [`SurfaceBuilder::diff`] card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    /// Line text.
+    pub text: String,
+    /// Highlight class for this line.
+    pub kind: DiffKind,
+}
+
+impl DiffLine {
+    /// Creates a diff line.
+    pub fn new(text: impl Into<String>, kind: DiffKind) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+        }
+    }
+}
+
 /// Accumulates components and a data model for one surface.
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceBuilder {
@@ -66,6 +129,11 @@ impl SurfaceBuilder {
     /// Uses the official basic catalog id.
     pub fn basic_catalog(self) -> Self {
         self.catalog(BASIC_CATALOG_ID)
+    }
+
+    /// Uses nano-agent's extended catalog (basic plus `Diff`).
+    pub fn extended_catalog(self) -> Self {
+        self.catalog(EXTENDED_CATALOG_ID)
     }
 
     /// Requests full data-model sync back to the agent on later messages.
@@ -137,6 +205,118 @@ impl SurfaceBuilder {
                 .with("label", label.into())
                 .with("value", data_path(path.to_owned())),
         )
+    }
+
+    /// Appends a mutually-exclusive `ChoicePicker`.
+    ///
+    /// `value` is normally `data_path("/some/path")` (or a literal value);
+    /// the selected stable option value is returned in the action/surface
+    /// data model.
+    pub fn choice_picker(
+        self,
+        id: impl Into<String>,
+        label: impl Into<Value>,
+        options: Vec<ChoiceOption>,
+        value: impl Into<Value>,
+    ) -> Self {
+        self.choice_picker_with_variant(id, label, options, value, "mutuallyExclusive")
+    }
+
+    /// Appends a multi-select `ChoicePicker` (`variant: multipleSelection`).
+    pub fn multiple_choice_picker(
+        self,
+        id: impl Into<String>,
+        label: impl Into<Value>,
+        options: Vec<ChoiceOption>,
+        value: impl Into<Value>,
+    ) -> Self {
+        self.choice_picker_with_variant(id, label, options, value, "multipleSelection")
+    }
+
+    fn choice_picker_with_variant(
+        self,
+        id: impl Into<String>,
+        label: impl Into<Value>,
+        options: Vec<ChoiceOption>,
+        value: impl Into<Value>,
+        variant: &str,
+    ) -> Self {
+        let options: Vec<Value> = options
+            .into_iter()
+            .map(|option| json!({ "label": option.label, "value": option.value }))
+            .collect();
+        self.component(
+            Component::new(id, "ChoicePicker")
+                .with("label", label.into())
+                .with("variant", variant)
+                .with("options", Value::Array(options))
+                .with("value", value.into()),
+        )
+    }
+
+    /// Appends a `DateTimeInput` bound to a data-model path.
+    pub fn date_time_input(
+        self,
+        id: impl Into<String>,
+        label: impl Into<Value>,
+        path: &str,
+        enable_date: bool,
+        enable_time: bool,
+    ) -> Self {
+        self.component(
+            Component::new(id, "DateTimeInput")
+                .with("label", label.into())
+                .with("value", data_path(path.to_owned()))
+                .with("enableDate", enable_date)
+                .with("enableTime", enable_time),
+        )
+    }
+
+    /// Appends a date-only `DateTimeInput` (`enableDate: true`).
+    pub fn date_input(self, id: impl Into<String>, label: impl Into<Value>, path: &str) -> Self {
+        self.date_time_input(id, label, path, true, false)
+    }
+
+    /// Appends a time-only `DateTimeInput` (`enableTime: true`).
+    pub fn time_input(self, id: impl Into<String>, label: impl Into<Value>, path: &str) -> Self {
+        self.date_time_input(id, label, path, false, true)
+    }
+
+    /// Appends a date range composed from a `Row` and two date-only
+    /// `DateTimeInput` components (`start_label`/`end_label` are `Start`/`End`).
+    ///
+    /// The wrapper `Row` has id `id` and children `start_id` and `end_id`,
+    /// so callers reference `id` from their parent layout. Use [`date_input`]
+    /// directly when custom labels or layout are needed.
+    ///
+    /// [`date_input`]: SurfaceBuilder::date_input
+    pub fn date_range(
+        self,
+        id: impl Into<String>,
+        start_id: impl Into<String>,
+        end_id: impl Into<String>,
+        start_path: &str,
+        end_path: &str,
+    ) -> Self {
+        let id = id.into();
+        let start_id = start_id.into();
+        let end_id = end_id.into();
+        self.row(id, vec![start_id.clone(), end_id.clone()])
+            .date_input(start_id, "Start", start_path)
+            .date_input(end_id, "End", end_path)
+    }
+
+    /// Appends an extended-catalog `Diff` component carrying rewrite lines
+    /// with `unchanged` / `added` / `removed` / `from_ctx` highlight kinds.
+    ///
+    /// Call [`extended_catalog`](Self::extended_catalog) on the builder so
+    /// the surface declares [`EXTENDED_CATALOG_ID`].
+    pub fn diff(self, id: impl Into<String>, lines: Vec<DiffLine>) -> Self {
+        let lines: Vec<Value> = lines
+            .into_iter()
+            .map(|line| json!({ "text": line.text, "kind": line.kind.as_str() }))
+            .collect();
+        self.component(Component::new(id, "Diff").with("lines", Value::Array(lines)))
     }
 
     /// Sets one top-level data-model entry.
@@ -250,6 +430,122 @@ mod tests {
         Catalog::basic()
             .validate_message(&message)
             .expect("basic catalog accepts builder output");
+    }
+
+    #[test]
+    fn builds_form_date_range_and_diff_components() {
+        let surface = SurfaceBuilder::new("intake:form")
+            .extended_catalog()
+            .column(
+                "root",
+                vec![
+                    "range".into(),
+                    "scope".into(),
+                    "targets".into(),
+                    "when".into(),
+                    "diff".into(),
+                ],
+            )
+            .date_range(
+                "range",
+                "range_start",
+                "range_end",
+                "/time/from",
+                "/time/to",
+            )
+            .choice_picker(
+                "scope",
+                "Scope",
+                vec![
+                    ChoiceOption::new("Core", "core"),
+                    ChoiceOption::new("CLI", "cli"),
+                ],
+                data_path("/scope"),
+            )
+            .multiple_choice_picker(
+                "targets",
+                "Targets",
+                vec![ChoiceOption::new("A", "a")],
+                data_path("/targets"),
+            )
+            .date_input("when", "When", "/when")
+            .diff(
+                "diff",
+                vec![
+                    DiffLine::new("same", DiffKind::Unchanged),
+                    DiffLine::new("added", DiffKind::Added),
+                    DiffLine::new("removed", DiffKind::Removed),
+                    DiffLine::new("ctx", DiffKind::FromContext),
+                ],
+            )
+            .data("time", json!({ "from": "", "to": "" }))
+            .data("scope", json!(""))
+            .data("targets", json!([]));
+        let message = surface.create_surface();
+        let encoded = serde_json::to_value(&message).expect("serialize");
+        let create = &encoded["createSurface"];
+        assert_eq!(
+            create["catalogId"],
+            json!(crate::catalog::EXTENDED_CATALOG_ID)
+        );
+        let components = create["components"].as_array().expect("components");
+        let by_id = |id: &str| {
+            components
+                .iter()
+                .find(|component| component["id"] == json!(id))
+                .expect("component id")
+        };
+
+        let range = by_id("range");
+        assert_eq!(range["component"], json!("Row"));
+        assert_eq!(range["children"], json!(["range_start", "range_end"]));
+        let start = by_id("range_start");
+        assert_eq!(start["component"], json!("DateTimeInput"));
+        assert_eq!(start["enableDate"], json!(true));
+        assert_eq!(start["enableTime"], json!(false));
+        assert_eq!(start["value"], json!({ "@path": "/time/from" }));
+        let end = by_id("range_end");
+        assert_eq!(end["value"], json!({ "@path": "/time/to" }));
+
+        let picker = by_id("scope");
+        assert_eq!(picker["component"], json!("ChoicePicker"));
+        assert_eq!(picker["variant"], json!("mutuallyExclusive"));
+        assert_eq!(
+            picker["options"],
+            json!([
+                { "label": "Core", "value": "core" },
+                { "label": "CLI", "value": "cli" }
+            ])
+        );
+        assert_eq!(picker["value"], json!({ "@path": "/scope" }));
+        assert_eq!(by_id("targets")["variant"], json!("multipleSelection"));
+        assert_eq!(by_id("when")["enableDate"], json!(true));
+        assert_eq!(by_id("when")["enableTime"], json!(false));
+
+        let diff = by_id("diff");
+        assert_eq!(diff["component"], json!("Diff"));
+        assert_eq!(diff["lines"][1]["kind"], json!("added"));
+        assert_eq!(diff["lines"][3]["kind"], json!("from_ctx"));
+
+        crate::catalog::Catalog::extended()
+            .validate_message(&message)
+            .expect("extended catalog accepts builder output");
+    }
+
+    #[test]
+    fn time_input_sets_time_flags() {
+        let surface = SurfaceBuilder::new("s")
+            .basic_catalog()
+            .time_input("root", "Time", "/time");
+        let message = surface.create_surface();
+        let encoded = serde_json::to_value(&message).expect("serialize");
+        let component = &encoded["createSurface"]["components"][0];
+        assert_eq!(component["component"], json!("DateTimeInput"));
+        assert_eq!(component["enableDate"], json!(false));
+        assert_eq!(component["enableTime"], json!(true));
+        Catalog::basic()
+            .validate_message(&message)
+            .expect("valid time input");
     }
 
     #[test]
