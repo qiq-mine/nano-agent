@@ -236,9 +236,6 @@ def case_subgraph() -> dict[str, Any]:
     observed = _run(parent.compile(), {"n": 1, "log": []})
     return {
         "name": "subgraph",
-        "known_difference": "nano-agent has no subgraph node",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/29",
-        "ignore": ["final", "steps", "interrupts"],
         **observed,
     }
 

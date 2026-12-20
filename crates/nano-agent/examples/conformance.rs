@@ -32,6 +32,21 @@ impl GraphState for CountState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+struct NestedState {
+    n: i64,
+    log: Vec<String>,
+}
+
+impl GraphState for NestedState {
+    fn schema() -> StateSchema {
+        StateSchema::new()
+            .last_value::<i64>("n")
+            .topic::<String>("log", true)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct RouteState {
     route: String,
     taken: Vec<String>,
@@ -126,7 +141,8 @@ fn saver() -> Arc<dyn CheckpointSaver> {
 fn steps_from_parts(parts: &[StreamPart]) -> Vec<Vec<String>> {
     let mut grouped: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for part in parts {
-        if let StreamPart::Debug { data, .. } = part
+        if let StreamPart::Debug { ns, data, .. } = part
+            && ns.is_empty()
             && let DebugEventKind::Task(task) = &data.event
         {
             grouped
@@ -392,15 +408,35 @@ async fn run() -> Result<Value, Box<dyn std::error::Error>> {
     goto_case["ignore"] = json!(["steps"]);
     cases.push(goto_case);
 
-    cases.push(json!({
-        "name": "subgraph",
-        "known_difference": "nano-agent has no subgraph node",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/29",
-        "ignore": ["final", "steps", "interrupts"],
-        "final": {},
-        "steps": [],
-        "interrupts": [],
-    }));
+    let child = StateGraph::<NestedState>::new()
+        .add_node("bump", |_ctx, state| {
+            Ok(NodeOutput::new()
+                .with_update("n", json!(state.n + 1))
+                .with_update("log", json!("bump")))
+        })
+        .add_edge(START, "bump")
+        .add_edge("bump", END)
+        .compile(CompileOptions::new())?;
+    let subgraph = StateGraph::<NestedState>::new()
+        .add_subgraph("child", child)
+        .add_edge(START, "child")
+        .add_edge("child", END)
+        .compile(CompileOptions::new())?;
+    let (parts, output) = subgraph
+        .stream(
+            json!({"n": 1, "log": []}),
+            &RunnableConfig::new(),
+            [StreamMode::Debug],
+        )
+        .await?
+        .collect()
+        .await?;
+    cases.push(case(
+        "subgraph",
+        public_state(&output),
+        steps_from_parts(&parts),
+        Vec::new(),
+    ));
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempts);
