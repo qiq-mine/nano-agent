@@ -212,9 +212,6 @@ def case_goto() -> dict[str, Any]:
     resumed = _run(app, Command(resume=True, goto="extra"), config)
     return {
         "name": "command_goto",
-        "known_difference": "goto runs in the same super-step as the resumed node in the reference library, and in the next super-step here",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/30",
-        "ignore": ["steps"],
         "final": resumed["final"],
         "steps": paused["steps"] + resumed["steps"],
         "interrupts": paused["interrupts"],

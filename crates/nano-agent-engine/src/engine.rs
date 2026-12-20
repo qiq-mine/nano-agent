@@ -818,7 +818,26 @@ impl Engine {
                 });
             }
             let (tasks, preserve_pending_routes) = match resumed_tasks.take() {
-                Some(tasks) => (tasks, true),
+                Some(mut tasks) => {
+                    let ready = prepare_next_tasks(
+                        step,
+                        &self.definition.nodes,
+                        &channels,
+                        &channel_versions,
+                        &versions_seen,
+                        &pending_sends,
+                    )?;
+                    pending_sends.clear();
+                    for task in ready {
+                        let already = tasks.iter().any(|existing| {
+                            existing.node == task.node && existing.send_arg == task.send_arg
+                        });
+                        if !already {
+                            tasks.push(task);
+                        }
+                    }
+                    (tasks, true)
+                }
                 None => {
                     let tasks = prepare_next_tasks(
                         step,

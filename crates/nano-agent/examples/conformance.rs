@@ -395,18 +395,12 @@ async fn run() -> Result<Value, Box<dyn std::error::Error>> {
         .await?;
     let mut goto_steps = steps_from_parts(&paused_parts);
     goto_steps.extend(steps_from_parts(&resumed_parts));
-    let mut goto_case = case(
+    cases.push(case(
         "command_goto",
         public_state(&resumed),
         goto_steps,
         interrupt_values(&paused),
-    );
-    goto_case["known_difference"] = json!(
-        "goto runs in the same super-step as the resumed node in the reference library, and in the next super-step here"
-    );
-    goto_case["issue"] = json!("https://github.com/qiq-mine/nano-agent/issues/30");
-    goto_case["ignore"] = json!(["steps"]);
-    cases.push(goto_case);
+    ));
 
     let child = StateGraph::<NestedState>::new()
         .add_node("bump", |_ctx, state| {

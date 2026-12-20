@@ -16,6 +16,5 @@ cargo run -p nano-agent --example conformance --locked --quiet > /tmp/ours.json
 
 | 用例 | 结果 |
 | --- | --- |
-| linear, conditional, parallel, send, interrupt, retry, stream, subgraph | 一致 |
-| command_goto | 最终状态和 interrupt 载荷一致。goto 目标的超步不同，见 issue #30 |
+| linear, conditional, parallel, send, interrupt, command_goto, retry, stream, subgraph | 一致 |
 | checkpoint_history | 最终状态和节点序列一致。`interrupt_before` 的载荷不同，见 issue #31 |

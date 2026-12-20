@@ -158,6 +158,67 @@ async fn resume_command_goto_target_runs() {
 }
 
 #[tokio::test]
+async fn resume_command_goto_runs_in_the_same_superstep() {
+    let engine = Engine::builder()
+        .add_channel("answer", || {
+            ErasedChannel::new(LastValue::<serde_json::Value>::new())
+        })
+        .add_channel("extra", || ErasedChannel::new(LastValue::<bool>::new()))
+        .add_channel("log", || {
+            ErasedChannel::new(Topic::<String>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("ask", |ctx, _input| {
+            let answer = ctx.interrupt(json!("go?"))?;
+            Ok(NodeOutput::new()
+                .with_update("answer", answer)
+                .with_update("log", json!("ask")))
+        }))
+        .add_node(NodeSpec::from_fn("extra", |_ctx, _input| {
+            Ok(NodeOutput::new()
+                .with_update("extra", json!(true))
+                .with_update("log", json!("extra")))
+        }))
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .add_edge("extra", END)
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid goto resume graph");
+    let config = config("resume-goto-step");
+    engine.invoke(json!({}), &config).await.expect("ask pauses");
+    let (parts, _) = engine
+        .stream(
+            Command::resume(Resume::single(json!(true))).goto("extra"),
+            &config,
+            [nano_agent_types::StreamMode::Debug],
+        )
+        .await
+        .expect("resume stream")
+        .collect()
+        .await
+        .expect("collect resume stream");
+    let mut grouped = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    for part in parts {
+        if let nano_agent_types::StreamPart::Debug { data, .. } = part
+            && let nano_agent_types::DebugEventKind::Task(task) = data.event
+        {
+            grouped
+                .entry(data.step)
+                .or_default()
+                .push(task.name.to_string());
+        }
+    }
+    let steps: Vec<Vec<String>> = grouped
+        .into_values()
+        .map(|mut names| {
+            names.sort();
+            names
+        })
+        .collect();
+    assert_eq!(steps, vec![vec!["ask".to_owned(), "extra".to_owned()]]);
+}
+
+#[tokio::test]
 async fn one_of_three_sends_resumes_with_its_original_arg() {
     let engine = Engine::builder()
         .add_channel("results", || {
