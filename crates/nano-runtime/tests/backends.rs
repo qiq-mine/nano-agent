@@ -51,6 +51,11 @@ async fn local_fs_blocks_parent_traversal_and_symlink_escape() {
             .await
             .is_err()
     );
+
+    std::os::unix::fs::symlink(outside.join("created-outside.txt"), root.join("dangling"))
+        .expect("dangling symlink");
+    assert!(backend.write("/dangling", "escaped", false).await.is_err());
+    assert!(!outside.join("created-outside.txt").exists());
 }
 
 #[tokio::test]

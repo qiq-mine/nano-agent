@@ -1,6 +1,7 @@
 //! Tool policy evaluation and human approval interrupts.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nano_engine::NodeResult;
@@ -138,6 +139,7 @@ pub struct PolicyMiddleware {
     engine: PolicyEngine,
     audit_store: Option<Arc<dyn Store>>,
     session_grants_key: String,
+    session_grants: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl PolicyMiddleware {
@@ -147,6 +149,7 @@ impl PolicyMiddleware {
             engine,
             audit_store: None,
             session_grants_key: "session_grants".into(),
+            session_grants: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -194,7 +197,7 @@ impl Middleware for PolicyMiddleware {
         ctx: &ToolContext<'_>,
         call: &mut ToolCall,
     ) -> NodeResult<ToolGate> {
-        if session_allows(ctx, &self.session_grants_key, &call.name) {
+        if self.session_allows(ctx, &call.name) {
             self.audit(call, &PolicyDecision::Allow, "session grant")
                 .await;
             return Ok(ToolGate::Proceed);
@@ -216,57 +219,62 @@ impl Middleware for PolicyMiddleware {
                     "arguments": call.arguments,
                     "reason": reason,
                 }))?;
-                apply_resume(ctx, call, answer, &self.session_grants_key)
+                self.apply_resume(ctx, call, answer)
             }
         }
     }
 }
 
-fn session_allows(ctx: &ToolContext<'_>, key: &str, tool: &str) -> bool {
-    ctx.node_ctx
-        .get("extra")
-        .and_then(|extra| extra.get(key))
-        .and_then(Value::as_array)
-        .is_some_and(|grants| grants.iter().any(|item| item.as_str() == Some(tool)))
-}
+impl PolicyMiddleware {
+    fn session_allows(&self, ctx: &ToolContext<'_>, tool: &str) -> bool {
+        if self
+            .session_grants
+            .lock()
+            .map(|grants| grants.contains(tool))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        ctx.node_ctx
+            .get("extra")
+            .and_then(|extra| extra.get(&self.session_grants_key))
+            .and_then(Value::as_array)
+            .is_some_and(|grants| grants.iter().any(|item| item.as_str() == Some(tool)))
+    }
 
-fn apply_resume(
-    ctx: &ToolContext<'_>,
-    call: &mut ToolCall,
-    answer: Value,
-    grants_key: &str,
-) -> NodeResult<ToolGate> {
-    let action = answer
-        .get("action")
-        .and_then(Value::as_str)
-        .or_else(|| answer.as_str())
-        .unwrap_or("reject");
-    match action {
-        "approve" | "allow" => Ok(ToolGate::Proceed),
-        "edit" => {
-            if let Some(arguments) = answer.get("arguments") {
-                call.arguments = arguments.clone();
+    fn apply_resume(
+        &self,
+        ctx: &ToolContext<'_>,
+        call: &mut ToolCall,
+        answer: Value,
+    ) -> NodeResult<ToolGate> {
+        let action = answer
+            .get("action")
+            .and_then(Value::as_str)
+            .or_else(|| answer.as_str())
+            .unwrap_or("reject");
+        match action {
+            "approve" | "allow" => Ok(ToolGate::Proceed),
+            "edit" => {
+                if let Some(arguments) = answer.get("arguments") {
+                    call.arguments = arguments.clone();
+                }
+                Ok(ToolGate::Proceed)
             }
-            Ok(ToolGate::Proceed)
-        }
-        "allow_session" => {
-            let mut grants = ctx
-                .node_ctx
-                .get("extra")
-                .and_then(|extra| extra.get(grants_key))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            grants.push(json!(call.name.clone()));
-            let _ = grants_key;
-            Ok(ToolGate::Proceed)
-        }
-        _ => {
-            let reason = answer
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("rejected");
-            Ok(ToolGate::ShortCircuit(ToolOutput::error(reason)))
+            "allow_session" => {
+                if let Ok(mut grants) = self.session_grants.lock() {
+                    grants.insert(call.name.clone());
+                }
+                let _ = ctx;
+                Ok(ToolGate::Proceed)
+            }
+            _ => {
+                let reason = answer
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rejected");
+                Ok(ToolGate::ShortCircuit(ToolOutput::error(reason)))
+            }
         }
     }
 }

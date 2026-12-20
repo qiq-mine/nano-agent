@@ -86,17 +86,33 @@ impl LocalFsBackend {
 }
 
 fn confine(root: &Path, path: &Path) -> Result<()> {
-    if path.exists() {
-        let canonical = path.canonicalize().map_err(|error| {
-            GraphError::InvalidGraph(format!("failed to resolve `{}`: {error}", path.display()))
-        })?;
-        if !canonical.starts_with(root) {
-            return Err(GraphError::InvalidGraph(format!(
-                "path `{}` escapes the workspace root",
-                path.display()
-            )));
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(path).map_err(|error| {
+                GraphError::InvalidGraph(format!(
+                    "failed to read symlink `{}`: {error}",
+                    path.display()
+                ))
+            })?;
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap_or(root).join(target)
+            };
+            return confine_resolved(root, &resolved, path);
         }
-        return Ok(());
+        if path.exists() {
+            let canonical = path.canonicalize().map_err(|error| {
+                GraphError::InvalidGraph(format!("failed to resolve `{}`: {error}", path.display()))
+            })?;
+            if !canonical.starts_with(root) {
+                return Err(GraphError::InvalidGraph(format!(
+                    "path `{}` escapes the workspace root",
+                    path.display()
+                )));
+            }
+            return Ok(());
+        }
     }
 
     let mut current = path.parent().unwrap_or(path);
@@ -122,6 +138,51 @@ fn confine(root: &Path, path: &Path) -> Result<()> {
                 return Err(GraphError::InvalidGraph(format!(
                     "path `{}` escapes the workspace root",
                     path.display()
+                )));
+            }
+        }
+    }
+}
+
+fn confine_resolved(root: &Path, resolved: &Path, original: &Path) -> Result<()> {
+    if resolved.exists() {
+        let canonical = resolved.canonicalize().map_err(|error| {
+            GraphError::InvalidGraph(format!(
+                "failed to resolve `{}`: {error}",
+                original.display()
+            ))
+        })?;
+        if !canonical.starts_with(root) {
+            return Err(GraphError::InvalidGraph(format!(
+                "path `{}` escapes the workspace root",
+                original.display()
+            )));
+        }
+        return Ok(());
+    }
+    let mut current = resolved.parent().unwrap_or(resolved);
+    loop {
+        if current.exists() {
+            let canonical = current.canonicalize().map_err(|error| {
+                GraphError::InvalidGraph(format!(
+                    "failed to resolve `{}`: {error}",
+                    current.display()
+                ))
+            })?;
+            if !canonical.starts_with(root) {
+                return Err(GraphError::InvalidGraph(format!(
+                    "path `{}` escapes the workspace root",
+                    original.display()
+                )));
+            }
+            return Ok(());
+        }
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => {
+                return Err(GraphError::InvalidGraph(format!(
+                    "path `{}` escapes the workspace root",
+                    original.display()
                 )));
             }
         }
@@ -298,6 +359,20 @@ impl SandboxBackend for LocalFsBackend {
         let mut child = command.spawn().map_err(io_error)?;
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout_pipe.as_mut() {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr_pipe.as_mut() {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        });
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30_000));
         let waited = tokio::time::timeout(timeout, child.wait()).await;
         let (timed_out, status) = match waited {
@@ -308,14 +383,8 @@ impl SandboxBackend for LocalFsBackend {
                 (true, None)
             }
         };
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Some(out) = stdout_pipe.as_mut() {
-            let _ = out.read_to_end(&mut stdout).await;
-        }
-        if let Some(err) = stderr_pipe.as_mut() {
-            let _ = err.read_to_end(&mut stderr).await;
-        }
+        let mut stdout = stdout_task.await.unwrap_or_default();
+        let mut stderr = stderr_task.await.unwrap_or_default();
         let truncated =
             stdout.len() > self.max_output_bytes || stderr.len() > self.max_output_bytes;
         stdout.truncate(self.max_output_bytes);

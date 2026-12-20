@@ -300,12 +300,54 @@ impl AgentRuntime {
             .await
             .map_err(|error| NodeError::failed(error.to_string()))?;
 
+        let mut node_output = NodeOutput::new();
+        if req.messages != state.chat_messages() {
+            let rewritten = req
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    MessageRecord::new(format!("rewrite-{index}"), message.clone()).with_source(
+                        if message
+                            .text()
+                            .is_some_and(|text| text.starts_with("Summary:"))
+                        {
+                            "summary"
+                        } else {
+                            "patch"
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            node_output =
+                node_output.with_update("messages", json!(MessageDelta::ReplaceAll(rewritten)));
+            if req
+                .messages
+                .first()
+                .and_then(Message::text)
+                .is_some_and(|text| text.starts_with("Summary:"))
+            {
+                node_output = node_output.with_update(
+                    "compactions",
+                    json!(crate::state::CompactionRecord {
+                        archive_path: format!(
+                            "/conversation_history/{}/{:04}.md",
+                            ctx.config().thread_id.as_deref().unwrap_or("thread"),
+                            state.compactions.len() + 1
+                        ),
+                        compacted_count: state.messages.len().saturating_sub(req.messages.len()),
+                        summary_id: "summary".into(),
+                        created_at_ms: crate::backend::now_ms_public(),
+                    }),
+                );
+            }
+        }
         let record = MessageRecord::new(
             format!("msg-{}", state.messages.len() + 1),
             output.message.clone(),
         )
         .with_source("model");
-        let mut node_output = NodeOutput::update("messages", json!(MessageDelta::Append(record)));
+        node_output = node_output.with_update("messages", json!(MessageDelta::Append(record)));
         let mut usage = UsageTotals {
             model_calls: 1,
             ..UsageTotals::default()

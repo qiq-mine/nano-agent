@@ -348,7 +348,7 @@ impl NodeFn for ToolNode {
             Arc::clone(&self.registry),
             ctx,
             &calls,
-            self.concurrency,
+            if ctx.resumed() { 1 } else { self.concurrency },
             self.tool_timeout,
         )
         .await?;
@@ -399,17 +399,24 @@ async fn execute_calls(
                 .map_err(|_| NodeError::failed("tool concurrency semaphore closed"))?;
             let result = run_one_call(&registry, &ctx, &call, tool_timeout).await;
             drop(permit);
-            result.map(|output| (index, output))
+            match result {
+                Ok(output) => Ok((index, Ok(output))),
+                Err(error) => Ok((index, Err(error))),
+            }
         });
     }
 
     let mut ordered = vec![None; calls.len()];
+    let mut interrupts = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Ok((index, output))) => ordered[index] = Some(output),
-            Ok(Err(NodeError::Interrupted(interrupt))) => {
+            Ok(Ok((index, Ok(output)))) => ordered[index] = Some(output),
+            Ok(Ok((index, Err(NodeError::Interrupted(interrupt))))) => {
+                interrupts.push((index, interrupt));
+            }
+            Ok(Ok((_, Err(error)))) => {
                 join_set.abort_all();
-                return Err(NodeError::Interrupted(interrupt));
+                return Err(error);
             }
             Ok(Err(error)) => {
                 join_set.abort_all();
@@ -420,6 +427,9 @@ async fn execute_calls(
                 return Err(NodeError::failed(format!("tool task failed: {error}")));
             }
         }
+    }
+    if let Some((_, interrupt)) = interrupts.into_iter().min_by_key(|(index, _)| *index) {
+        return Err(NodeError::Interrupted(interrupt));
     }
 
     ordered

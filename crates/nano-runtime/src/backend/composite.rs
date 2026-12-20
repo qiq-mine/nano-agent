@@ -55,8 +55,14 @@ impl CompositeBackend {
 #[async_trait]
 impl Backend for CompositeBackend {
     async fn ls(&self, path: &str) -> Result<Vec<FileInfo>> {
-        let (backend, routed) = self.route(path)?;
-        backend.ls(&routed).await
+        let path = normalize_virtual_path(path)?;
+        let (backend, routed) = self.route(&path)?;
+        let prefix = mount_prefix(&path, &routed);
+        let mut entries = backend.ls(&routed).await?;
+        for entry in &mut entries {
+            entry.path = restore_prefix(&prefix, &entry.path)?;
+        }
+        Ok(entries)
     }
 
     async fn read(&self, path: &str, offset: usize, limit: usize) -> Result<ReadResult> {
@@ -85,12 +91,45 @@ impl Backend for CompositeBackend {
     }
 
     async fn glob(&self, pattern: &str, base: &str) -> Result<Vec<String>> {
-        let (backend, routed) = self.route(base)?;
-        backend.glob(pattern, &routed).await
+        let base = normalize_virtual_path(base)?;
+        let (backend, routed) = self.route(&base)?;
+        let prefix = mount_prefix(&base, &routed);
+        let paths = backend.glob(pattern, &routed).await?;
+        paths
+            .into_iter()
+            .map(|path| restore_prefix(&prefix, &path))
+            .collect()
     }
 
     async fn grep(&self, query: &str, base: &str, max_hits: usize) -> Result<Vec<GrepHit>> {
-        let (backend, routed) = self.route(base)?;
-        backend.grep(query, &routed, max_hits).await
+        let base = normalize_virtual_path(base)?;
+        let (backend, routed) = self.route(&base)?;
+        let prefix = mount_prefix(&base, &routed);
+        let mut hits = backend.grep(query, &routed, max_hits).await?;
+        for hit in &mut hits {
+            hit.path = restore_prefix(&prefix, &hit.path)?;
+        }
+        Ok(hits)
+    }
+}
+
+fn mount_prefix(full: &str, routed: &str) -> String {
+    if routed == "/" {
+        full.to_owned()
+    } else {
+        full.strip_suffix(routed)
+            .unwrap_or(full)
+            .trim_end_matches('/')
+            .to_owned()
+    }
+}
+
+fn restore_prefix(prefix: &str, path: &str) -> Result<String> {
+    if prefix.is_empty() || prefix == "/" {
+        normalize_virtual_path(path)
+    } else if path == "/" {
+        normalize_virtual_path(prefix)
+    } else {
+        normalize_virtual_path(&format!("{prefix}{path}"))
     }
 }
