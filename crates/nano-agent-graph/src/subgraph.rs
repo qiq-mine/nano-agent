@@ -63,7 +63,7 @@ async fn run_subgraph(
         .map_err(|error| NodeError::failed(error.to_string()))?;
 
     if let Some(interrupts) = output.get(INTERRUPT) {
-        return interrupt_output(interrupts);
+        return interrupt_output(interrupts, ctx.task_id());
     }
 
     Ok(NodeOutput {
@@ -132,14 +132,18 @@ fn latest_resume_values(
     Ok(&values[values.len() - needed..])
 }
 
-fn interrupt_output(interrupts: &Value) -> nano_agent_engine::NodeResult<NodeOutput> {
+fn interrupt_output(
+    interrupts: &Value,
+    task_id: &str,
+) -> nano_agent_engine::NodeResult<NodeOutput> {
     let items = interrupts.as_array().ok_or_else(|| {
         NodeError::failed("subgraph interrupt payload must be an array".to_owned())
     })?;
     let mut output = NodeOutput::new();
     for item in items {
-        let interrupt: Interrupt = serde_json::from_value(item.clone())
+        let mut interrupt: Interrupt = serde_json::from_value(item.clone())
             .map_err(|error| NodeError::failed(error.to_string()))?;
+        interrupt.id = format!("{task_id}{NS_SEP}{}", interrupt.id);
         output = output.with_interrupt(interrupt);
     }
     Ok(output)

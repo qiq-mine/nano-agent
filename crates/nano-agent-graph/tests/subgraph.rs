@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nano_agent_checkpoint::{CheckpointSaver, MemorySaver};
 use nano_agent_engine::NodeOutput;
-use nano_agent_graph::{CompileOptions, GraphState, StateGraph, StateSchema};
+use nano_agent_graph::{CompileOptions, GraphState, Next, StateGraph, StateSchema};
 use nano_agent_types::constants::{END, INTERRUPT, START};
-use nano_agent_types::{Command, Resume, RunnableConfig};
+use nano_agent_types::{Command, Resume, RunnableConfig, Send};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -176,4 +176,54 @@ async fn subgraph_namespaces_do_not_clobber_parent_checkpoint() {
         child.is_some(),
         "expected a checkpoint in namespace child:0:child:0"
     );
+}
+
+#[tokio::test]
+async fn parallel_subgraph_sends_resume_distinct_interrupt_ids() {
+    let saver = Arc::new(MemorySaver::new());
+    let child = StateGraph::<NestedState>::new()
+        .add_node("ask", |ctx, _state| {
+            let answer = ctx.interrupt(json!("go?"))?;
+            Ok(NodeOutput::update("log", json!(answer)))
+        })
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .compile(CompileOptions::new())
+        .expect("compile asking child");
+
+    let parent = StateGraph::<NestedState>::new()
+        .add_subgraph("child", child)
+        .add_conditional_edges(START, |_state| {
+            Next::sends([
+                Send::new("child", json!({ "n": 1 })),
+                Send::new("child", json!({ "n": 2 })),
+            ])
+        })
+        .add_edge("child", END)
+        .compile(CompileOptions::new().with_checkpointer(saver))
+        .expect("compile parent");
+
+    let config = RunnableConfig::new().with_thread_id("subgraph-parallel-asks");
+    let paused = parent
+        .invoke(json!({ "n": 0, "log": [] }), &config)
+        .await
+        .expect("parallel subgraph pause");
+    let interrupts = paused[INTERRUPT].as_array().expect("interrupt list");
+    assert_eq!(interrupts.len(), 2);
+    let first_id = interrupts[0]["id"].as_str().expect("first id").to_owned();
+    let second_id = interrupts[1]["id"].as_str().expect("second id").to_owned();
+    assert_ne!(first_id, second_id);
+
+    let mut answers = std::collections::BTreeMap::new();
+    answers.insert(first_id, json!("left"));
+    answers.insert(second_id, json!("right"));
+    let done = parent
+        .invoke(Command::resume(Resume::by_id(answers)), &config)
+        .await
+        .expect("resume both subgraph interrupts");
+    assert!(done.get(INTERRUPT).is_none());
+    let log = done["log"].as_array().expect("log");
+    assert_eq!(log.len(), 2);
+    assert!(log.contains(&json!("left")));
+    assert!(log.contains(&json!("right")));
 }
