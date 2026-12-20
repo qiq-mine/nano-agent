@@ -3,8 +3,12 @@
 
 #![warn(missing_docs)]
 
+pub mod middleware;
 pub mod state;
 
+pub use middleware::{
+    HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
+};
 pub use state::{
     apply_message_delta, CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem,
     TodoStatus, UsageTotals, VirtualFile,
