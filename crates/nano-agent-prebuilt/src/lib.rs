@@ -12,5 +12,5 @@ pub mod tool;
 
 pub use chat::{ChatLoop, DEFAULT_MODEL_NODE, DEFAULT_TOOL_NODE};
 pub use message::{ChatState, Message, ToolCall};
-pub use model::{ChatModel, FnModel, ModelNode};
-pub use tool::{FnTool, Tool, ToolNode, ToolRegistry};
+pub use model::{ChatModel, FnModel, ModelContext, ModelNode};
+pub use tool::{FnTool, Tool, ToolDefinition, ToolNode, ToolRegistry};

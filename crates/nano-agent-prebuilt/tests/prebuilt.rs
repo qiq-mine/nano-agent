@@ -167,6 +167,34 @@ async fn tool_node_reports_unknown_tools_as_error_messages() {
     assert_eq!(state.messages[3], Message::assistant("recovered"));
 
     let mut tools = ToolRegistry::new();
-    tools.register(FnTool::new("echo", "echoes", |value: Value| Ok(value)));
+    tools.register(
+        FnTool::new("echo", "echoes", |value: Value| Ok(value)).with_parameters(json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"]
+        })),
+    );
     assert!(tools.get("echo").is_some());
+    let defs = tools.tool_definitions();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].parameters["required"], json!(["text"]));
+    assert_eq!(
+        tools.definitions()[0]["parameters"]["required"],
+        json!(["text"])
+    );
+
+    // Backward-compatible reasoning_content serde behavior.
+    let plain = Message::assistant("hi");
+    let plain_json = serde_json::to_value(&plain).expect("serialize plain");
+    assert!(plain_json.get("reasoning_content").is_none());
+    let legacy: Message =
+        serde_json::from_value(json!({"role": "assistant", "content": "old"})).expect("legacy");
+    assert_eq!(legacy.reasoning_content(), None);
+
+    let thinking = Message::assistant("done").with_reasoning_content("step 1");
+    assert_eq!(thinking.reasoning_content(), Some("step 1"));
+    let roundtrip: Message =
+        serde_json::from_value(serde_json::to_value(&thinking).expect("serialize"))
+            .expect("deserialize");
+    assert_eq!(roundtrip.reasoning_content(), Some("step 1"));
 }

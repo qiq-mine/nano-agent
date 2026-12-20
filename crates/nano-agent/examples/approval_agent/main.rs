@@ -53,6 +53,7 @@ fn openai_message(message: &Message) -> Value {
         Message::Assistant {
             content,
             tool_calls,
+            ..
         } => {
             let mut value = json!({"role": "assistant", "content": content});
             if !tool_calls.is_empty() {

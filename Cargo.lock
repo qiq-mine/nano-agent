@@ -661,6 +661,7 @@ dependencies = [
  "nano-agent-checkpoint-sqlite",
  "nano-agent-engine",
  "nano-agent-graph",
+ "nano-agent-openai",
  "nano-agent-prebuilt",
  "nano-agent-store",
  "nano-agent-stream",
@@ -780,6 +781,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nano-agent-openai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nano-agent-graph",
+ "nano-agent-prebuilt",
+ "nano-agent-stream",
+ "nano-agent-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "nano-agent-prebuilt"
 version = "0.1.0"
 dependencies = [
@@ -787,6 +804,7 @@ dependencies = [
  "nano-agent-checkpoint",
  "nano-agent-engine",
  "nano-agent-graph",
+ "nano-agent-stream",
  "nano-agent-types",
  "serde",
  "serde_json",

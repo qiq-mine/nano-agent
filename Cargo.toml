@@ -28,9 +28,11 @@ nano-agent-cache = { version = "0.1.0", path = "crates/nano-agent-cache" }
 nano-agent-checkpoint-sqlite = { version = "0.1.0", path = "crates/nano-agent-checkpoint-sqlite" }
 nano-agent-checkpoint-postgres = { version = "0.1.0", path = "crates/nano-agent-checkpoint-postgres" }
 nano-agent-prebuilt = { version = "0.1.0", path = "crates/nano-agent-prebuilt" }
+nano-agent-openai = { version = "0.1.0", path = "crates/nano-agent-openai" }
 nano-agent-a2ui = { version = "0.1.0", path = "crates/nano-agent-a2ui" }
 async-trait = "0.1"
 deadpool-postgres = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

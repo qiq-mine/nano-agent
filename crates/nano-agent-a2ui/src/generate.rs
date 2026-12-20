@@ -8,7 +8,8 @@
 
 use async_trait::async_trait;
 use nano_agent_engine::{NodeContext, NodeResult};
-use nano_agent_prebuilt::{ChatModel, Message};
+use nano_agent_prebuilt::{ChatModel, Message, ModelContext};
+use nano_agent_stream::StreamWriter;
 use nano_agent_types::Result as GraphResult;
 use serde_json::Value;
 use thiserror::Error;
@@ -86,6 +87,31 @@ where
             self.inner.invoke(&history).await?
         };
         Ok(response)
+    }
+
+    async fn invoke_with_context(
+        &self,
+        messages: &[Message],
+        ctx: &ModelContext<'_>,
+    ) -> GraphResult<Message> {
+        // Forward node metadata and tool schemas, but suppress raw unvalidated
+        // token streaming until parse_agent_messages has verified the output.
+        let noop = StreamWriter::noop();
+        let inner_ctx = ModelContext {
+            node: ctx.node,
+            tools: ctx.tools,
+            writer: &noop,
+        };
+        let prompt = self.catalog.system_prompt();
+        let already = matches!(messages.first(), Some(Message::System { content }) if content.contains(&self.catalog.id));
+        if already {
+            self.inner.invoke_with_context(messages, &inner_ctx).await
+        } else {
+            let mut history = Vec::with_capacity(messages.len() + 1);
+            history.push(Message::system(prompt));
+            history.extend(messages.iter().cloned());
+            self.inner.invoke_with_context(&history, &inner_ctx).await
+        }
     }
 }
 

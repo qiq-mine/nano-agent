@@ -7,9 +7,21 @@ use async_trait::async_trait;
 use nano_agent_engine::{NodeContext, NodeError, NodeFn, NodeOutput, NodeResult, NodeSpec};
 use nano_agent_graph::GraphState;
 use nano_agent_types::{GraphError, NodeId, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::message::{ChatState, Message};
+
+/// Serializable schema description of a registered tool.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Registered tool name.
+    pub name: String,
+    /// Human-readable tool description.
+    pub description: String,
+    /// JSON Schema describing the tool's input arguments object.
+    pub parameters: Value,
+}
 
 /// Asynchronous tool callable by a [`ToolNode`].
 #[async_trait]
@@ -22,6 +34,11 @@ pub trait Tool: Send + Sync {
         ""
     }
 
+    /// JSON Schema describing the arguments accepted by this tool.
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
     /// Executes the tool with JSON arguments.
     async fn call(&self, arguments: Value) -> Result<Value>;
 }
@@ -30,6 +47,7 @@ pub trait Tool: Send + Sync {
 pub struct FnTool<F> {
     name: String,
     description: String,
+    parameters: Value,
     func: F,
 }
 
@@ -39,8 +57,15 @@ impl<F> FnTool<F> {
         Self {
             name: name.into(),
             description: description.into(),
+            parameters: json!({ "type": "object", "properties": {} }),
             func,
         }
+    }
+
+    /// Sets the JSON Schema describing the arguments accepted by this tool.
+    pub fn with_parameters(mut self, parameters: Value) -> Self {
+        self.parameters = parameters;
+        self
     }
 }
 
@@ -55,6 +80,10 @@ where
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        self.parameters.clone()
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {
@@ -112,6 +141,18 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
+    /// Returns typed definitions for all registered tools.
+    pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .values()
+            .map(|tool| ToolDefinition {
+                name: tool.name().to_owned(),
+                description: tool.description().to_owned(),
+                parameters: tool.parameters(),
+            })
+            .collect()
+    }
+
     /// Returns JSON descriptions for all registered tools.
     pub fn definitions(&self) -> Vec<Value> {
         self.tools
@@ -120,6 +161,7 @@ impl ToolRegistry {
                 json!({
                     "name": tool.name(),
                     "description": tool.description(),
+                    "parameters": tool.parameters(),
                 })
             })
             .collect()

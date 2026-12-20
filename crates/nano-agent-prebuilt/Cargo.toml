@@ -13,6 +13,7 @@ categories = ["asynchronous"]
 async-trait.workspace = true
 nano-agent-engine.workspace = true
 nano-agent-graph.workspace = true
+nano-agent-stream.workspace = true
 nano-agent-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

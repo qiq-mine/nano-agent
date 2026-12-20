@@ -48,6 +48,9 @@ pub enum Message {
         /// Requested tool calls.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
+        /// Optional reasoning / thinking text emitted by reasoning models.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
     },
     /// Result returned by a tool node.
     Tool {
@@ -80,6 +83,7 @@ impl Message {
         Self::Assistant {
             content: content.into(),
             tool_calls: Vec::new(),
+            reasoning_content: None,
         }
     }
 
@@ -91,6 +95,35 @@ impl Message {
         Self::Assistant {
             content: content.into(),
             tool_calls,
+            reasoning_content: None,
+        }
+    }
+
+    /// Attaches reasoning / thinking content to an assistant message.
+    ///
+    /// Non-assistant messages are returned unchanged.
+    pub fn with_reasoning_content(self, reasoning: impl Into<String>) -> Self {
+        match self {
+            Self::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => Self::Assistant {
+                content,
+                tool_calls,
+                reasoning_content: Some(reasoning.into()),
+            },
+            other => other,
+        }
+    }
+
+    /// Returns the reasoning / thinking content attached to an assistant message.
+    pub fn reasoning_content(&self) -> Option<&str> {
+        match self {
+            Self::Assistant {
+                reasoning_content, ..
+            } => reasoning_content.as_deref(),
+            _ => None,
         }
     }
 

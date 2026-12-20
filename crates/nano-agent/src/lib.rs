@@ -60,6 +60,8 @@ pub use nano_agent_checkpoint_sqlite as checkpoint_sqlite;
 pub use nano_agent_engine as engine;
 /// State-graph builder and compiler.
 pub use nano_agent_graph as graph;
+/// OpenAI-compatible HTTP/SSE client for chat, embeddings, and models.
+pub use nano_agent_openai as openai;
 /// Prebuilt chat, tool, and approval helpers.
 pub use nano_agent_prebuilt as prebuilt;
 /// Cross-thread store trait and memory backend.

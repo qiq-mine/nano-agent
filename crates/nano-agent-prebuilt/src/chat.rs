@@ -67,8 +67,11 @@ impl ChatLoop {
         let model_node = self.model_node;
         let tool_node = self.tool_node;
         let route_tool = tool_node.clone();
-        let model_spec = ModelNode::from_shared(self.model).into_spec(model_node.clone());
-        let tool_spec = ToolNode::new(self.tools).into_spec(tool_node.clone());
+        let tools = Arc::new(self.tools);
+        let model_spec = ModelNode::from_shared(self.model)
+            .with_tools(Arc::clone(&tools))
+            .into_spec(model_node.clone());
+        let tool_spec = ToolNode::from_shared(tools).into_spec(tool_node.clone());
         StateGraph::<ChatState>::new()
             .add_node_spec(model_spec)
             .add_node_spec(tool_spec)
