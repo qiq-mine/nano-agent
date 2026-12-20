@@ -37,6 +37,43 @@ fn bump_child() -> nano_agent_graph::CompiledGraph<NestedState> {
         .expect("compile child")
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ListState {
+    items: Vec<String>,
+}
+
+impl GraphState for ListState {
+    fn schema() -> StateSchema {
+        StateSchema::new().last_value::<Vec<String>>("items")
+    }
+}
+
+#[tokio::test]
+async fn subgraph_last_value_vec_writeback_replaces_the_full_list() {
+    let child = StateGraph::<ListState>::new()
+        .add_node("append", |_ctx, state| {
+            let mut items = state.items.clone();
+            items.push("b".into());
+            Ok(NodeOutput::update("items", json!(items)))
+        })
+        .add_edge(START, "append")
+        .add_edge("append", END)
+        .compile(CompileOptions::new())
+        .expect("compile list child");
+    let parent = StateGraph::<ListState>::new()
+        .add_subgraph("child", child)
+        .add_edge(START, "child")
+        .add_edge("child", END)
+        .compile(CompileOptions::new())
+        .expect("compile list parent");
+    let output = parent
+        .invoke(json!({ "items": ["a"] }), &RunnableConfig::new())
+        .await
+        .expect("invoke list parent");
+    assert_eq!(output["items"], json!(["a", "b"]));
+}
+
 #[tokio::test]
 async fn subgraph_writes_child_updates_back_to_parent() {
     let compiled = StateGraph::<NestedState>::new()

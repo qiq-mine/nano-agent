@@ -1,6 +1,6 @@
 //! State schema definitions and the [`GraphState`] trait.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use serde_json::Value;
 #[derive(Clone)]
 pub struct StateSchema {
     channels: Vec<(String, ChannelFactory)>,
+    accumulating_topics: BTreeSet<String>,
 }
 
 impl StateSchema {
@@ -24,6 +25,7 @@ impl StateSchema {
     pub fn new() -> Self {
         Self {
             channels: Vec::new(),
+            accumulating_topics: BTreeSet::new(),
         }
     }
 
@@ -62,13 +64,22 @@ impl StateSchema {
     }
 
     /// Adds a topic channel that either accumulates or resets each step.
-    pub fn topic<T>(self, name: impl Into<String>, accumulate: bool) -> Self
+    pub fn topic<T>(mut self, name: impl Into<String>, accumulate: bool) -> Self
     where
         T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
     {
+        let name = name.into();
+        if accumulate {
+            self.accumulating_topics.insert(name.clone());
+        }
         self.channel(name, move || {
             ErasedChannel::new(Topic::<T>::with_accumulate(accumulate))
         })
+    }
+
+    /// Returns channel names whose topic values accumulate across steps.
+    pub fn accumulating_topics(&self) -> &BTreeSet<String> {
+        &self.accumulating_topics
     }
 
     /// Adds a guarded ephemeral channel that expires at each step boundary.

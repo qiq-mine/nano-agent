@@ -469,6 +469,7 @@ where
         }
         let parent_channels: BTreeSet<String> =
             self.schema.channel_names().map(str::to_owned).collect();
+        let accumulating_topics = self.schema.accumulating_topics().clone();
         let mut builder = Engine::builder();
         for (name, factory) in self.schema.clone().into_channels() {
             builder = builder.add_channel(name, move || (factory)());
@@ -482,7 +483,12 @@ where
                 options.store.clone(),
                 options.cache.clone(),
             );
-            builder = builder.add_node(subgraph_spec(name, engine, parent_channels.clone()));
+            builder = builder.add_node(subgraph_spec(
+                name,
+                engine,
+                parent_channels.clone(),
+                accumulating_topics.clone(),
+            ));
         }
         for (from, to) in self.edges {
             builder = builder.add_edge(from, to);

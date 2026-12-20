@@ -12,6 +12,7 @@ pub(crate) fn subgraph_spec(
     name: NodeId,
     child: Engine,
     parent_channels: BTreeSet<String>,
+    accumulating_topics: BTreeSet<String>,
 ) -> NodeSpec {
     let child_channels: BTreeSet<String> = child.channel_names().map(str::to_owned).collect();
     let node_name = name.clone();
@@ -20,6 +21,7 @@ pub(crate) fn subgraph_spec(
         let ctx = ctx.clone();
         let parent_channels = parent_channels.clone();
         let child_channels = child_channels.clone();
+        let accumulating_topics = accumulating_topics.clone();
         let node_name = node_name.clone();
         async move {
             run_subgraph(
@@ -28,6 +30,7 @@ pub(crate) fn subgraph_spec(
                 &node_name,
                 &parent_channels,
                 &child_channels,
+                &accumulating_topics,
             )
             .await
         }
@@ -41,6 +44,7 @@ async fn run_subgraph(
     node_name: &NodeId,
     parent_channels: &BTreeSet<String>,
     child_channels: &BTreeSet<String>,
+    accumulating_topics: &BTreeSet<String>,
 ) -> nano_agent_engine::NodeResult<NodeOutput> {
     let mut config = ctx.config().clone();
     config.checkpoint_ns = Some(subgraph_namespace(
@@ -67,7 +71,7 @@ async fn run_subgraph(
     }
 
     Ok(NodeOutput {
-        updates: parent_updates(ctx.state(), &output, parent_channels),
+        updates: parent_updates(ctx.state(), &output, parent_channels, accumulating_topics),
         ..NodeOutput::new()
     })
 }
@@ -153,6 +157,7 @@ fn parent_updates(
     before: &BTreeMap<String, Value>,
     after: &Value,
     parent_channels: &BTreeSet<String>,
+    accumulating_topics: &BTreeSet<String>,
 ) -> BTreeMap<String, Value> {
     let Some(object) = after.as_object() else {
         return BTreeMap::new();
@@ -166,16 +171,25 @@ fn parent_updates(
         if previous == Some(child_value) {
             continue;
         }
-        updates.insert(name.clone(), channel_update(previous, child_value));
+        updates.insert(
+            name.clone(),
+            channel_update(name, previous, child_value, accumulating_topics),
+        );
     }
     updates
 }
 
-fn channel_update(previous: Option<&Value>, child_value: &Value) -> Value {
-    match (previous, child_value) {
-        (Some(Value::Array(before)), Value::Array(after)) if after.starts_with(before) => {
-            Value::Array(after[before.len()..].to_vec())
-        }
-        _ => child_value.clone(),
+fn channel_update(
+    name: &str,
+    previous: Option<&Value>,
+    child_value: &Value,
+    accumulating_topics: &BTreeSet<String>,
+) -> Value {
+    if accumulating_topics.contains(name)
+        && let (Some(Value::Array(before)), Value::Array(after)) = (previous, child_value)
+        && after.starts_with(before)
+    {
+        return Value::Array(after[before.len()..].to_vec());
     }
+    child_value.clone()
 }
