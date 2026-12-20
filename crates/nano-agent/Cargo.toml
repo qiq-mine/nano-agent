@@ -48,5 +48,9 @@ path = "examples/multi_agent/agent_as_tool.rs"
 name = "multi_agent_nested_invoke"
 path = "examples/multi_agent/nested_invoke.rs"
 
+[[example]]
+name = "multi_agent_subgraph_worker"
+path = "examples/multi_agent/subgraph_worker.rs"
+
 [lints]
 workspace = true
