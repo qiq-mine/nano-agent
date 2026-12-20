@@ -6,8 +6,10 @@
 pub mod agent;
 pub mod backend;
 pub mod builtin;
+pub mod memory;
 pub mod middleware;
 pub mod prompt;
+pub mod skills;
 pub mod state;
 
 pub use agent::{create_deep_agent, DeepAgent, DeepAgentBuilder};
@@ -25,7 +27,9 @@ pub use builtin::{
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
+pub use memory::MemoryMiddleware;
 pub use prompt::build_harness_prompt;
+pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{
     apply_message_delta, CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem,
     TodoStatus, UsageTotals, VirtualFile,
