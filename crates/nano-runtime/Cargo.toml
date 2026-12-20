@@ -1,0 +1,35 @@
+[package]
+name = "nano-runtime"
+description = "Product runtime: middleware, workspace backends, and deep agent sessions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "runtime", "harness"]
+categories = ["asynchronous"]
+
+[dependencies]
+async-trait.workspace = true
+nano-checkpoint.workspace = true
+nano-engine.workspace = true
+nano-graph.workspace = true
+nano-prebuilt.workspace = true
+nano-store.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+nano-checkpoint.workspace = true
+nano-engine.workspace = true
+nano-graph.workspace = true
+nano-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

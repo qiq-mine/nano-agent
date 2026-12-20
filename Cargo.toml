@@ -30,6 +30,8 @@ nano-checkpoint-postgres = { version = "0.1.0", path = "crates/nano-checkpoint-p
 nano-prebuilt = { version = "0.1.0", path = "crates/nano-prebuilt" }
 nano-openai = { version = "0.1.0", path = "crates/nano-openai" }
 nano-a2ui = { version = "0.1.0", path = "crates/nano-a2ui" }
+nano-runtime = { version = "0.1.0", path = "crates/nano-runtime" }
+nano-store-sqlite = { version = "0.1.0", path = "crates/nano-store-sqlite" }
 async-trait = "0.1"
 deadpool-postgres = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
