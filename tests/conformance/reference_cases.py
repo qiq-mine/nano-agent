@@ -320,9 +320,6 @@ def case_checkpoint_history() -> dict[str, Any]:
     resumed["final"]["history_len"] = len(history)
     return {
         "name": "checkpoint_history",
-        "known_difference": "interrupt_before surfaces a synthetic interrupt payload here and only sets next in the reference library",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/31",
-        "ignore": ["interrupts"],
         "final": resumed["final"],
         "steps": [["prepare"], ["gated"]],
         "interrupts": _interrupt_values(paused),

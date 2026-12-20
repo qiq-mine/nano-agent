@@ -874,7 +874,7 @@ impl Engine {
                         id: task.id.clone(),
                         node: task.node.clone(),
                         send_arg: task.send_arg.clone(),
-                        interrupts: vec![boundary_interrupt("before", &task.node, &task.id)],
+                        interrupts: Vec::new(),
                     })
                     .collect();
                 let current_ext =
@@ -900,9 +900,8 @@ impl Engine {
                         writer,
                     )
                     .await?;
-                let interrupts = current_ext.interrupts.clone();
-                writer.send_values(state_value, interrupts.clone());
-                return self.output_with_interrupts(&channels, &interrupts);
+                writer.send_values(state_value.clone(), Vec::new());
+                return Ok(state_value);
             }
 
             for task in &tasks {

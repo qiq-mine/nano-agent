@@ -97,10 +97,10 @@ async fn interrupt_before_resume_runs_parallel_sibling() {
         .invoke(json!({}), &config)
         .await
         .expect("pauses before gated");
-    assert_eq!(
-        paused[INTERRUPT][0]["value"]["type"],
-        json!("interrupt_before")
-    );
+    assert!(paused.get(INTERRUPT).is_none());
+    let snapshot = engine.get_state(&config).await.expect("paused snapshot");
+    assert!(snapshot.next.contains(&NodeId::new("gated")));
+    assert!(snapshot.interrupts.is_empty());
     assert_eq!(gated_runs.load(Ordering::SeqCst), 0);
     assert_eq!(sibling_runs.load(Ordering::SeqCst), 0);
 

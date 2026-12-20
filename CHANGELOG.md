@@ -3,6 +3,8 @@
 ## 未发布
 
 - `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。
+- `Command { resume, goto }` 的 goto 目标与被恢复节点在同一超步执行。
+- `interrupt_before` 暂停时只把节点放在 `next`，不再返回合成 `__interrupt__` 载荷。继续执行用空输入 `invoke`。
 - 预置 `AgentTool` 和 `invoke_once`：把子 `ChatLoop` 做成 Tool，或在节点里调用子图并在 interrupt 时失败。
 - 新增多 Agent 示例：同图节点、Agent 作为 Tool、节点内 invoke、子图 Worker。
 - 新增 `nano-agent-openai` crate（门面 `nano_agent::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。

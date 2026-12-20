@@ -542,17 +542,12 @@ async fn run() -> Result<Value, Box<dyn std::error::Error>> {
     let resumed = history.invoke(Value::Null, &config).await?;
     let mut final_state = public_state(&resumed);
     final_state["history_len"] = json!(snapshots.len());
-    let mut history_case = case(
+    let history_case = case(
         "checkpoint_history",
         final_state,
         vec![vec!["prepare".into()], vec!["gated".into()]],
         interrupt_values(&paused),
     );
-    history_case["known_difference"] = json!(
-        "interrupt_before surfaces a synthetic interrupt payload here and only sets next in the reference library"
-    );
-    history_case["issue"] = json!("https://github.com/qiq-mine/nano-agent/issues/31");
-    history_case["ignore"] = json!(["interrupts"]);
     cases.push(history_case);
 
     Ok(json!({

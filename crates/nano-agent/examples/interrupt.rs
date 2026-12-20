@@ -71,11 +71,13 @@ async fn main() -> nano_agent::types::Result<()> {
     let after_review = compiled
         .invoke(Command::resume(Resume::single(json!(true))), &config)
         .await?;
+    assert!(after_review.get(INTERRUPT).is_none());
+    let paused_before_finalize = compiled.get_state(&config).await?;
     assert_eq!(
-        after_review[INTERRUPT][0]["value"]["type"],
-        json!("interrupt_before")
+        paused_before_finalize.next,
+        vec![nano_agent::types::NodeId::new("finalize")]
     );
-    println!("paused before finalize: {}", after_review[INTERRUPT]);
+    println!("paused before finalize: {:?}", paused_before_finalize.next);
 
     let updated = compiled
         .update_state(&config, json!({ "request": "deploy-v2" }))
