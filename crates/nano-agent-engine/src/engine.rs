@@ -676,6 +676,8 @@ impl Engine {
         let mut step = 0usize;
         let mut resumed_tasks = None;
         let mut resume_history = ext.resumes.clone();
+        let mut resume_goto = Vec::new();
+        let mut resume_updated_channels = BTreeSet::new();
         let mut start_input = false;
         let mut input_update = None;
         let mut explicit_goto = None;
@@ -698,9 +700,13 @@ impl Engine {
                 }
                 pending_sends.clear();
                 if let Some(update) = &command.update {
+                    if let Some(object) = update.as_object() {
+                        resume_updated_channels.extend(object.keys().cloned());
+                    }
                     apply_input_values(&mut channels, &mut channel_versions, update.clone())?;
                 }
                 if !command.goto.is_empty() {
+                    resume_goto = command.goto.clone();
                     let mut branch_writes = BTreeMap::new();
                     self.append_routes(command.goto.iter().cloned(), &mut branch_writes)?;
                     apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
@@ -819,23 +825,39 @@ impl Engine {
             }
             let (tasks, preserve_pending_routes) = match resumed_tasks.take() {
                 Some(mut tasks) => {
-                    let ready = prepare_next_tasks(
-                        step,
-                        &self.definition.nodes,
-                        &channels,
-                        &channel_versions,
-                        &versions_seen,
-                        &pending_sends,
-                    )?;
-                    pending_sends.clear();
-                    for task in ready {
-                        let already = tasks.iter().any(|existing| {
-                            existing.node == task.node && existing.send_arg == task.send_arg
-                        });
-                        if !already {
-                            tasks.push(task);
+                    if !resume_goto.is_empty() || !resume_updated_channels.is_empty() {
+                        let ready = prepare_next_tasks(
+                            step,
+                            &self.definition.nodes,
+                            &channels,
+                            &channel_versions,
+                            &versions_seen,
+                            &pending_sends,
+                        )?;
+                        pending_sends.clear();
+                        let mut occupied: BTreeSet<String> =
+                            tasks.iter().map(|task| task.id.clone()).collect();
+                        for mut task in ready {
+                            let already = tasks.iter().any(|existing| {
+                                existing.node == task.node && existing.send_arg == task.send_arg
+                            });
+                            if already {
+                                continue;
+                            }
+                            let from_goto = goto_schedules_task(&resume_goto, &task);
+                            let from_update = task
+                                .triggers
+                                .iter()
+                                .any(|trigger| resume_updated_channels.contains(trigger));
+                            if from_goto || from_update {
+                                task.id = unique_task_id(step, &task.node, &occupied);
+                                occupied.insert(task.id.clone());
+                                tasks.push(task);
+                            }
                         }
                     }
+                    resume_goto.clear();
+                    resume_updated_channels.clear();
                     (tasks, true)
                 }
                 None => {
@@ -868,7 +890,7 @@ impl Engine {
                         "interrupt_before requires a checkpointer".into(),
                     ));
                 }
-                let pending_tasks = before_tasks
+                let mut pending_tasks: Vec<PendingTaskRecord> = before_tasks
                     .iter()
                     .map(|task| PendingTaskRecord {
                         id: task.id.clone(),
@@ -877,6 +899,17 @@ impl Engine {
                         interrupts: Vec::new(),
                     })
                     .collect();
+                for task in tasks.iter().filter(|task| task.resumed) {
+                    if pending_tasks.iter().any(|pending| pending.id == task.id) {
+                        continue;
+                    }
+                    pending_tasks.push(PendingTaskRecord {
+                        id: task.id.clone(),
+                        node: task.node.clone(),
+                        send_arg: task.send_arg.clone(),
+                        interrupts: Vec::new(),
+                    });
+                }
                 let current_ext =
                     EngineExt::from_pending(pending_tasks, Vec::new(), &mut resume_history);
                 let mut metadata = CheckpointMetadata::new()
@@ -1647,6 +1680,24 @@ fn resolve_resume_answers(
         }
     }
     Ok(resolved)
+}
+
+fn goto_schedules_task(gotos: &[Goto], task: &crate::schedule::PreparedTask) -> bool {
+    gotos.iter().any(|goto| match goto {
+        Goto::Node(node) => task.node == *node && task.send_arg.is_none(),
+        Goto::Send(send) => task.node == send.node && task.send_arg.as_ref() == Some(&send.arg),
+    })
+}
+
+fn unique_task_id(step: usize, node: &NodeId, occupied: &BTreeSet<String>) -> String {
+    let mut counter = 0usize;
+    loop {
+        let id = format!("{step}:{node}:{counter}");
+        if !occupied.contains(&id) {
+            return id;
+        }
+        counter += 1;
+    }
 }
 
 fn user_updated_channels(changes: &ChannelVersions) -> Option<Vec<String>> {
