@@ -29,6 +29,6 @@ cargo publish -p <crate-name> --dry-run --locked --registry crates-io
 - 其余 crate：清单检查在「依赖还没出现在 crates.io」这一步停下，例如 `no matching package named nano-agent-types`。这是按顺序真发时才会逐个消失的错误，不是清单缺字段。
 - `nano-agent`：除了上面的依赖错误，crates.io 上已经有同名 crate（0.1.0–0.1.2，2026-03，内容和本仓库无关）。这个名字不能用来发布。
 
-确认新的门面名字、许可证（现在是 MIT OR Apache-2.0）和这份清单之后，再按顺序去掉 `--dry-run`。不要跳步，也不要先发门面。
+确认新的门面名字、许可证（现在是 Apache-2.0）和这份清单之后，再按顺序去掉 `--dry-run`。不要跳步，也不要先发门面。
 
 `nano-agent` 的 readme 指向仓库根目录的 `README.md`。

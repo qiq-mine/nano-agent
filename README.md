@@ -79,7 +79,7 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
 ## 许可证
 
-[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者选择。
+[Apache-2.0](LICENSE)。
 
 常用入口：
 

@@ -23,7 +23,7 @@ export function Footer() {
         </div>
         <div className="mt-6 flex flex-wrap items-center justify-between gap-4 text-[13px] text-[#8e8b82]">
           <span>Warm-canvas editorial design system · docs/design.md</span>
-          <span>MIT OR Apache-2.0</span>
+          <span>Apache-2.0</span>
         </div>
       </div>
     </footer>
