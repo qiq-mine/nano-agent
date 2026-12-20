@@ -13,11 +13,11 @@ pub mod session;
 pub mod skills;
 pub mod state;
 
-pub use agent::{create_deep_agent, DeepAgent, DeepAgentBuilder};
+pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
 pub use backend::{
-    normalize_virtual_path, Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest,
-    FileInfo, GrepHit, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
-    WriteResult,
+    Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit,
+    LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend, WriteResult,
+    normalize_virtual_path,
 };
 pub use builtin::patch::patch_messages;
 pub use builtin::{
@@ -33,6 +33,6 @@ pub use prompt::build_harness_prompt;
 pub use session::{Session, SessionManager};
 pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{
-    apply_message_delta, CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem,
-    TodoStatus, UsageTotals, VirtualFile,
+    CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem, TodoStatus, UsageTotals,
+    VirtualFile, apply_message_delta,
 };

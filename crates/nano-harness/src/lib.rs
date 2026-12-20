@@ -64,8 +64,12 @@ pub use nano_graph as graph;
 pub use nano_openai as openai;
 /// Prebuilt chat, tool, and approval helpers.
 pub use nano_prebuilt as prebuilt;
+/// Product runtime: middleware, workspace backends, and deep agent sessions.
+pub use nano_runtime as runtime;
 /// Cross-thread store trait and memory backend.
 pub use nano_store as store;
+/// SQLite-backed cross-thread store.
+pub use nano_store_sqlite as store_sqlite;
 /// Stream modes, parts, and the stream handle.
 pub use nano_stream as stream;
 /// Shared types: errors, commands, interrupts, and config.
