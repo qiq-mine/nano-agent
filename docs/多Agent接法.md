@@ -1,6 +1,6 @@
 # 多 Agent 接法
 
-> 子图节点见 issue #29。在 `add_subgraph` 落地前，用本文的接法组装 Planner → Worker → Reviewer。  
+> 多 Agent 接法说明。子图节点用 `StateGraph::add_subgraph`。  
 > 模型实现走 `ChatModel`；示例用 `FnModel`，不读真实密钥。
 
 SubAgent 指一个执行者把任务交给另一个执行者。SubGraph 指把一张已编译图嵌进父图。二者不是同一层：多 Agent 可以不用子图；子图也可以嵌一张没有模型的流程。
@@ -39,6 +39,10 @@ Planner、Worker、Reviewer 都是普通节点，共享一份状态和一条检�
 异步节点里调用另一张 `CompiledGraph`。调用时机由父图的边决定。`invoke_once` 在子图暂停时返回节点错误，避免把 interrupt JSON 写回父状态。
 
 父检查点只保存该节点的最终写出。子图内部超步默认不进入父图命名空间。示例：`cargo run -p nano-agent --example multi_agent_nested_invoke`。
+
+## 子图节点
+
+`parent.add_subgraph("worker", worker_compiled)` 把已编译图注册成父图节点。嵌套执行使用父图的 checkpointer，子图 interrupt 出现在父图输出里，用同一 `thread_id` 恢复。示例：`cargo run -p nano-agent --example multi_agent_subgraph_worker`。
 
 ## 检查点边界
 

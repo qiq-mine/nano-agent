@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。
+- 预置 `AgentTool` 和 `invoke_once`：把子 `ChatLoop` 做成 Tool，或在节点里调用子图并在 interrupt 时失败。
+- 新增多 Agent 示例：同图节点、Agent 作为 Tool、节点内 invoke、子图 Worker。
+- 新增 `nano-agent-openai` crate（门面 `nano_agent::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。
 - 新增 `nano-agent-a2ui` crate（门面 `nano_agent::a2ui`）：A2UI v1.0 线协议类型、basic catalog 与能力协商、Surface 构建器、注册表（重放去重与中断配对）、流与 interrupt 桥接、模型目录提示注入与输出校验、v1.0 函数调用分发与待响应关联。
 - 流模式新增 `StreamMode::A2ui` 与 `StreamPart::A2ui`；`StreamModes` 位图扩为 `u16`。
 
