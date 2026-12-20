@@ -36,5 +36,17 @@ tokio.workspace = true
 name = "approval_agent"
 path = "examples/approval_agent/main.rs"
 
+[[example]]
+name = "multi_agent_same_graph"
+path = "examples/multi_agent/same_graph.rs"
+
+[[example]]
+name = "multi_agent_as_tool"
+path = "examples/multi_agent/agent_as_tool.rs"
+
+[[example]]
+name = "multi_agent_nested_invoke"
+path = "examples/multi_agent/nested_invoke.rs"
+
 [lints]
 workspace = true
