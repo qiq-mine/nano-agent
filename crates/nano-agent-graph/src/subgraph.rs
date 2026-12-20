@@ -1,0 +1,162 @@
+//! Nested compiled-graph execution for [`crate::StateGraph::add_subgraph`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nano_agent_engine::{Engine, GraphInput, NodeContext, NodeError, NodeOutput, NodeSpec};
+use nano_agent_types::constants::{INTERRUPT, NS_END, NS_SEP};
+use nano_agent_types::{Command, Interrupt, NodeId, Resume, RunnableConfig};
+use serde_json::{Map, Value};
+
+/// Builds a parent-graph node that runs `child` in a nested checkpoint namespace.
+pub(crate) fn subgraph_spec(
+    name: NodeId,
+    child: Engine,
+    parent_channels: BTreeSet<String>,
+) -> NodeSpec {
+    let child_channels: BTreeSet<String> = child.channel_names().map(str::to_owned).collect();
+    let node_name = name.clone();
+    NodeSpec::from_async_fn(name, move |ctx: &NodeContext, _input: Value| {
+        let child = child.clone();
+        let ctx = ctx.clone();
+        let parent_channels = parent_channels.clone();
+        let child_channels = child_channels.clone();
+        let node_name = node_name.clone();
+        async move {
+            run_subgraph(
+                &child,
+                &ctx,
+                &node_name,
+                &parent_channels,
+                &child_channels,
+            )
+            .await
+        }
+    })
+    .with_nested()
+}
+
+async fn run_subgraph(
+    child: &Engine,
+    ctx: &NodeContext,
+    node_name: &NodeId,
+    parent_channels: &BTreeSet<String>,
+    child_channels: &BTreeSet<String>,
+) -> nano_agent_engine::NodeResult<NodeOutput> {
+    let mut config = ctx.config().clone();
+    config.checkpoint_ns = Some(subgraph_namespace(
+        ctx.config().checkpoint_ns(),
+        node_name.as_str(),
+        ctx.task_id(),
+    ));
+    config.checkpoint_id = None;
+
+    let writer = ctx.writer().with_namespace(node_name.to_string());
+    let input = if ctx.resumed() {
+        resume_input(child, ctx, &config).await?
+    } else {
+        GraphInput::Values(project_child_input(ctx.state(), child_channels))
+    };
+
+    let output = child
+        .invoke_with_writer(input, &config, &writer)
+        .await
+        .map_err(|error| NodeError::failed(error.to_string()))?;
+
+    if let Some(interrupts) = output.get(INTERRUPT) {
+        return interrupt_output(interrupts);
+    }
+
+    Ok(NodeOutput {
+        updates: parent_updates(ctx.state(), &output, parent_channels),
+        ..NodeOutput::new()
+    })
+}
+
+fn subgraph_namespace(parent_ns: &str, node: &str, task_id: &str) -> String {
+    let segment = format!("{node}{NS_END}{task_id}");
+    if parent_ns.is_empty() {
+        segment
+    } else {
+        format!("{parent_ns}{NS_SEP}{segment}")
+    }
+}
+
+fn project_child_input(
+    state: &BTreeMap<String, Value>,
+    child_channels: &BTreeSet<String>,
+) -> Value {
+    let mut object = Map::new();
+    for (name, value) in state {
+        if child_channels.contains(name) {
+            object.insert(name.clone(), value.clone());
+        }
+    }
+    Value::Object(object)
+}
+
+async fn resume_input(
+    child: &Engine,
+    ctx: &NodeContext,
+    config: &RunnableConfig,
+) -> nano_agent_engine::NodeResult<GraphInput> {
+    if ctx.resume_values().is_empty() {
+        return Ok(GraphInput::Values(Value::Null));
+    }
+    let snapshot = child
+        .get_state(config)
+        .await
+        .map_err(|error| NodeError::failed(error.to_string()))?;
+    if snapshot.interrupts.len() <= 1 {
+        let value = ctx.resume_values().first().cloned().unwrap_or(Value::Null);
+        return Ok(GraphInput::Command(Command::resume(Resume::single(value))));
+    }
+    let mut answers = BTreeMap::new();
+    for (interrupt, value) in snapshot.interrupts.iter().zip(ctx.resume_values().iter()) {
+        answers.insert(interrupt.id.clone(), value.clone());
+    }
+    Ok(GraphInput::Command(Command::resume(Resume::by_id(answers))))
+}
+
+fn interrupt_output(interrupts: &Value) -> nano_agent_engine::NodeResult<NodeOutput> {
+    let items = interrupts.as_array().ok_or_else(|| {
+        NodeError::failed("subgraph interrupt payload must be an array".to_owned())
+    })?;
+    let mut output = NodeOutput::new();
+    for item in items {
+        let interrupt: Interrupt = serde_json::from_value(item.clone())
+            .map_err(|error| NodeError::failed(error.to_string()))?;
+        output = output.with_interrupt(interrupt);
+    }
+    Ok(output)
+}
+
+fn parent_updates(
+    before: &BTreeMap<String, Value>,
+    after: &Value,
+    parent_channels: &BTreeSet<String>,
+) -> BTreeMap<String, Value> {
+    let Some(object) = after.as_object() else {
+        return BTreeMap::new();
+    };
+    let mut updates = BTreeMap::new();
+    for (name, child_value) in object {
+        if name == INTERRUPT || !parent_channels.contains(name) {
+            continue;
+        }
+        let previous = before.get(name);
+        if previous == Some(child_value) {
+            continue;
+        }
+        updates.insert(name.clone(), channel_update(previous, child_value));
+    }
+    updates
+}
+
+fn channel_update(previous: Option<&Value>, child_value: &Value) -> Value {
+    match (previous, child_value) {
+        (Some(Value::Array(before)), Value::Array(after)) if after.starts_with(before) => {
+            Value::Array(after[before.len()..].to_vec())
+        }
+        _ => child_value.clone(),
+    }
+}
