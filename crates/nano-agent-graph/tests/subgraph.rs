@@ -50,6 +50,55 @@ impl GraphState for ListState {
 }
 
 #[tokio::test]
+async fn three_level_subgraph_uses_the_outer_checkpointer() {
+    let grandchild = StateGraph::<NestedState>::new()
+        .add_node("ask", |ctx, state| {
+            let answer = ctx.interrupt(json!("deep?"))?;
+            Ok(NodeOutput::new()
+                .with_update("n", json!(state.n + 1))
+                .with_update("log", json!(answer)))
+        })
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .compile(CompileOptions::new())
+        .expect("compile grandchild");
+    let child = StateGraph::<NestedState>::new()
+        .add_subgraph("leaf", grandchild)
+        .add_edge(START, "leaf")
+        .add_edge("leaf", END)
+        .compile(CompileOptions::new())
+        .expect("compile child");
+    let parent = StateGraph::<NestedState>::new()
+        .add_subgraph("mid", child)
+        .add_edge(START, "mid")
+        .add_edge("mid", END)
+        .compile(CompileOptions::new())
+        .expect("compile parent");
+    let saver = Arc::new(MemorySaver::new());
+    let grandparent = StateGraph::<NestedState>::new()
+        .add_subgraph("outer", parent)
+        .add_edge(START, "outer")
+        .add_edge("outer", END)
+        .compile(CompileOptions::new().with_checkpointer(saver))
+        .expect("compile grandparent");
+
+    let config = RunnableConfig::new().with_thread_id("subgraph-three-level");
+    let paused = grandparent
+        .invoke(json!({ "n": 1, "log": [] }), &config)
+        .await
+        .expect("deep interrupt should use outer checkpointer");
+    assert_eq!(paused[INTERRUPT][0]["value"], json!("deep?"));
+
+    let done = grandparent
+        .invoke(Command::resume(Resume::single(json!("ok"))), &config)
+        .await
+        .expect("resume three-level subgraph");
+    assert!(done.get(INTERRUPT).is_none());
+    assert_eq!(done["n"], json!(2));
+    assert_eq!(done["log"], json!(["ok"]));
+}
+
+#[tokio::test]
 async fn subgraph_last_value_vec_writeback_replaces_the_full_list() {
     let child = StateGraph::<ListState>::new()
         .add_node("append", |_ctx, state| {

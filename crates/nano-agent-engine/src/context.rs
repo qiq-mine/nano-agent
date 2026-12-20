@@ -5,6 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nano_agent_cache::Cache;
+use nano_agent_checkpoint::CheckpointSaver;
 use nano_agent_store::Store;
 use nano_agent_stream::StreamWriter;
 use nano_agent_types::{Interrupt, NodeId, RunnableConfig};
@@ -50,6 +52,8 @@ pub struct NodeContext {
     pub(crate) interrupt_calls: Arc<AtomicUsize>,
     pub(crate) interrupt_prefix: String,
     pub(crate) store: Option<Arc<dyn Store>>,
+    pub(crate) checkpointer: Option<Arc<dyn CheckpointSaver>>,
+    pub(crate) cache: Option<Arc<dyn Cache>>,
 }
 
 impl NodeContext {
@@ -158,6 +162,21 @@ impl NodeContext {
     /// Returns the shared store attached to the engine, when configured.
     pub fn store(&self) -> Option<&dyn Store> {
         self.store.as_deref()
+    }
+
+    /// Returns the shared store handle attached to the engine, when configured.
+    pub fn store_shared(&self) -> Option<Arc<dyn Store>> {
+        self.store.clone()
+    }
+
+    /// Returns the checkpoint saver attached to the current engine run.
+    pub fn checkpointer(&self) -> Option<Arc<dyn CheckpointSaver>> {
+        self.checkpointer.clone()
+    }
+
+    /// Returns the result cache attached to the current engine run.
+    pub fn cache(&self) -> Option<Arc<dyn Cache>> {
+        self.cache.clone()
     }
 
     /// Returns the stream writer scoped to this node execution.

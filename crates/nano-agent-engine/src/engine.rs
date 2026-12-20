@@ -485,6 +485,7 @@ struct TaskResources {
     writer: StreamWriter,
     cache: Option<Arc<dyn Cache>>,
     store: Option<Arc<dyn Store>>,
+    checkpointer: Option<Arc<dyn CheckpointSaver>>,
 }
 
 struct CachePlan {
@@ -1413,6 +1414,7 @@ impl Engine {
                 writer: writer.clone(),
                 cache: self.cache.clone(),
                 store: self.store.clone(),
+                checkpointer: self.checkpointer.clone(),
             };
             join_set.spawn(async move {
                 let outcome = match semaphore.acquire_owned().await {
@@ -1762,6 +1764,7 @@ async fn execute_task(
         writer,
         cache,
         store,
+        checkpointer,
     } = resources;
     let cache_plan = if !task.resumed && resume_values.is_empty() {
         match (spec.cache.as_ref(), cache.as_ref()) {
@@ -1811,6 +1814,8 @@ async fn execute_task(
             interrupt_calls: Arc::new(AtomicUsize::new(0)),
             interrupt_prefix: task.id.clone(),
             store: store.clone(),
+            checkpointer: checkpointer.clone(),
+            cache: cache.clone(),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());
         let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;

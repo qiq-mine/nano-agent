@@ -55,8 +55,9 @@ async fn run_subgraph(
     config.checkpoint_id = None;
 
     let writer = ctx.writer().with_namespace(node_name.to_string());
+    let child = child.with_runtime(ctx.checkpointer(), ctx.store_shared(), ctx.cache());
     let input = if ctx.resumed() {
-        resume_input(child, ctx, &config).await?
+        resume_input(&child, ctx, &config).await?
     } else {
         GraphInput::Values(project_child_input(ctx.state(), child_channels))
     };
