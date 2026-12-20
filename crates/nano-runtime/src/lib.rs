@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 pub mod backend;
+pub mod builtin;
 pub mod middleware;
 pub mod state;
 
@@ -12,6 +13,7 @@ pub use backend::{
     FileInfo, GrepHit, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
     WriteResult,
 };
+pub use builtin::{FilesystemMiddleware, TodoListMiddleware};
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
