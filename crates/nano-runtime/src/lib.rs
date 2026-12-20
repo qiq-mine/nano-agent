@@ -13,7 +13,11 @@ pub use backend::{
     FileInfo, GrepHit, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
     WriteResult,
 };
-pub use builtin::{FilesystemMiddleware, TodoListMiddleware};
+pub use builtin::patch::patch_messages;
+pub use builtin::{
+    FilesystemMiddleware, PatchToolCallsMiddleware, PolicyDecision, PolicyEngine, PolicyMiddleware,
+    PolicyRule, TodoListMiddleware,
+};
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
