@@ -95,23 +95,23 @@ parent.add_subgraph("child", child_compiled)
 3. **无 checkpointer**：父图未挂 saver 时，子图同样不落盘；子图内 `interrupt` 按现有规则失败（可恢复中断需要 checkpointer）。
 4. **输入输出**：进入子图时，把父图当前可读状态里与子图 schema 同名的通道作为子图输入。子图正常结束后，把子图输出里的用户通道写回父图同名通道。子图不得写父图内部通道。
 5. **中断上浮**：子图 `invoke` 结果若含 `__interrupt__`，父节点把这些 interrupt 作为本任务的中断返回。父图按现有任务级恢复保存 pending task。恢复时父节点重入，子图用同一 `checkpoint_ns` 从自己的检查点继续。
-6. **流**：子图使用 `StreamWriter::with_namespace(子图节点名)`。已有 API，目前没有被嵌套执行用上。
-7. **父图命令**：子图节点若产生 `Command { graph: Parent, ... }`，交给父图执行。根图继续对 `GraphTarget::Parent` 返回 `ParentCommand`。
+6. **流**：子图使用 `StreamWriter::with_namespace(子图节点名)`。
+7. **父图命令**：第一期不把子图里的 `Command { graph: Parent, ... }` 交给父图执行。子图 `invoke` 若返回 `ParentCommand`，当前会压成普通 `NodeError::failed` 字符串。根图继续对 `GraphTarget::Parent` 返回 `ParentCommand`。父图命令透传放到第二期。
 8. **并行**：同一子图节点被多个 `Send` 触发时，每个 task 使用不同 `task_id`，因此 `checkpoint_ns` 不碰撞。第一期允许并行子图任务。`GraphError::MultipleSubgraphs` 暂不在这条路径上使用；若后续发现必须限制，再单独立项。
 9. **快照**：`TaskSnapshot.path` 填子图节点路径。`get_state` 第一期至少能看到父图 pending 的子图任务；`subgraphs=true` 展开子图内部快照放到第二期。
 
 ### 5.3 引擎改动点
 
-- `Engine` 需要能在共享定义的前提下换用父图 saver / store / cache，或在父图 `compile` 时把子图引擎绑到父图选项上。
-- `NodeContext` 目前不暴露 checkpointer。子图节点由编译期注入的子引擎执行，不把 saver 塞进普通节点上下文。
+- 子图运行时通过 `NodeContext::checkpointer`、`NodeContext::store_shared`、`NodeContext::cache` 读取当前父图 run 的 saver / store / cache，再 `Engine::with_runtime` 重绑子引擎。这样三层嵌套也能用到最外层 runtime。
 - 存储层（内存 / SQLite / Postgres）已按 `checkpoint_ns` 分区，第一期不改表结构。
-- `invoke` / `stream` / `get_state` 已把调用方 `config` 传给 saver；缺的是进入子图时改写 `checkpoint_ns`。
+- 进入子图时改写 `checkpoint_ns`，并清掉父图的 `checkpoint_id`。
 
 ### 5.4 第二期（本计划只立项，不在子图第一期做）
 
 - 父/子 schema 不同时的显式 mapper。
 - `get_state(..., subgraphs=true)` 展开子图内部状态。
 - 子图 `interrupt_before` / `interrupt_after` 与父图边界中断的交互细则。
+- 子图 `Command { graph: Parent }` 交给父图执行，而不是把 `ParentCommand` 压成节点失败字符串。
 
 ## 6. 预置辅助
 
