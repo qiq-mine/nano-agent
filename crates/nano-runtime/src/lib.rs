@@ -3,9 +3,15 @@
 
 #![warn(missing_docs)]
 
+pub mod backend;
 pub mod middleware;
 pub mod state;
 
+pub use backend::{
+    normalize_virtual_path, Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest,
+    FileInfo, GrepHit, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
+    WriteResult,
+};
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
