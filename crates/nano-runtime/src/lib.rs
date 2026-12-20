@@ -16,7 +16,7 @@ pub use backend::{
 pub use builtin::patch::patch_messages;
 pub use builtin::{
     FilesystemMiddleware, PatchToolCallsMiddleware, PolicyDecision, PolicyEngine, PolicyMiddleware,
-    PolicyRule, TodoListMiddleware,
+    PolicyRule, SummarizationConfig, SummarizationMiddleware, TodoListMiddleware,
 };
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
