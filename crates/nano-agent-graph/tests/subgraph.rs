@@ -98,6 +98,55 @@ async fn subgraph_interrupt_resumes_from_parent_thread() {
 }
 
 #[tokio::test]
+async fn subgraph_second_interrupt_uses_the_latest_resume_answer() {
+    let saver = Arc::new(MemorySaver::new());
+    let child = StateGraph::<NestedState>::new()
+        .add_node("ask1", |ctx, _state| {
+            let answer = ctx.interrupt(json!("first?"))?;
+            Ok(NodeOutput::update("log", json!(answer)))
+        })
+        .add_node("ask2", |ctx, _state| {
+            let answer = ctx.interrupt(json!("second?"))?;
+            Ok(NodeOutput::new()
+                .with_update("n", json!(2))
+                .with_update("log", json!(answer)))
+        })
+        .add_edge(START, "ask1")
+        .add_edge("ask1", "ask2")
+        .add_edge("ask2", END)
+        .compile(CompileOptions::new())
+        .expect("compile two-ask child");
+
+    let parent = StateGraph::<NestedState>::new()
+        .add_subgraph("child", child)
+        .add_edge(START, "child")
+        .add_edge("child", END)
+        .compile(CompileOptions::new().with_checkpointer(saver))
+        .expect("compile parent");
+
+    let config = RunnableConfig::new().with_thread_id("subgraph-two-asks");
+    let first = parent
+        .invoke(json!({ "n": 1, "log": [] }), &config)
+        .await
+        .expect("first pause");
+    assert_eq!(first[INTERRUPT][0]["value"], json!("first?"));
+
+    let second = parent
+        .invoke(Command::resume(Resume::single(json!("a1"))), &config)
+        .await
+        .expect("second pause");
+    assert_eq!(second[INTERRUPT][0]["value"], json!("second?"));
+
+    let done = parent
+        .invoke(Command::resume(Resume::single(json!("a2"))), &config)
+        .await
+        .expect("finish after second answer");
+    assert!(done.get(INTERRUPT).is_none());
+    assert_eq!(done["n"], json!(2));
+    assert_eq!(done["log"], json!(["a1", "a2"]));
+}
+
+#[tokio::test]
 async fn subgraph_namespaces_do_not_clobber_parent_checkpoint() {
     let saver = Arc::new(MemorySaver::new());
     let parent = StateGraph::<NestedState>::new()

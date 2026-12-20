@@ -106,15 +106,30 @@ async fn resume_input(
         .get_state(config)
         .await
         .map_err(|error| NodeError::failed(error.to_string()))?;
+    let needed = snapshot.interrupts.len().max(1);
+    let answers = latest_resume_values(ctx.resume_values(), needed)?;
     if snapshot.interrupts.len() <= 1 {
-        let value = ctx.resume_values().first().cloned().unwrap_or(Value::Null);
+        let value = answers.first().cloned().unwrap_or(Value::Null);
         return Ok(GraphInput::Command(Command::resume(Resume::single(value))));
     }
-    let mut answers = BTreeMap::new();
-    for (interrupt, value) in snapshot.interrupts.iter().zip(ctx.resume_values().iter()) {
-        answers.insert(interrupt.id.clone(), value.clone());
+    let mut mapped = BTreeMap::new();
+    for (interrupt, value) in snapshot.interrupts.iter().zip(answers.iter()) {
+        mapped.insert(interrupt.id.clone(), value.clone());
     }
-    Ok(GraphInput::Command(Command::resume(Resume::by_id(answers))))
+    Ok(GraphInput::Command(Command::resume(Resume::by_id(mapped))))
+}
+
+fn latest_resume_values(
+    values: &[Value],
+    needed: usize,
+) -> nano_agent_engine::NodeResult<&[Value]> {
+    if values.len() < needed {
+        return Err(NodeError::failed(format!(
+            "subgraph resume needs {needed} answer(s), got {}",
+            values.len()
+        )));
+    }
+    Ok(&values[values.len() - needed..])
 }
 
 fn interrupt_output(interrupts: &Value) -> nano_agent_engine::NodeResult<NodeOutput> {
