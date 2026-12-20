@@ -212,9 +212,6 @@ def case_goto() -> dict[str, Any]:
     resumed = _run(app, Command(resume=True, goto="extra"), config)
     return {
         "name": "command_goto",
-        "known_difference": "goto runs in the same super-step as the resumed node in the reference library, and in the next super-step here",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/30",
-        "ignore": ["steps"],
         "final": resumed["final"],
         "steps": paused["steps"] + resumed["steps"],
         "interrupts": paused["interrupts"],
@@ -236,9 +233,6 @@ def case_subgraph() -> dict[str, Any]:
     observed = _run(parent.compile(), {"n": 1, "log": []})
     return {
         "name": "subgraph",
-        "known_difference": "nano-agent has no subgraph node",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/29",
-        "ignore": ["final", "steps", "interrupts"],
         **observed,
     }
 
@@ -326,9 +320,6 @@ def case_checkpoint_history() -> dict[str, Any]:
     resumed["final"]["history_len"] = len(history)
     return {
         "name": "checkpoint_history",
-        "known_difference": "interrupt_before surfaces a synthetic interrupt payload here and only sets next in the reference library",
-        "issue": "https://github.com/qiq-mine/nano-agent/issues/31",
-        "ignore": ["interrupts"],
         "final": resumed["final"],
         "steps": [["prepare"], ["gated"]],
         "interrupts": _interrupt_values(paused),

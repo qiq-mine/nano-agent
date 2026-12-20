@@ -161,6 +161,7 @@ pub mod functional;
 pub mod next;
 pub mod schema;
 pub mod state_graph;
+mod subgraph;
 
 pub use functional::{EntryContext, Entrypoint};
 pub use next::Next;

@@ -59,22 +59,17 @@ async fn interrupt_before_pauses_and_resumes_after_update_state() {
         .invoke(json!({ "value": 1 }), &config)
         .await
         .expect("pauses before gated");
-    assert_eq!(paused[INTERRUPT].as_array().map(Vec::len), Some(1));
-    assert_eq!(
-        paused[INTERRUPT][0]["value"]["type"],
-        json!("interrupt_before")
-    );
-    assert_eq!(paused[INTERRUPT][0]["value"]["node"], json!("gated"));
+    assert!(paused.get(INTERRUPT).is_none());
     assert_eq!(paused["value"], json!(2));
     assert_eq!(paused["steps"], json!(["prepare"]));
     assert_eq!(gated_runs.load(Ordering::SeqCst), 0);
 
     let snapshot = compiled.get_state(&config).await.expect("paused snapshot");
     assert_eq!(snapshot.next, vec![NodeId::new("gated")]);
-    assert_eq!(snapshot.interrupts.len(), 1);
+    assert!(snapshot.interrupts.is_empty());
     assert_eq!(snapshot.tasks.len(), 1);
     assert_eq!(snapshot.tasks[0].name, NodeId::new("gated"));
-    assert_eq!(snapshot.tasks[0].interrupts.len(), 1);
+    assert!(snapshot.tasks[0].interrupts.is_empty());
 
     let updated = compiled
         .update_state(&config, json!({ "approved": true, "value": 10 }))
@@ -86,7 +81,7 @@ async fn interrupt_before_pauses_and_resumes_after_update_state() {
         .expect("updated snapshot");
     assert_eq!(updated_snapshot.values["value"], json!(10));
     assert_eq!(updated_snapshot.next, vec![NodeId::new("gated")]);
-    assert_eq!(updated_snapshot.interrupts.len(), 1);
+    assert!(updated_snapshot.interrupts.is_empty());
     assert_eq!(gated_runs.load(Ordering::SeqCst), 0);
 
     let done = compiled

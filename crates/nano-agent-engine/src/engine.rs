@@ -485,6 +485,7 @@ struct TaskResources {
     writer: StreamWriter,
     cache: Option<Arc<dyn Cache>>,
     store: Option<Arc<dyn Store>>,
+    checkpointer: Option<Arc<dyn CheckpointSaver>>,
 }
 
 struct CachePlan {
@@ -521,6 +522,44 @@ impl Engine {
         EngineBuilder::new()
     }
 
+    /// Returns the checkpoint saver attached to this engine, if any.
+    pub fn checkpointer(&self) -> Option<&Arc<dyn CheckpointSaver>> {
+        self.checkpointer.as_ref()
+    }
+
+    /// Returns the store attached to this engine, if any.
+    pub fn store(&self) -> Option<&Arc<dyn Store>> {
+        self.store.as_ref()
+    }
+
+    /// Returns the cache attached to this engine, if any.
+    pub fn cache(&self) -> Option<&Arc<dyn Cache>> {
+        self.cache.as_ref()
+    }
+
+    /// Returns the user channel names declared on this engine.
+    pub fn channel_names(&self) -> impl Iterator<Item = &str> {
+        self.definition.channels.keys().map(String::as_str)
+    }
+
+    /// Clones this engine with a replacement checkpointer, store, and cache.
+    ///
+    /// Nested subgraphs use this to run with the parent graph's runtime
+    /// resources while keeping the child definition.
+    pub fn with_runtime(
+        &self,
+        checkpointer: Option<Arc<dyn CheckpointSaver>>,
+        store: Option<Arc<dyn Store>>,
+        cache: Option<Arc<dyn Cache>>,
+    ) -> Self {
+        Self {
+            definition: Arc::clone(&self.definition),
+            checkpointer,
+            store,
+            cache,
+        }
+    }
+
     /// Invokes the graph and returns its final state.
     ///
     /// Input can be a JSON value or a [`GraphInput`] / [`Command`]. A non-null
@@ -539,6 +578,16 @@ impl Engine {
     ) -> Result<Value> {
         let writer = StreamWriter::noop();
         self.run(input.into(), config, &writer).await
+    }
+
+    /// Invokes the graph while emitting stream events through `writer`.
+    pub async fn invoke_with_writer(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        writer: &StreamWriter,
+    ) -> Result<Value> {
+        self.run(input.into(), config, writer).await
     }
 
     /// Streams events for a graph run while executing it in the background.
@@ -628,6 +677,8 @@ impl Engine {
         let mut step = 0usize;
         let mut resumed_tasks = None;
         let mut resume_history = ext.resumes.clone();
+        let mut resume_goto = Vec::new();
+        let mut resume_updated_channels = BTreeSet::new();
         let mut start_input = false;
         let mut input_update = None;
         let mut explicit_goto = None;
@@ -650,9 +701,13 @@ impl Engine {
                 }
                 pending_sends.clear();
                 if let Some(update) = &command.update {
+                    if let Some(object) = update.as_object() {
+                        resume_updated_channels.extend(object.keys().cloned());
+                    }
                     apply_input_values(&mut channels, &mut channel_versions, update.clone())?;
                 }
                 if !command.goto.is_empty() {
+                    resume_goto = command.goto.clone();
                     let mut branch_writes = BTreeMap::new();
                     self.append_routes(command.goto.iter().cloned(), &mut branch_writes)?;
                     apply_branch_writes(&mut channels, &branch_writes, &mut channel_versions)?;
@@ -770,7 +825,42 @@ impl Engine {
                 });
             }
             let (tasks, preserve_pending_routes) = match resumed_tasks.take() {
-                Some(tasks) => (tasks, true),
+                Some(mut tasks) => {
+                    if !resume_goto.is_empty() || !resume_updated_channels.is_empty() {
+                        let ready = prepare_next_tasks(
+                            step,
+                            &self.definition.nodes,
+                            &channels,
+                            &channel_versions,
+                            &versions_seen,
+                            &pending_sends,
+                        )?;
+                        pending_sends.clear();
+                        let mut occupied: BTreeSet<String> =
+                            tasks.iter().map(|task| task.id.clone()).collect();
+                        for mut task in ready {
+                            let already = tasks.iter().any(|existing| {
+                                existing.node == task.node && existing.send_arg == task.send_arg
+                            });
+                            if already {
+                                continue;
+                            }
+                            let from_goto = goto_schedules_task(&resume_goto, &task);
+                            let from_update = task
+                                .triggers
+                                .iter()
+                                .any(|trigger| resume_updated_channels.contains(trigger));
+                            if from_goto || from_update {
+                                task.id = unique_task_id(step, &task.node, &occupied);
+                                occupied.insert(task.id.clone());
+                                tasks.push(task);
+                            }
+                        }
+                    }
+                    resume_goto.clear();
+                    resume_updated_channels.clear();
+                    (tasks, true)
+                }
                 None => {
                     let tasks = prepare_next_tasks(
                         step,
@@ -801,15 +891,26 @@ impl Engine {
                         "interrupt_before requires a checkpointer".into(),
                     ));
                 }
-                let pending_tasks = before_tasks
+                let mut pending_tasks: Vec<PendingTaskRecord> = before_tasks
                     .iter()
                     .map(|task| PendingTaskRecord {
                         id: task.id.clone(),
                         node: task.node.clone(),
                         send_arg: task.send_arg.clone(),
-                        interrupts: vec![boundary_interrupt("before", &task.node, &task.id)],
+                        interrupts: Vec::new(),
                     })
                     .collect();
+                for task in tasks.iter().filter(|task| task.resumed) {
+                    if pending_tasks.iter().any(|pending| pending.id == task.id) {
+                        continue;
+                    }
+                    pending_tasks.push(PendingTaskRecord {
+                        id: task.id.clone(),
+                        node: task.node.clone(),
+                        send_arg: task.send_arg.clone(),
+                        interrupts: Vec::new(),
+                    });
+                }
                 let current_ext =
                     EngineExt::from_pending(pending_tasks, Vec::new(), &mut resume_history);
                 let mut metadata = CheckpointMetadata::new()
@@ -833,9 +934,8 @@ impl Engine {
                         writer,
                     )
                     .await?;
-                let interrupts = current_ext.interrupts.clone();
-                writer.send_values(state_value, interrupts.clone());
-                return self.output_with_interrupts(&channels, &interrupts);
+                writer.send_values(state_value.clone(), Vec::new());
+                return Ok(state_value);
             }
 
             for task in &tasks {
@@ -1314,6 +1414,7 @@ impl Engine {
                 writer: writer.clone(),
                 cache: self.cache.clone(),
                 store: self.store.clone(),
+                checkpointer: self.checkpointer.clone(),
             };
             join_set.spawn(async move {
                 let outcome = match semaphore.acquire_owned().await {
@@ -1420,7 +1521,7 @@ impl Engine {
             tasks.push(TaskSnapshot {
                 id: task.id.clone(),
                 name: task.node.clone(),
-                path: Vec::new(),
+                path: self.task_path(&task.node),
                 error: None,
                 interrupts: task.interrupts.clone(),
                 state: task.send_arg.clone(),
@@ -1442,8 +1543,8 @@ impl Engine {
             next.insert(task.node.clone());
             tasks.push(TaskSnapshot {
                 id: task.id,
-                name: task.node,
-                path: Vec::new(),
+                name: task.node.clone(),
+                path: self.task_path(&task.node),
                 error: None,
                 interrupts: Vec::new(),
                 state: Some(task.input),
@@ -1451,6 +1552,19 @@ impl Engine {
             });
         }
         Ok((next.into_iter().collect(), tasks))
+    }
+
+    fn task_path(&self, node: &NodeId) -> Vec<String> {
+        if self
+            .definition
+            .nodes
+            .get(node)
+            .is_some_and(|spec| spec.nested)
+        {
+            vec![node.to_string()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn snapshot_from_tuple(&self, tuple: &CheckpointTuple) -> Result<StateSnapshot> {
@@ -1570,6 +1684,24 @@ fn resolve_resume_answers(
     Ok(resolved)
 }
 
+fn goto_schedules_task(gotos: &[Goto], task: &crate::schedule::PreparedTask) -> bool {
+    gotos.iter().any(|goto| match goto {
+        Goto::Node(node) => task.node == *node && task.send_arg.is_none(),
+        Goto::Send(send) => task.node == send.node && task.send_arg.as_ref() == Some(&send.arg),
+    })
+}
+
+fn unique_task_id(step: usize, node: &NodeId, occupied: &BTreeSet<String>) -> String {
+    let mut counter = 0usize;
+    loop {
+        let id = format!("{step}:{node}:{counter}");
+        if !occupied.contains(&id) {
+            return id;
+        }
+        counter += 1;
+    }
+}
+
 fn user_updated_channels(changes: &ChannelVersions) -> Option<Vec<String>> {
     let channels: Vec<String> = changes
         .keys()
@@ -1632,6 +1764,7 @@ async fn execute_task(
         writer,
         cache,
         store,
+        checkpointer,
     } = resources;
     let cache_plan = if !task.resumed && resume_values.is_empty() {
         match (spec.cache.as_ref(), cache.as_ref()) {
@@ -1681,6 +1814,8 @@ async fn execute_task(
             interrupt_calls: Arc::new(AtomicUsize::new(0)),
             interrupt_prefix: task.id.clone(),
             store: store.clone(),
+            checkpointer: checkpointer.clone(),
+            cache: cache.clone(),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());
         let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;

@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::next::Next;
 use crate::schema::{GraphState, StateSchema};
+use crate::subgraph::subgraph_spec;
 
 type ErasedRouter = Arc<dyn Fn(&BTreeMap<String, Value>) -> Result<Vec<Goto>> + Send + Sync>;
 
@@ -108,6 +109,7 @@ impl fmt::Debug for CompileOptions {
 pub struct StateGraph<S> {
     schema: StateSchema,
     nodes: Vec<NodeSpec>,
+    subgraphs: Vec<(NodeId, CompiledGraph<S>)>,
     edges: Vec<(NodeId, NodeId)>,
     conditional_edges: Vec<(NodeId, ErasedRouter)>,
     _marker: PhantomData<fn() -> S>,
@@ -120,6 +122,14 @@ impl<S> fmt::Debug for StateGraph<S> {
             .field(
                 "nodes",
                 &self.nodes.iter().map(|spec| &spec.name).collect::<Vec<_>>(),
+            )
+            .field(
+                "subgraphs",
+                &self
+                    .subgraphs
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
             )
             .field("edges", &self.edges)
             .field("conditional_sources", &self.conditional_sources())
@@ -159,6 +169,7 @@ where
         Self {
             schema,
             nodes: Vec::new(),
+            subgraphs: Vec::new(),
             edges: Vec::new(),
             conditional_edges: Vec::new(),
             _marker: PhantomData,
@@ -241,6 +252,16 @@ where
         self
     }
 
+    /// Adds a compiled graph as a nested subgraph node.
+    ///
+    /// Nested execution uses the parent graph's checkpointer, store, and cache.
+    /// The child checkpoint namespace is `{parent_ns}|{name}:{task_id}`, or
+    /// `{name}:{task_id}` at the root.
+    pub fn add_subgraph(mut self, name: impl Into<NodeId>, child: CompiledGraph<S>) -> Self {
+        self.subgraphs.push((name.into(), child));
+        self
+    }
+
     /// Adds a static edge from a node (or [`START`]) to a node (or [`END`]).
     pub fn add_edge(mut self, from: impl Into<NodeId>, to: impl Into<NodeId>) -> Self {
         self.edges.push((from.into(), to.into()));
@@ -294,7 +315,7 @@ where
 
     /// Validates channels, nodes, edges, entry reachability, and finish reachability.
     pub fn validate(&self) -> Result<()> {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() && self.subgraphs.is_empty() {
             return Err(GraphError::InvalidGraph(
                 "graph must contain at least one node".into(),
             ));
@@ -338,6 +359,24 @@ where
                     return Err(GraphError::InvalidGraph(format!(
                         "node `{}` references unknown channel `{channel}`",
                         spec.name
+                    )));
+                }
+            }
+        }
+
+        for (name, child) in &self.subgraphs {
+            if is_reserved_node_name(name.as_str()) {
+                return Err(GraphError::InvalidGraph(format!(
+                    "node name `{name}` is reserved"
+                )));
+            }
+            if !node_names.insert(name.clone()) {
+                return Err(GraphError::InvalidGraph(format!("duplicate node `{name}`")));
+            }
+            for channel in child.engine().channel_names() {
+                if !channel_names.contains(channel) {
+                    return Err(GraphError::InvalidGraph(format!(
+                        "subgraph `{name}` references unknown channel `{channel}`"
                     )));
                 }
             }
@@ -413,7 +452,9 @@ where
     /// Validates the graph and compiles it into an executable [`CompiledGraph`].
     pub fn compile(self, options: CompileOptions) -> Result<CompiledGraph<S>> {
         self.validate()?;
-        let node_names: BTreeSet<&NodeId> = self.nodes.iter().map(|spec| &spec.name).collect();
+        let mut node_names: BTreeSet<NodeId> =
+            self.nodes.iter().map(|spec| spec.name.clone()).collect();
+        node_names.extend(self.subgraphs.iter().map(|(name, _)| name.clone()));
         for (boundary, nodes) in [
             ("interrupt_before", &options.interrupt_before),
             ("interrupt_after", &options.interrupt_after),
@@ -426,12 +467,28 @@ where
                 }
             }
         }
+        let parent_channels: BTreeSet<String> =
+            self.schema.channel_names().map(str::to_owned).collect();
+        let accumulating_topics = self.schema.accumulating_topics().clone();
         let mut builder = Engine::builder();
-        for (name, factory) in self.schema.into_channels() {
+        for (name, factory) in self.schema.clone().into_channels() {
             builder = builder.add_channel(name, move || (factory)());
         }
         for spec in self.nodes {
             builder = builder.add_node(spec);
+        }
+        for (name, child) in self.subgraphs {
+            let engine = child.engine().with_runtime(
+                options.checkpointer.clone(),
+                options.store.clone(),
+                options.cache.clone(),
+            );
+            builder = builder.add_node(subgraph_spec(
+                name,
+                engine,
+                parent_channels.clone(),
+                accumulating_topics.clone(),
+            ));
         }
         for (from, to) in self.edges {
             builder = builder.add_edge(from, to);
@@ -537,6 +594,16 @@ impl<S> CompiledGraph<S> {
         config: &RunnableConfig,
     ) -> Result<Value> {
         self.engine.invoke(input, config).await
+    }
+
+    /// Invokes the graph while emitting stream events through `writer`.
+    pub async fn invoke_with_writer(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        writer: &nano_agent_stream::StreamWriter,
+    ) -> Result<Value> {
+        self.engine.invoke_with_writer(input, config, writer).await
     }
 
     /// Streams mode-filtered events for a compiled graph run.

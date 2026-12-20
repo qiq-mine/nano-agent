@@ -4,7 +4,7 @@
 
 行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
-S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超步引擎、状态图 DSL、流式输出、中断与恢复、跨会话存储、节点缓存、函数式入口，以及预置对话组件。异步节点用 `StateGraph::add_async_node` 注册，和同步闭包并存。恢复按任务（节点名 + task id + send 参数）重建，不按节点名折叠。
+S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超步引擎、状态图 DSL、流式输出、中断与恢复、跨会话存储、节点缓存、函数式入口，以及预置对话组件。异步节点用 `StateGraph::add_async_node` 注册，和同步闭包并存。已编译图用 `StateGraph::add_subgraph` 嵌进父图。恢复按任务（节点名 + task id + send 参数）重建，不按节点名折叠。多 Agent 接法见 [docs/多Agent接法.md](docs/多Agent接法.md)。
 
 实现记录见 [docs/rust-图编排重构计划.md](docs/rust-图编排重构计划.md)。
 
@@ -83,10 +83,11 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
 常用入口：
 
-- `nano_agent::graph`：`StateGraph`、`CompileOptions`
+- `nano_agent::graph`：`StateGraph`、`CompileOptions`、`add_subgraph`
 - `nano_agent::checkpoint::MemorySaver`：进程内检查点
 - `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
-- `nano_agent::prebuilt`：消息、工具节点、模型循环
+- `nano_agent::prebuilt`：消息、工具节点、模型循环、`AgentTool`
+- `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
 - `nano_agent::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
 - `nano_agent::engine`：直接搭引擎，不经过 DSL
 
@@ -123,5 +124,6 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-agent-stream` | 流式输出模式与片段 |
 | `nano-agent-store` | 跨会话存储 |
 | `nano-agent-cache` | 节点结果缓存 |
-| `nano-agent-prebuilt` | 预置对话组件（工具、模型循环、审批中断） |
+| `nano-agent-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
+| `nano-agent-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
 | `nano-agent-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |

@@ -201,6 +201,8 @@ pub struct NodeSpec {
     pub timeout: Option<TimeoutPolicy>,
     /// Result cache policy; enables node output reuse when a cache is attached.
     pub cache: Option<CachePolicy>,
+    /// Whether this node runs a nested compiled graph.
+    pub nested: bool,
 }
 
 impl NodeSpec {
@@ -251,7 +253,14 @@ impl NodeSpec {
             retry: None,
             timeout: None,
             cache: None,
+            nested: false,
         }
+    }
+
+    /// Marks this node as a nested subgraph.
+    pub fn with_nested(mut self) -> Self {
+        self.nested = true;
+        self
     }
 
     /// Adds explicit trigger channels for this node.
@@ -313,6 +322,7 @@ impl fmt::Debug for NodeSpec {
             .field("retry", &self.retry)
             .field("timeout", &self.timeout)
             .field("cache", &self.cache)
+            .field("nested", &self.nested)
             .finish_non_exhaustive()
     }
 }
@@ -328,6 +338,7 @@ impl Clone for NodeSpec {
             retry: self.retry.clone(),
             timeout: self.timeout.clone(),
             cache: self.cache.clone(),
+            nested: self.nested,
         }
     }
 }

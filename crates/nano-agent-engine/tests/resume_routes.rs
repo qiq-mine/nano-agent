@@ -66,6 +66,108 @@ async fn parallel_interrupt_runs_downstream_once_after_resume() {
 }
 
 #[tokio::test]
+async fn resume_does_not_schedule_historical_downstream_in_the_same_step() {
+    let engine = Engine::builder()
+        .add_channel("log", || {
+            ErasedChannel::new(Topic::<String>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("ask", |ctx, _input| {
+            let _answer = ctx.interrupt(json!("approve?"))?;
+            Ok(NodeOutput::update("log", json!("ask")))
+        }))
+        .add_node(NodeSpec::from_fn("side", |_ctx, _input| {
+            Ok(NodeOutput::update("log", json!("side")))
+        }))
+        .add_node(NodeSpec::from_fn("downstream", |_ctx, _input| {
+            Ok(NodeOutput::update("log", json!("downstream")))
+        }))
+        .add_edge(START, "ask")
+        .add_edge(START, "side")
+        .add_edge("ask", END)
+        .add_edge("side", "downstream")
+        .add_edge("downstream", END)
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid parallel interrupt graph");
+    let config = config("resume-no-early-downstream");
+    engine.invoke(json!({}), &config).await.expect("ask pauses");
+    let (parts, _) = engine
+        .stream(
+            Command::resume(Resume::single(json!(true))),
+            &config,
+            [nano_agent_types::StreamMode::Debug],
+        )
+        .await
+        .expect("resume stream")
+        .collect()
+        .await
+        .expect("collect resume stream");
+    let mut grouped = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    for part in parts {
+        if let nano_agent_types::StreamPart::Debug { data, .. } = part
+            && let nano_agent_types::DebugEventKind::Task(task) = data.event
+        {
+            grouped
+                .entry(data.step)
+                .or_default()
+                .push(task.name.to_string());
+        }
+    }
+    let steps: Vec<Vec<String>> = grouped
+        .into_values()
+        .map(|mut names| {
+            names.sort();
+            names
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![vec!["ask".to_owned()], vec!["downstream".to_owned()]]
+    );
+}
+
+#[tokio::test]
+async fn resume_goto_interrupt_before_keeps_the_resumed_task() {
+    let engine = Engine::builder()
+        .add_channel("log", || {
+            ErasedChannel::new(Topic::<String>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("ask", |ctx, _input| {
+            let _answer = ctx.interrupt(json!("go?"))?;
+            Ok(NodeOutput::update("log", json!("ask")))
+        }))
+        .add_node(NodeSpec::from_fn("extra", |_ctx, _input| {
+            Ok(NodeOutput::update("log", json!("extra")))
+        }))
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .add_edge("extra", END)
+        .with_interrupt_before(["extra"])
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid goto interrupt_before graph");
+    let config = config("resume-goto-before");
+    engine.invoke(json!({}), &config).await.expect("ask pauses");
+    let paused = engine
+        .invoke(
+            Command::resume(Resume::single(json!(true))).goto("extra"),
+            &config,
+        )
+        .await
+        .expect("resume pauses before extra");
+    assert!(paused.get(INTERRUPT).is_none());
+    let snapshot = engine.get_state(&config).await.expect("paused snapshot");
+    assert!(snapshot.next.contains(&NodeId::new("ask")));
+    assert!(snapshot.next.contains(&NodeId::new("extra")));
+
+    let done = engine
+        .invoke(Value::Null, &config)
+        .await
+        .expect("continue after interrupt_before");
+    assert_eq!(done["log"], json!(["ask", "extra"]));
+}
+
+#[tokio::test]
 async fn interrupt_before_resume_runs_parallel_sibling() {
     let sibling_runs = Arc::new(AtomicUsize::new(0));
     let gated_runs = Arc::new(AtomicUsize::new(0));
@@ -97,10 +199,10 @@ async fn interrupt_before_resume_runs_parallel_sibling() {
         .invoke(json!({}), &config)
         .await
         .expect("pauses before gated");
-    assert_eq!(
-        paused[INTERRUPT][0]["value"]["type"],
-        json!("interrupt_before")
-    );
+    assert!(paused.get(INTERRUPT).is_none());
+    let snapshot = engine.get_state(&config).await.expect("paused snapshot");
+    assert!(snapshot.next.contains(&NodeId::new("gated")));
+    assert!(snapshot.interrupts.is_empty());
     assert_eq!(gated_runs.load(Ordering::SeqCst), 0);
     assert_eq!(sibling_runs.load(Ordering::SeqCst), 0);
 
@@ -155,6 +257,67 @@ async fn resume_command_goto_target_runs() {
     assert_eq!(done["stage"], json!("asked"));
     assert_eq!(done["extra"], json!(true));
     assert_eq!(extra_runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resume_command_goto_runs_in_the_same_superstep() {
+    let engine = Engine::builder()
+        .add_channel("answer", || {
+            ErasedChannel::new(LastValue::<serde_json::Value>::new())
+        })
+        .add_channel("extra", || ErasedChannel::new(LastValue::<bool>::new()))
+        .add_channel("log", || {
+            ErasedChannel::new(Topic::<String>::with_accumulate(true))
+        })
+        .add_node(NodeSpec::from_fn("ask", |ctx, _input| {
+            let answer = ctx.interrupt(json!("go?"))?;
+            Ok(NodeOutput::new()
+                .with_update("answer", answer)
+                .with_update("log", json!("ask")))
+        }))
+        .add_node(NodeSpec::from_fn("extra", |_ctx, _input| {
+            Ok(NodeOutput::new()
+                .with_update("extra", json!(true))
+                .with_update("log", json!("extra")))
+        }))
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .add_edge("extra", END)
+        .with_checkpointer(saver())
+        .build()
+        .expect("valid goto resume graph");
+    let config = config("resume-goto-step");
+    engine.invoke(json!({}), &config).await.expect("ask pauses");
+    let (parts, _) = engine
+        .stream(
+            Command::resume(Resume::single(json!(true))).goto("extra"),
+            &config,
+            [nano_agent_types::StreamMode::Debug],
+        )
+        .await
+        .expect("resume stream")
+        .collect()
+        .await
+        .expect("collect resume stream");
+    let mut grouped = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    for part in parts {
+        if let nano_agent_types::StreamPart::Debug { data, .. } = part
+            && let nano_agent_types::DebugEventKind::Task(task) = data.event
+        {
+            grouped
+                .entry(data.step)
+                .or_default()
+                .push(task.name.to_string());
+        }
+    }
+    let steps: Vec<Vec<String>> = grouped
+        .into_values()
+        .map(|mut names| {
+            names.sort();
+            names
+        })
+        .collect();
+    assert_eq!(steps, vec![vec!["ask".to_owned(), "extra".to_owned()]]);
 }
 
 #[tokio::test]

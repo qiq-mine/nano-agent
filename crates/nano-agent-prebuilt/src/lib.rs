@@ -4,12 +4,14 @@
 //! not bind any model provider; callers supply a [`ChatModel`] implementation
 //! and a [`ToolRegistry`].
 
+pub mod agent;
 pub mod chat;
 pub mod interrupt;
 pub mod message;
 pub mod model;
 pub mod tool;
 
+pub use agent::{AgentTool, invoke_once, nested_node_error};
 pub use chat::{ChatLoop, DEFAULT_MODEL_NODE, DEFAULT_TOOL_NODE};
 pub use message::{ChatState, Message, ToolCall};
 pub use model::{ChatModel, FnModel, ModelContext, ModelNode};
