@@ -1,0 +1,29 @@
+[package]
+name = "nano-a2ui"
+description = "A2UI (Agent-to-User Interface) protocol types and bridge for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["a2ui", "generative-ui", "agent"]
+categories = ["asynchronous"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-ident = "1"
+async-trait.workspace = true
+nano-engine.workspace = true
+nano-prebuilt.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nano-checkpoint.workspace = true
+nano-graph.workspace = true
+
+[lints]
+workspace = true

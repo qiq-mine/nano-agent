@@ -8,7 +8,7 @@
 python3 -m venv .venv
 .venv/bin/pip install -r tests/conformance/requirements.txt
 .venv/bin/python tests/conformance/reference_cases.py > /tmp/ref.json
-cargo run -p nano-agent --example conformance --locked --quiet > /tmp/ours.json
+cargo run -p nano-harness --example conformance --locked --quiet > /tmp/ours.json
 .venv/bin/python tests/conformance/compare.py /tmp/ref.json /tmp/ours.json
 ```
 

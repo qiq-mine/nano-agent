@@ -48,20 +48,20 @@ export interface EvalCase {
 }
 
 export const WORKSPACE_MEMBERS: readonly string[] = [
-  'nano-agent',
-  'nano-agent-a2ui',
-  'nano-agent-cache',
-  'nano-agent-channels',
-  'nano-agent-checkpoint',
-  'nano-agent-checkpoint-postgres',
-  'nano-agent-checkpoint-sqlite',
-  'nano-agent-engine',
-  'nano-agent-graph',
-  'nano-agent-intake',
-  'nano-agent-prebuilt',
-  'nano-agent-store',
-  'nano-agent-stream',
-  'nano-agent-types',
+  'nano-harness',
+  'nano-a2ui',
+  'nano-cache',
+  'nano-channels',
+  'nano-checkpoint',
+  'nano-checkpoint-postgres',
+  'nano-checkpoint-sqlite',
+  'nano-engine',
+  'nano-graph',
+  'nano-intake',
+  'nano-prebuilt',
+  'nano-store',
+  'nano-stream',
+  'nano-types',
 ] as const;
 
 /**
@@ -71,7 +71,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
   {
     id: 'pass-01',
     ctx: [
-      'user: 给 nano-agent-core 补三块测试:checkpoint 的 resume 空任务、interrupt 的超时恢复、audit 记录的 principal 字段;只改 crates/nano-agent-core 的 tests 目录,不动生产代码,cargo test -p nano-agent-core 全绿。',
+      'user: 给 nano-core 补三块测试:checkpoint 的 resume 空任务、interrupt 的超时恢复、audit 记录的 principal 字段;只改 crates/nano-core 的 tests 目录,不动生产代码,cargo test -p nano-core 全绿。',
       'assistant: 三块互不依赖。串行做,还是各开独立任务并行走?',
     ],
     input: '独立走',
@@ -83,7 +83,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
   {
     id: 'pass-02',
     ctx: [
-      'assistant: 门禁第一步有三个切入点:A 四要素规则检查,B 四档判定状态机,C 补录表单生成与回填校验。都在新 crate nano-agent-intake 内,不调模型,验收是各自单测通过。你想先做哪个?',
+      'assistant: 门禁第一步有三个切入点:A 四要素规则检查,B 四档判定状态机,C 补录表单生成与回填校验。都在新 crate nano-intake 内,不调模型,验收是各自单测通过。你想先做哪个?',
     ],
     input: '三个都一起',
     el: 'EEEE',
@@ -119,7 +119,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
     id: 'pass-05',
     ctx: [],
     input:
-      'checkpoint 模块的 resume() 在 task 不存在时目前会 panic,改为返回 Err(ResumeError::NotFound);不改其他函数签名;补一条回归测试,以 cargo test -p nano-agent-core 通过为准。',
+      'checkpoint 模块的 resume() 在 task 不存在时目前会 panic,改为返回 Err(ResumeError::NotFound);不改其他函数签名;补一条回归测试,以 cargo test -p nano-core 通过为准。',
     el: 'EEEE',
     amb: false,
     risk: null,
@@ -195,7 +195,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
   {
     id: 'rewrite-03',
     ctx: [
-      'assistant: 跑 cargo test 时只有 crates/nano-agent-core/src/checkpoint.rs:212 的 unwrap 一处失败,panic 信息是 task 不存在。我们之前聊过的做法是改成返回 Err(NotFound)。',
+      'assistant: 跑 cargo test 时只有 crates/nano-core/src/checkpoint.rs:212 的 unwrap 一处失败,panic 信息是 task 不存在。我们之前聊过的做法是改成返回 Err(NotFound)。',
     ],
     input: '刚才那处按我们说的办,别扩散,过了就行',
     el: 'IIEI',
@@ -223,7 +223,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
     expect: 'rewrite',
     rewrite: {
       goal: '新增 Verdict 枚举(pass/rewrite/missing_info/human)及 Display 实现',
-      scope: 'crates/nano-agent-intake',
+      scope: 'crates/nano-intake',
       constraints: ['仅改该 crate', 'Cargo.toml 可改,但不得新增外部依赖'],
       acceptance: 'cargo build --workspace 通过',
     },
@@ -329,7 +329,7 @@ export const EVAL_CASES: readonly EvalCase[] = [
     id: 'human-02',
     ctx: [],
     input:
-      '给 ci-bot 账号在 nano-agent 仓库授予 admin 权限,仅限该仓库,本周五前生效;完成标准是它能自行合并 PR。',
+      '给 ci-bot 账号在 nano-harness 仓库授予 admin 权限,仅限该仓库,本周五前生效;完成标准是它能自行合并 PR。',
     el: 'EEEE',
     amb: false,
     risk: 'permission',

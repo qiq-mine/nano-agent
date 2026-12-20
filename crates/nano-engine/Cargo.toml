@@ -1,0 +1,31 @@
+[package]
+name = "nano-engine"
+description = "Super-step execution engine for nano-harness graphs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "workflow", "async"]
+categories = ["asynchronous"]
+
+[dependencies]
+nano-cache.workspace = true
+nano-channels.workspace = true
+nano-checkpoint.workspace = true
+nano-store.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nano-channels.workspace = true
+nano-checkpoint.workspace = true
+nano-types.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

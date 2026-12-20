@@ -206,6 +206,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -649,40 +659,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "nano-agent"
+name = "nano-a2ui"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-a2ui",
- "nano-agent-cache",
- "nano-agent-channels",
- "nano-agent-checkpoint",
- "nano-agent-checkpoint-postgres",
- "nano-agent-checkpoint-sqlite",
- "nano-agent-engine",
- "nano-agent-graph",
- "nano-agent-openai",
- "nano-agent-prebuilt",
- "nano-agent-store",
- "nano-agent-stream",
- "nano-agent-types",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "nano-agent-a2ui"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "nano-agent-checkpoint",
- "nano-agent-engine",
- "nano-agent-graph",
- "nano-agent-prebuilt",
- "nano-agent-stream",
- "nano-agent-types",
+ "nano-checkpoint",
+ "nano-engine",
+ "nano-graph",
+ "nano-prebuilt",
+ "nano-stream",
+ "nano-types",
  "serde",
  "serde_json",
  "thiserror",
@@ -691,104 +677,130 @@ dependencies = [
 ]
 
 [[package]]
-name = "nano-agent-cache"
+name = "nano-cache"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-types",
+ "nano-types",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-channels"
+name = "nano-channels"
 version = "0.1.0"
 dependencies = [
- "nano-agent-types",
+ "nano-types",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "nano-agent-checkpoint"
+name = "nano-checkpoint"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-channels",
- "nano-agent-types",
+ "nano-channels",
+ "nano-types",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-checkpoint-postgres"
+name = "nano-checkpoint-postgres"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
- "nano-agent-checkpoint",
- "nano-agent-types",
+ "nano-checkpoint",
+ "nano-types",
  "serde_json",
  "tokio",
  "tokio-postgres",
 ]
 
 [[package]]
-name = "nano-agent-checkpoint-sqlite"
+name = "nano-checkpoint-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-checkpoint",
- "nano-agent-types",
+ "nano-checkpoint",
+ "nano-types",
  "rusqlite",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-engine"
+name = "nano-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-cache",
- "nano-agent-channels",
- "nano-agent-checkpoint",
- "nano-agent-store",
- "nano-agent-stream",
- "nano-agent-types",
+ "nano-cache",
+ "nano-channels",
+ "nano-checkpoint",
+ "nano-store",
+ "nano-stream",
+ "nano-types",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-graph"
+name = "nano-graph"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-cache",
- "nano-agent-channels",
- "nano-agent-checkpoint",
- "nano-agent-engine",
- "nano-agent-store",
- "nano-agent-stream",
- "nano-agent-types",
+ "nano-cache",
+ "nano-channels",
+ "nano-checkpoint",
+ "nano-engine",
+ "nano-store",
+ "nano-stream",
+ "nano-types",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-openai"
+name = "nano-harness"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-graph",
- "nano-agent-prebuilt",
- "nano-agent-stream",
- "nano-agent-types",
+ "nano-a2ui",
+ "nano-cache",
+ "nano-channels",
+ "nano-checkpoint",
+ "nano-checkpoint-postgres",
+ "nano-checkpoint-sqlite",
+ "nano-engine",
+ "nano-graph",
+ "nano-openai",
+ "nano-prebuilt",
+ "nano-runtime",
+ "nano-store",
+ "nano-store-sqlite",
+ "nano-stream",
+ "nano-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nano-openai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nano-graph",
+ "nano-prebuilt",
+ "nano-stream",
+ "nano-types",
  "reqwest",
  "serde",
  "serde_json",
@@ -797,42 +809,72 @@ dependencies = [
 ]
 
 [[package]]
-name = "nano-agent-prebuilt"
+name = "nano-prebuilt"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-checkpoint",
- "nano-agent-engine",
- "nano-agent-graph",
- "nano-agent-stream",
- "nano-agent-types",
+ "nano-checkpoint",
+ "nano-engine",
+ "nano-graph",
+ "nano-store",
+ "nano-stream",
+ "nano-types",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-store"
+name = "nano-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "nano-agent-types",
+ "nano-checkpoint",
+ "nano-engine",
+ "nano-graph",
+ "nano-prebuilt",
+ "nano-store",
+ "nano-stream",
+ "nano-types",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-stream"
+name = "nano-store"
 version = "0.1.0"
 dependencies = [
- "nano-agent-types",
+ "async-trait",
+ "nano-types",
+ "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "nano-agent-types"
+name = "nano-store-sqlite"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nano-store",
+ "nano-types",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nano-stream"
+version = "0.1.0"
+dependencies = [
+ "nano-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nano-types"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1275,6 +1317,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1413,6 +1465,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

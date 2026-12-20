@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/qiq-mine/nano-agent"
+repository = "https://github.com/qiq-mine/nano-harness"
 
 [workspace.lints.rust]
 warnings = "deny"
@@ -17,19 +17,19 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-nano-agent-types = { version = "0.1.0", path = "crates/nano-agent-types" }
-nano-agent-channels = { version = "0.1.0", path = "crates/nano-agent-channels" }
-nano-agent-checkpoint = { version = "0.1.0", path = "crates/nano-agent-checkpoint" }
-nano-agent-engine = { version = "0.1.0", path = "crates/nano-agent-engine" }
-nano-agent-graph = { version = "0.1.0", path = "crates/nano-agent-graph" }
-nano-agent-stream = { version = "0.1.0", path = "crates/nano-agent-stream" }
-nano-agent-store = { version = "0.1.0", path = "crates/nano-agent-store" }
-nano-agent-cache = { version = "0.1.0", path = "crates/nano-agent-cache" }
-nano-agent-checkpoint-sqlite = { version = "0.1.0", path = "crates/nano-agent-checkpoint-sqlite" }
-nano-agent-checkpoint-postgres = { version = "0.1.0", path = "crates/nano-agent-checkpoint-postgres" }
-nano-agent-prebuilt = { version = "0.1.0", path = "crates/nano-agent-prebuilt" }
-nano-agent-openai = { version = "0.1.0", path = "crates/nano-agent-openai" }
-nano-agent-a2ui = { version = "0.1.0", path = "crates/nano-agent-a2ui" }
+nano-types = { version = "0.1.0", path = "crates/nano-types" }
+nano-channels = { version = "0.1.0", path = "crates/nano-channels" }
+nano-checkpoint = { version = "0.1.0", path = "crates/nano-checkpoint" }
+nano-engine = { version = "0.1.0", path = "crates/nano-engine" }
+nano-graph = { version = "0.1.0", path = "crates/nano-graph" }
+nano-stream = { version = "0.1.0", path = "crates/nano-stream" }
+nano-store = { version = "0.1.0", path = "crates/nano-store" }
+nano-cache = { version = "0.1.0", path = "crates/nano-cache" }
+nano-checkpoint-sqlite = { version = "0.1.0", path = "crates/nano-checkpoint-sqlite" }
+nano-checkpoint-postgres = { version = "0.1.0", path = "crates/nano-checkpoint-postgres" }
+nano-prebuilt = { version = "0.1.0", path = "crates/nano-prebuilt" }
+nano-openai = { version = "0.1.0", path = "crates/nano-openai" }
+nano-a2ui = { version = "0.1.0", path = "crates/nano-a2ui" }
 async-trait = "0.1"
 deadpool-postgres = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -37,5 +37,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "fs", "io-util", "process"] }
 tokio-postgres = "0.7"

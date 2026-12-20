@@ -1,4 +1,4 @@
-# nano-agent · Eval + A2UI Demo App
+# nano-harness · Eval + A2UI Demo App
 
 基于 **HeroUI v3 + React 19 + Tailwind CSS v4** 搭建的输入门禁交互验证台（严格遵循 `docs/design.md` 暖奶油编辑风视觉体系），用于端到端体验与验证 Issue #34 的 Prompt Eval + Harness 改写 + A2UI v1.0 用户接入流程。
 

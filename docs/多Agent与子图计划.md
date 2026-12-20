@@ -1,7 +1,7 @@
 # 多 Agent 与子图方案
 
 > 状态：P1–P6 已落地。  
-> ChatModel 已在 `nano-agent-openai` 落地，本文不改它的实现。  
+> ChatModel 已在 `nano-openai` 落地，本文不改它的实现。  
 > 写法约定：只按功能模块描述。
 
 ## 1. 要解决什么
@@ -16,7 +16,7 @@
 - issue #30：`Command { resume, goto }` 的 goto 目标落在下一超步。
 - issue #31：`interrupt_before` 会返回合成中断载荷。
 
-生态侧：MCP 客户端、RAG 检索器仍缺。模型接入已由 `nano-agent-openai` 的 `OpenAiChatModel` 提供。MCP / RAG 另开计划。核心引擎继续不绑具体厂商 SDK。
+生态侧：MCP 客户端、RAG 检索器仍缺。模型接入已由 `nano-openai` 的 `OpenAiChatModel` 提供。MCP / RAG 另开计划。核心引擎继续不绑具体厂商 SDK。
 
 ## 2. 概念边界
 
@@ -42,7 +42,7 @@
 
 ### 非目标
 
-- 不改已经落地的 `ChatModel` / `nano-agent-openai` 实现。
+- 不改已经落地的 `ChatModel` / `nano-openai` 实现。
 - 第一期不做父/子状态字段不同的自动映射；需要时再加显式 mapper。
 - 不把 MCP、向量库、某一家模型 SDK 加进 engine / graph / prebuilt 的默认依赖。
 - MCP / RAG 不在本计划实施，另开计划。
@@ -115,7 +115,7 @@ parent.add_subgraph("child", child_compiled)
 
 ## 6. 预置辅助
 
-放在 `nano-agent-prebuilt`，不进 engine。
+放在 `nano-prebuilt`，不进 engine。
 
 ### 6.1 `AgentTool`
 
@@ -132,7 +132,7 @@ parent.add_subgraph("child", child_compiled)
 
 ## 7. 示例
 
-新增 `crates/nano-agent/examples/multi_agent/`，模型一律用 `FnModel` 假实现，不读真实密钥。
+新增 `crates/nano-harness/examples/multi_agent/`，模型一律用 `FnModel` 假实现，不读真实密钥。
 
 1. `same_graph`：Planner / Worker / Reviewer 三个节点，同一张图。
 2. `agent_as_tool`：父 `ChatLoop` 通过 `AgentTool` 调用 Worker。

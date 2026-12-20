@@ -1,0 +1,23 @@
+[package]
+name = "nano-checkpoint-sqlite"
+description = "SQLite checkpoint saver for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "checkpoint", "sqlite"]
+categories = ["database"]
+
+[dependencies]
+async-trait.workspace = true
+nano-checkpoint.workspace = true
+nano-types.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

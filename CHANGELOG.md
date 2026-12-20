@@ -7,8 +7,8 @@
 - `interrupt_before` 暂停时只把节点放在 `next`，不再返回合成 `__interrupt__` 载荷。继续执行用空输入 `invoke`。
 - 预置 `AgentTool` 和 `invoke_once`：把子 `ChatLoop` 做成 Tool，或在节点里调用子图并在 interrupt 时失败。
 - 新增多 Agent 示例：同图节点、Agent 作为 Tool、节点内 invoke、子图 Worker。
-- 新增 `nano-agent-openai` crate（门面 `nano_agent::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。
-- 新增 `nano-agent-a2ui` crate（门面 `nano_agent::a2ui`）：A2UI v1.0 线协议类型、basic catalog 与能力协商、Surface 构建器、注册表（重放去重与中断配对）、流与 interrupt 桥接、模型目录提示注入与输出校验、v1.0 函数调用分发与待响应关联。
+- 新增 `nano-openai` crate（门面 `nano_harness::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。
+- 新增 `nano-a2ui` crate（门面 `nano_harness::a2ui`）：A2UI v1.0 线协议类型、basic catalog 与能力协商、Surface 构建器、注册表（重放去重与中断配对）、流与 interrupt 桥接、模型目录提示注入与输出校验、v1.0 函数调用分发与待响应关联。
 - 流模式新增 `StreamMode::A2ui` 与 `StreamPart::A2ui`；`StreamModes` 位图扩为 `u16`。
 
 ## 0.1.0 - 2026-12-18

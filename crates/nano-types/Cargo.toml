@@ -1,0 +1,18 @@
+[package]
+name = "nano-types"
+description = "Shared types for the nano-harness graph engine: errors, commands, interrupts, and config."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "workflow", "interrupt"]
+categories = ["data-structures"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

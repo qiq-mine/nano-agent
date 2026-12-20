@@ -1,16 +1,16 @@
-# OpenAI 兼容 LLM 客户端设计文档（`nano-agent-openai`）
+# OpenAI 兼容 LLM 客户端设计文档（`nano-openai`）
 
 日期：2026-12-20  
 状态：待审批  
-目标仓库：`nano-agent`
+目标仓库：`nano-harness`
 
 ---
 
 ## 1. 意图与背景
 
-`nano-agent` 已经具备完整的图编排引擎、检查点、流式输出和预置对话循环（`ChatLoop`），但缺乏可直接接入真实 OpenAI 兼容模型的 Rust HTTP/SSE 客户端。开发者目前要像 [approval_agent/main.rs](../../../crates/nano-agent/examples/approval_agent/main.rs) 一样在业务代码里手写 `reqwest` 拼装，且无法在 `ChatLoop` 里开箱使用工具参数 schema 和逐 token 推流。
+`nano-harness` 已经具备完整的图编排引擎、检查点、流式输出和预置对话循环（`ChatLoop`），但缺乏可直接接入真实 OpenAI 兼容模型的 Rust HTTP/SSE 客户端。开发者目前要像 [approval_agent/main.rs](../../../crates/nano-harness/examples/approval_agent/main.rs) 一样在业务代码里手写 `reqwest` 拼装，且无法在 `ChatLoop` 里开箱使用工具参数 schema 和逐 token 推流。
 
-本设计在 `nano-agent` 中新增一个轻量的纯 OpenAI 兼容客户端 crate **`nano-agent-openai`**（通过门面 `nano_agent::openai` 重导出），覆盖 `/chat/completions`（非流式 + SSE 流式 + tool calling）、`/embeddings`（自动分批）与 `/models`（列表 + 连通性探测），并把 `nano-workos` / `nano-harness` 在真实第三方兼容网关上踩过的坑一次性内置为默认行为。
+本设计在 `nano-harness` 中新增一个轻量的纯 OpenAI 兼容客户端 crate **`nano-openai`**（通过门面 `nano_harness::openai` 重导出），覆盖 `/chat/completions`（非流式 + SSE 流式 + tool calling）、`/embeddings`（自动分批）与 `/models`（列表 + 连通性探测），并把 `nano-workos` / 既有的 Python `nano-harness` 项目在真实第三方兼容网关上踩过的坑一次性内置为默认行为。
 
 ---
 
@@ -21,9 +21,9 @@
    - `POST /chat/completions`：非流式与 SSE 逐 token 流式、tool calling 增量拼接、`reasoning_content` 往返透传、流式末包 `usage` 去重。
    - `POST /embeddings`：自动按 `batch_size` 分批请求、按 `index` 保序合并向量、汇总 `usage`。
    - `GET /models`：宽松解析多种兼容返回格式（OpenAI `data`、Gemini `models`、纯字符串数组）与连通性探测 `probe()`（返回耗时与脱敏错误）。
-2. **与 `nano-agent-prebuilt` 无缝集成**：向后兼容地补齐 `Message::Assistant` 的 `reasoning_content`、`Tool::parameters()` JSON Schema 和 `ChatModel::invoke_with_context()`，使 `ChatLoop::new(OpenAiChatModel::new(...), tools)` 开箱支持工具参数传递与 `StreamMode::Messages` 推流。
-3. **内置生产级 HTTP 防护**：参照 `nano-workos/server/internal/providers/httpguard.go` 和 `nano-harness/llm/http_timeout.py`，默认带 SSRF 防护、重定向限制、超时控制和响应体大小上限。
-4. **零新增外部 crate**：复用 `Cargo.lock` 中已有的 `reqwest 0.12`（`json` + `rustls-tls`）与 `tokio`（仅在 `nano-agent-openai` 中启用 `tokio` 的 `net` 特性用于 `lookup_host` 及本地测试 `TcpListener`，其底层 `mio`/`socket2` 已在 `Cargo.lock` 内；新增 workspace 成员后需执行一次 `cargo generate-lockfile` / `cargo build` 更新 `Cargo.lock` 内的成员关系，之后 `--locked` 构建保持干净）。遵守 workspace `unsafe_code = "forbid"` 与 `warnings = "deny"`。
+2. **与 `nano-prebuilt` 无缝集成**：向后兼容地补齐 `Message::Assistant` 的 `reasoning_content`、`Tool::parameters()` JSON Schema 和 `ChatModel::invoke_with_context()`，使 `ChatLoop::new(OpenAiChatModel::new(...), tools)` 开箱支持工具参数传递与 `StreamMode::Messages` 推流。
+3. **内置生产级 HTTP 防护**：参照 `nano-workos/server/internal/providers/httpguard.go` 和既有 Python `nano-harness` 项目的 `llm/http_timeout.py`，默认带 SSRF 防护、重定向限制、超时控制和响应体大小上限。
+4. **零新增外部 crate**：复用 `Cargo.lock` 中已有的 `reqwest 0.12`（`json` + `rustls-tls`）与 `tokio`（仅在 `nano-openai` 中启用 `tokio` 的 `net` 特性用于 `lookup_host` 及本地测试 `TcpListener`，其底层 `mio`/`socket2` 已在 `Cargo.lock` 内；新增 workspace 成员后需执行一次 `cargo generate-lockfile` / `cargo build` 更新 `Cargo.lock` 内的成员关系，之后 `--locked` 构建保持干净）。遵守 workspace `unsafe_code = "forbid"` 与 `warnings = "deny"`。
 
 ### 非目标
 - 不支持 Anthropic 原生协议、Bedrock、OpenAI Responses API（`/responses`）或多厂商统一路由。
@@ -32,7 +32,7 @@
 - 不改动 `ToolNode` 的工具执行逻辑或事件流行为。
 
 ### 反目标（出现即视为失败）
-- 破坏 `nano-agent-prebuilt` 现有公共 API、JSON 序列化兼容性，或把 `reqwest` 泄漏进 `nano-agent-prebuilt` 依赖树。
+- 破坏 `nano-prebuilt` 现有公共 API、JSON 序列化兼容性，或把 `reqwest` 泄漏进 `nano-prebuilt` 依赖树。
 - 在 `Debug` 输出或错误日志中泄漏 `api_key`。
 - 对第三方兼容网关的轻微非标字段（如缺失可选字段、`null`、扩展 `reasoning_content`、每包重复带累计 `usage`）反序列化崩溃或把 token 计数翻倍。
 - 使用 `unsafe` 代码，或允许 SSRF 绕过（包括 DNS 重绑定或重定向到 `169.254.169.254`）。
@@ -43,8 +43,8 @@
 
 | 方案 | 说明 | 权衡 | 结论 |
 | --- | --- | --- | --- |
-| **方案 A（已选）** | 新建独立 crate `nano-agent-openai`（`reqwest` + 内置 SSE 解析）+ 向后兼容微调 `nano-agent-prebuilt` | 保持 `prebuilt` 零 HTTP 依赖；`ChatLoop` 开箱支持流式与工具 schema；宽松 JSON 解析兼容第三方网关；零新增外部 crate | **采纳** |
-| **方案 B** | 只建 `nano-agent-openai`，不改 `nano-agent-prebuilt` | 改动面更小，但 `ChatLoop` 无法传工具参数 schema，也无法自动推流到 `StreamMode::Messages`，每次都要手写异步节点 | 放弃 |
+| **方案 A（已选）** | 新建独立 crate `nano-openai`（`reqwest` + 内置 SSE 解析）+ 向后兼容微调 `nano-prebuilt` | 保持 `prebuilt` 零 HTTP 依赖；`ChatLoop` 开箱支持流式与工具 schema；宽松 JSON 解析兼容第三方网关；零新增外部 crate | **采纳** |
+| **方案 B** | 只建 `nano-openai`，不改 `nano-prebuilt` | 改动面更小，但 `ChatLoop` 无法传工具参数 schema，也无法自动推流到 `StreamMode::Messages`，每次都要手写异步节点 | 放弃 |
 | **方案 C** | 封装社区 `async-openai` crate | 省去请求结构体手写，但强类型 OpenAPI 反序列化在第三方兼容网关（缺字段、`null`、`reasoning_content`、重复 `usage`）上极易报错，且引入大量生成代码和依赖 | 放弃 |
 
 ---
@@ -56,23 +56,23 @@
 遵循既有单向依赖规则（`docs/rust-图编排重构计划.md`）：
 
 ```text
-nano-agent-types
-  ← nano-agent-stream
-  ← nano-agent-engine
-  ← nano-agent-graph
-  ← nano-agent-prebuilt          (零 HTTP 依赖)
-  ← nano-agent-openai            (新增；依赖 prebuilt / stream / types / reqwest / tokio / serde / serde_json / thiserror / async-trait)
-  ← nano-agent                   (门面重导出 pub use nano_agent_openai as openai)
+nano-types
+  ← nano-stream
+  ← nano-engine
+  ← nano-graph
+  ← nano-prebuilt          (零 HTTP 依赖)
+  ← nano-openai            (新增；依赖 prebuilt / stream / types / reqwest / tokio / serde / serde_json / thiserror / async-trait)
+  ← nano-harness                   (门面重导出 pub use nano_openai as openai)
 ```
 
-- 将 `reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }` 提升到根 `Cargo.toml` 的 `[workspace.dependencies]`，由 `nano-agent-openai` 依赖、`nano-agent` 的 dev-dependencies 复用。
-- `nano-agent-prebuilt` 额外依赖 `nano-agent-stream`（`stream` 已处于 `engine` 下游，不引入循环依赖），用于 `ModelContext` 中的 `&StreamWriter`。
+- 将 `reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }` 提升到根 `Cargo.toml` 的 `[workspace.dependencies]`，由 `nano-openai` 依赖、`nano-harness` 的 dev-dependencies 复用。
+- `nano-prebuilt` 额外依赖 `nano-stream`（`stream` 已处于 `engine` 下游，不引入循环依赖），用于 `ModelContext` 中的 `&StreamWriter`。
 
 ---
 
-### 4.2 `nano-agent-prebuilt` 向后兼容扩展
+### 4.2 `nano-prebuilt` 向后兼容扩展
 
-1. **`Message::Assistant`（[message.rs](../../../crates/nano-agent-prebuilt/src/message.rs)）**
+1. **`Message::Assistant`（[message.rs](../../../crates/nano-prebuilt/src/message.rs)）**
    - 增加可选字段：
      ```rust
      Assistant {
@@ -87,9 +87,9 @@ nano-agent-types
      - `Message::with_reasoning_content(self, reasoning: impl Into<String>) -> Self`（对 `Assistant` 写入，其余变体原样返回）
      - `Message::reasoning_content(&self) -> Option<&str>`
    - JSON 兼容性：`reasoning_content` 为 `None` 时跳过序列化；反序列化旧快照时缺省为 `None`。
-   - 同步更新仓库内唯一显式解构 `Message::Assistant` 的示例位置（[approval_agent/main.rs](../../../crates/nano-agent/examples/approval_agent/main.rs#L53)）。
+   - 同步更新仓库内唯一显式解构 `Message::Assistant` 的示例位置（[approval_agent/main.rs](../../../crates/nano-harness/examples/approval_agent/main.rs#L53)）。
 
-2. **`Tool` 与 `ToolRegistry`（[tool.rs](../../../crates/nano-agent-prebuilt/src/tool.rs)）**
+2. **`Tool` 与 `ToolRegistry`（[tool.rs](../../../crates/nano-prebuilt/src/tool.rs)）**
    - 在 `Tool` trait 上增加带默认实现的方法：
      ```rust
      fn parameters(&self) -> Value {
@@ -100,7 +100,7 @@ nano-agent-types
    - 新增结构体 `ToolDefinition { pub name: String, pub description: String, pub parameters: Value }`（`Clone, Debug, PartialEq, Serialize, Deserialize`）。
    - `ToolRegistry` 保留 `definitions(&self) -> Vec<Value>`（在返回的 JSON 中补充 `"parameters": tool.parameters()`），并新增 `tool_definitions(&self) -> Vec<ToolDefinition>`。
 
-3. **`ChatModel`、`ModelNode` 与 `ChatLoop`（[model.rs](../../../crates/nano-agent-prebuilt/src/model.rs), [chat.rs](../../../crates/nano-agent-prebuilt/src/chat.rs)）**
+3. **`ChatModel`、`ModelNode` 与 `ChatLoop`（[model.rs](../../../crates/nano-prebuilt/src/model.rs), [chat.rs](../../../crates/nano-prebuilt/src/chat.rs)）**
    - 新增 `ModelContext<'a>`：
      ```rust
      pub struct ModelContext<'a> {
@@ -123,15 +123,15 @@ nano-agent-types
    - `ModelNode` 新增可选工具表 `tools: Option<Arc<ToolRegistry>>` 及 `with_tools(mut self, registry: Arc<ToolRegistry>) -> Self`。执行 `NodeFn::call` 时构建 `ModelContext`（传入 `ctx.node()`、注册表导出的 `ToolDefinition` 切片、`ctx.writer()`）并调用 `invoke_with_context`。
    - `ChatLoop::compile` 将同一份 `Arc<ToolRegistry>` 同时注入 `ModelNode` 和 `ToolNode`，因此调用方只需 `ChatLoop::new(model, tools).compile(...)` 即可自动完成工具 schema 下发与流式转发。
 
-4. **`nano-agent-a2ui::A2uiModel` 兼容适配（设计决策）**
-   - `nano-agent-a2ui` 已依赖 `nano-agent-stream`，在 `A2uiModel<M>` 的 `ChatModel` 实现中重写 `invoke_with_context`：注入 catalog system prompt 后，将 `ctx.node` 与 `ctx.tools` 透传给 `self.inner.invoke_with_context`，但把 `writer` 替换为 `&StreamWriter::noop()`。
+4. **`nano-a2ui::A2uiModel` 兼容适配（设计决策）**
+   - `nano-a2ui` 已依赖 `nano-stream`，在 `A2uiModel<M>` 的 `ChatModel` 实现中重写 `invoke_with_context`：注入 catalog system prompt 后，将 `ctx.node` 与 `ctx.tools` 透传给 `self.inner.invoke_with_context`，但把 `writer` 替换为 `&StreamWriter::noop()`。
    - **理由**：既不丢失 `ChatLoop` 里的工具参数 schema，又严格遵守 `A2uiModel` 的契约（模型原始输出在 `parse_agent_messages` 校验前不可信，不应绕过校验直接推流到前端）。
 
 ---
 
-### 4.3 `nano-agent-openai` 模块设计
+### 4.3 `nano-openai` 模块设计
 
-Crate 目录：`crates/nano-agent-openai/`，对外模块：
+Crate 目录：`crates/nano-openai/`，对外模块：
 
 #### 1. `error.rs` — 错误模型
 `OpenAiError`（`thiserror::Error`）：
@@ -145,7 +145,7 @@ Crate 目录：`crates/nano-agent-openai/`，对外模块：
 实现 `From<OpenAiError> for GraphError`（配置类映射到 `GraphError::InvalidPolicy`，解码映射到 `GraphError::Serialization`，其余映射到 `GraphError::Internal`），使 `ChatModel` 实现可直接 `?` 转换。
 
 #### 2. `http.rs` — 防护型 HTTP 客户端
-对标 `nano-workos/server/internal/providers/httpguard.go` 与 `nano-harness/llm/http_timeout.py`：
+对标 `nano-workos/server/internal/providers/httpguard.go` 与既有 Python `nano-harness` 项目的 `llm/http_timeout.py`：
 - **IP 校验规则 `validate_ip(ip: IpAddr)`**：
   - **允许**：公网 IP、loopback（`127.0.0.1`、`::1`）、私有内网（RFC1918 / `fc00::/7`），保证本地 Ollama / vLLM / 局域网网关可用。
   - **拒绝**：IPv4 link-local（`169.254.0.0/16`）、unspecified（`0.0.0.0`）、multicast（`224.0.0.0/4`）、broadcast（`255.255.255.255`）；IPv6 link-local（`fe80::/10`）、unspecified（`::`）、multicast（`ff00::/8`）；以及 IPv4-mapped IPv6（`::ffff:x.x.x.x`）按对应 IPv4 规则校验。
@@ -159,7 +159,7 @@ Crate 目录：`crates/nano-agent-openai/`，对外模块：
 - **响应体上限读取**：`read_bounded_body(resp, max_bytes)` 按 `chunk()` 累加并在超过上限时中止（错误体 1 MiB、`/models` 与非流式 chat 4 MiB、`/embeddings` 32 MiB）。
 
 #### 3. `config.rs` — `OpenAiConfig`
-- 字段与默认值（超时语义已对齐 `nano-harness` / `nano-workos`，为设计决策）：
+- 字段与默认值（超时语义已对齐既有的 Python `nano-harness` 项目 / `nano-workos`，为设计决策）：
   - `base_url: String`（必填，去首尾空白与末尾 `/`）
   - `api_key: Option<String>`（可选，本地模型可为空；`Debug` 输出脱敏为 `"[REDACTED]"`）
   - `model: Option<String>`（`OpenAiChatModel` 必填；仅用 `OpenAiClient::list_models` / `probe` 时可留空）
@@ -206,7 +206,7 @@ Crate 目录：`crates/nano-agent-openai/`，对外模块：
     - 逐包累加 `content`、`reasoning_content`（同样支持 `reasoning` 回退）、按 `index`（`BTreeMap<usize, PartialToolCall>`）拼接 `id` / `name` / `arguments` 字符串碎片；流结束时按 `index` 顺序构造 `Vec<ToolCall>`。
     - **末包 `usage` 去重**：只要某 chunk 携带非空 `usage` 对象，就**覆盖** `last_usage`（绝不累加），避免兼容网关每包重复发累计 `usage` 造成 token 翻倍。
     - 流中途收到 `error` JSON 负载时返回 `OpenAiError::Http` / `Decode`；收到 `[DONE]` 或正常 EOF 后返回完整 `ChatResponse`。
-- **`OpenAiChatModel`（实现 `nano_agent_prebuilt::ChatModel`）**：
+- **`OpenAiChatModel`（实现 `nano_prebuilt::ChatModel`）**：
   - 持有 `OpenAiClient`、模型名与可选每实例默认参数（`temperature`、`max_tokens`、`stream_usage`、`extra_body`、`force_stream: Option<bool>`）。
   - `invoke(&self, messages)`：走非流式 `chat_completion`。
   - `invoke_with_context(&self, messages, ctx)`：
@@ -249,7 +249,7 @@ Crate 目录：`crates/nano-agent-openai/`，对外模块：
    - `sse.rs`：中文多字节跨 chunk 拆分、CRLF/LF 混用、注释行、多行 `data:`、`[DONE]`、无尾换行 EOF。
    - `http.rs`：`validate_ip` 覆盖 loopback（放行）、RFC1918（放行）、`169.254.169.254`（拦截）、`::ffff:169.254.169.254`（拦截）、`fe80::1`（拦截）、`0.0.0.0`（拦截）、多播（拦截）；`validate_url` 拦截 `file://` 和字面量禁用 IP。
    - `config.rs`：URL 规范化、`Debug` 输出不泄漏 `api_key`。
-2. **Mock HTTP 集成测试（`crates/nano-agent-openai/tests/`）**：
+2. **Mock HTTP 集成测试（`crates/nano-openai/tests/`）**：
    - `/chat/completions` 非流式：普通文本、tool calls、`reasoning_content` 往返透传、非法 tool arguments JSON 降级为字符串、401/500 错误体处理。
    - `/chat/completions` SSE 流式：逐 chunk 文本 + `reasoning_content` + 拆碎的多段 `tool_calls` 拼接 + 每包重复带累计 `usage` 的去重校验 + `stream_options` 开关校验。
    - `ChatLoop` 端到端集成：`OpenAiChatModel` + 带 `parameters` schema 的 `FnTool` + `compiled.stream(..., [StreamMode::Messages, StreamMode::Updates])`，验证请求体带了工具 schema、流里收到了逐 token delta、`ToolNode` 执行完回传给模型并输出最终答复。
@@ -264,8 +264,8 @@ Crate 目录：`crates/nano-agent-openai/`，对外模块：
 ## 6. 留给实现阶段的细节
 
 - 内部 mock HTTP server 辅助函数写法（轻量 `tokio::net::TcpListener` 即可，不引入新 dev-dependency）。
-- 是否同步添加一个简洁示例（如 `crates/nano-agent/examples/openai_chat.rs`）展示 `ChatLoop + OpenAiChatModel + streaming`。
-- 示例 `approval_agent` 仅做最小适配（`Message::Assistant { .. }` 兼容），或视需要改为复用 `nano_agent::openai`（默认保持最小改动，不破坏现有示例行为）。
+- 是否同步添加一个简洁示例（如 `crates/nano-harness/examples/openai_chat.rs`）展示 `ChatLoop + OpenAiChatModel + streaming`。
+- 示例 `approval_agent` 仅做最小适配（`Message::Assistant { .. }` 兼容），或视需要改为复用 `nano_harness::openai`（默认保持最小改动，不破坏现有示例行为）。
 
 ---
 

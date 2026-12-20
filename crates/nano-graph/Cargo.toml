@@ -1,0 +1,28 @@
+[package]
+name = "nano-graph"
+description = "Typed state-graph builder and compiler for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "workflow", "dsl"]
+categories = ["asynchronous"]
+
+[dependencies]
+nano-cache.workspace = true
+nano-channels.workspace = true
+nano-checkpoint.workspace = true
+nano-store.workspace = true
+nano-engine.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

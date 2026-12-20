@@ -1,0 +1,56 @@
+[package]
+name = "nano-harness"
+description = "Stateful graph orchestration: super-steps, interrupts, and checkpoints."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "workflow", "checkpoint"]
+categories = ["asynchronous"]
+
+[dependencies]
+nano-a2ui.workspace = true
+nano-cache.workspace = true
+nano-channels.workspace = true
+nano-checkpoint.workspace = true
+nano-checkpoint-postgres.workspace = true
+nano-checkpoint-sqlite.workspace = true
+nano-engine.workspace = true
+nano-graph.workspace = true
+nano-openai.workspace = true
+nano-prebuilt.workspace = true
+nano-store.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[[example]]
+name = "approval_agent"
+path = "examples/approval_agent/main.rs"
+
+[[example]]
+name = "multi_agent_same_graph"
+path = "examples/multi_agent/same_graph.rs"
+
+[[example]]
+name = "multi_agent_as_tool"
+path = "examples/multi_agent/agent_as_tool.rs"
+
+[[example]]
+name = "multi_agent_nested_invoke"
+path = "examples/multi_agent/nested_invoke.rs"
+
+[[example]]
+name = "multi_agent_subgraph_worker"
+path = "examples/multi_agent/subgraph_worker.rs"
+
+[lints]
+workspace = true

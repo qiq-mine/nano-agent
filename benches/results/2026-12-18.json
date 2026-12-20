@@ -10,7 +10,7 @@
     "memory": "62 GiB"
   },
   "postgres_url_host": "127.0.0.1:54329/postgres",
-  "nano_agent": {
+  "nano_harness": {
     "chain_nodes": 32,
     "checkpoint_note_bytes": 74,
     "checkpoint_put": {
@@ -347,7 +347,7 @@
         ]
       }
     },
-    "library": "nano-agent",
+    "library": "nano-harness",
     "samples": 50,
     "schedule_one_node": {
       "median_us": 46.450500000000005,

@@ -11,7 +11,7 @@
 
 对照库是一套「有状态、可暂停、可恢复」的图编排运行时：先用 DSL 把节点和边拼成图，再编译成可反复调用的执行器。执行时按「超步」推进——每一步先准备本轮任务，并行跑节点，再把写出合并回状态，必要时把状态落盘。
 
-本计划的目标是：按对照源码的模块边界，用 Rust 重写同一套能力，落在 nano-agent 里。优先复现行为与接口形状，不为了「更 Rust」先做大改。
+本计划的目标是：按对照源码的模块边界，用 Rust 重写同一套能力，落在 nano-harness 里。优先复现行为与接口形状，不为了「更 Rust」先做大改。
 
 **成功标准（整体）：**
 
@@ -56,26 +56,26 @@
 Cargo workspace 按下面的职责拆分。sqlite、postgres、prebuilt 三个 crate 已经在仓库里，不再是后期计划。
 
 ```text
-nano-agent/
+nano-harness/
   crates/
-    nano-agent-types/       # 错误、公共类型、策略结构体
-    nano-agent-channels/    # 通道 trait 与内置实现
-    nano-agent-checkpoint/  # 检查点 trait、内存实现、serde 约定
-    nano-agent-engine/      # 超步循环、任务调度、读写
-    nano-agent-graph/       # 状态图 DSL 与 compile
-    nano-agent-stream/      # 流模式与片段类型
-    nano-agent-store/       # 跨会话存储 trait + 内存实现
-    nano-agent-cache/       # 节点缓存 trait + 内存实现
-    nano-agent/             # 对外门面：re-export + 文档示例
+    nano-types/       # 错误、公共类型、策略结构体
+    nano-channels/    # 通道 trait 与内置实现
+    nano-checkpoint/  # 检查点 trait、内存实现、serde 约定
+    nano-engine/      # 超步循环、任务调度、读写
+    nano-graph/       # 状态图 DSL 与 compile
+    nano-stream/      # 流模式与片段类型
+    nano-store/       # 跨会话存储 trait + 内存实现
+    nano-cache/       # 节点缓存 trait + 内存实现
+    nano-harness/             # 对外门面：re-export + 文档示例
   docs/
     rust-图编排重构计划.md   # 本文
 ```
 
 已经落地的后端和预置 crate：
 
-- `nano-agent-checkpoint-sqlite`
-- `nano-agent-checkpoint-postgres`
-- `nano-agent-prebuilt`（工具节点、模型循环、审批中断）
+- `nano-checkpoint-sqlite`
+- `nano-checkpoint-postgres`
+- `nano-prebuilt`（工具节点、模型循环、审批中断）
 
 依赖方向（单向）：
 
@@ -100,7 +100,7 @@ types ← channels ← checkpoint ← engine ← graph
 
 **Rust 形态**
 
-- crate：`nano-agent-types`
+- crate：`nano-types`
 - 核心类型示例：
   - `Send { node: NodeId, arg: T }`
   - `Command { update, goto, resume, graph }`
@@ -146,7 +146,7 @@ types ← channels ← checkpoint ← engine ← graph
 
 **Rust 形态**
 
-- crate：`nano-agent-channels`
+- crate：`nano-channels`
 - trait：
 
 ```rust
@@ -168,7 +168,7 @@ pub trait Channel: Send + Sync {
 - 先实现：`LastValue`、`BinaryOpAggregate`、`Topic`、`EphemeralValue`、`AnyValue`、`NamedBarrier`、`Untracked`。
 - `Delta` 放到检查点稳定之后再做。
 
-**依赖**：`nano-agent-types`。
+**依赖**：`nano-types`。
 
 **如何算做完**
 
@@ -189,7 +189,7 @@ pub trait Channel: Send + Sync {
 
 **Rust 形态**
 
-- crate：`nano-agent-checkpoint`
+- crate：`nano-checkpoint`
 - 数据结构：`Checkpoint`、`CheckpointMetadata`、`CheckpointTuple`、`PendingWrite`、`ChannelVersions`。
 - trait：
 
@@ -234,7 +234,7 @@ pub trait CheckpointSaver: Send + Sync {
 
 **Rust 形态**
 
-- crate：`nano-agent-engine`
+- crate：`nano-engine`
 - 核心类型：`NodeSpec`（读哪些通道、写哪些通道、可运行体、重试策略）、`Engine`（持有节点表与通道表）、`SuperstepLoop`。
 - 可运行体：
 
@@ -271,7 +271,7 @@ pub trait NodeFn: Send + Sync {
 
 **Rust 形态**
 
-- crate：`nano-agent-graph`
+- crate：`nano-graph`
 - `StateGraph<S>` builder；`S: GraphState`（派生宏或手工实现：字段 → 通道定义）。
 - 建议提供 `#[derive(GraphState)]`（后期宏 crate），第一期可用手工 `impl GraphState for MyState`。
 - `compile(CompileOptions) -> CompiledGraph<S>`，内部只生成 `Engine` 配置。
@@ -297,7 +297,7 @@ pub trait NodeFn: Send + Sync {
 
 **Rust 形态**
 
-- crate：`nano-agent-stream`
+- crate：`nano-stream`
 - `StreamMode` bitflags 或 `HashSet`。
 - `StreamPart` 枚举；`StreamHandle` 基于 `tokio::sync::mpsc` 或 `futures::Stream`。
 - Engine 的 `stream` 方法按模式过滤推送。
@@ -344,7 +344,7 @@ pub trait NodeFn: Send + Sync {
 
 **Rust 形态**
 
-- crate：`nano-agent-store`、`nano-agent-cache`（或合并为 `nano-agent-memory` 再 export）。
+- crate：`nano-store`、`nano-cache`（或合并为 `nano-memory` 再 export）。
 - `Store` / `Cache` async trait；内存实现；后续 Redis 等另 crate。
 - `compile` 时注入；`NodeContext` 暴露 `store`。
 
@@ -365,7 +365,7 @@ pub trait NodeFn: Send + Sync {
 
 **Rust 形态**
 
-- 可在 `nano-agent-graph` 提供 `entrypoint` 宏或 builder；第一期可用「单节点图」模拟，不阻塞主线。
+- 可在 `nano-graph` 提供 `entrypoint` 宏或 builder；第一期可用「单节点图」模拟，不阻塞主线。
 
 **依赖**：E、G。
 
@@ -444,7 +444,7 @@ pub trait NodeFn: Send + Sync {
 下面是开工时的步骤，都已经做完：
 
 1. 建好 workspace 与 crate，开 `deny(warnings)` 与基础 CI。
-2. 落地 `nano-agent-types`：`NodeId`、`Send`、`Command`、`Interrupt`、`RetryPolicy`、错误枚举。
+2. 落地 `nano-types`：`NodeId`、`Send`、`Command`、`Interrupt`、`RetryPolicy`、错误枚举。
 3. 类型对照表见 [类型对照表.md](类型对照表.md)。
 4. 模型调用留在示例里，用环境变量读密钥，不进库的依赖。
 

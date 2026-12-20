@@ -1,0 +1,28 @@
+[package]
+name = "nano-openai"
+description = "Lightweight OpenAI-compatible HTTP/SSE client for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["openai", "llm", "sse", "streaming", "embeddings"]
+categories = ["asynchronous", "web-programming::http-client"]
+
+[dependencies]
+async-trait.workspace = true
+nano-prebuilt.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+nano-graph.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[lints]
+workspace = true

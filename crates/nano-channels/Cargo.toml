@@ -1,0 +1,19 @@
+[package]
+name = "nano-channels"
+description = "Channel trait and built-in reducers for nano-harness graph state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "state", "channel"]
+categories = ["data-structures"]
+
+[dependencies]
+nano-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

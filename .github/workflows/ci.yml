@@ -28,7 +28,7 @@ jobs:
           --health-retries 5
     env:
       # Set explicitly so a down database fails the job instead of skipping.
-      NANO_AGENT_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      NANO_HARNESS_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python -m venv .venv && .venv/bin/pip install -r tests/conformance/requirements.txt
       - run: .venv/bin/python tests/conformance/reference_cases.py > /tmp/ref.json
-      - run: cargo run -p nano-agent --example conformance --locked --quiet > /tmp/ours.json
+      - run: cargo run -p nano-harness --example conformance --locked --quiet > /tmp/ours.json
       - run: .venv/bin/python tests/conformance/compare.py /tmp/ref.json /tmp/ours.json
 
   msrv:

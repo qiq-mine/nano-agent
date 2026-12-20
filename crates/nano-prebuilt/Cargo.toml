@@ -1,0 +1,31 @@
+[package]
+name = "nano-prebuilt"
+description = "Prebuilt chat, tool, and approval helpers for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "chat", "tools"]
+categories = ["asynchronous"]
+
+[dependencies]
+async-trait.workspace = true
+nano-engine.workspace = true
+nano-graph.workspace = true
+nano-stream.workspace = true
+nano-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+nano-checkpoint.workspace = true
+nano-graph.workspace = true
+nano-store.workspace = true
+nano-stream.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

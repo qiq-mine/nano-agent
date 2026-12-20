@@ -8,7 +8,7 @@ export function Footer() {
           <div className="space-y-3">
             <div className="flex items-center gap-2.5 text-[#faf9f5]">
               <SpikeMark size={20} className="text-[#faf9f5]" />
-              <span className="font-display text-[22px] tracking-[-0.02em]">nano-agent</span>
+              <span className="font-display text-[22px] tracking-[-0.02em]">nano-harness</span>
             </div>
             <p className="max-w-md text-[14px] leading-relaxed text-[#a09d96]">
               输入门禁交互验证台：Prompt Eval + Harness 改写 + A2UI v1.0 声明式用户接入。

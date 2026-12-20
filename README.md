@@ -1,6 +1,6 @@
-# nano-agent
+# nano-harness
 
-有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。
+nano-harness 是一个有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-harness` 使用。
 
 行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
@@ -16,16 +16,16 @@ S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超
 
 ```toml
 [dependencies]
-nano-agent = "0.1"
+nano-harness = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use nano_agent::engine::NodeOutput;
-use nano_agent::graph::{GraphState, StateGraph, StateSchema};
-use nano_agent::types::{RunnableConfig, END, START};
+use nano_harness::engine::NodeOutput;
+use nano_harness::graph::{GraphState, StateGraph, StateSchema};
+use nano_harness::types::{RunnableConfig, END, START};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -60,7 +60,7 @@ assert_eq!(output["count"], json!(6));
 
 机器：TaiShan-v110（virt-4.1 CPU @ 2.0GHz），8 核，62 GiB，aarch64，rustc 1.99.0，CPython 3.14.4。Postgres 是本机 `127.0.0.1:54329` 上的 Postgres 16。检查点写入只计 `put`，载荷是一个整数通道加 64 字节说明。超步吞吐是 32 个节点的链，递归上限 40。interrupt 往返使用内存检查点。
 
-| 指标 | nano-agent 0.1.0 | langgraph 1.3.4 |
+| 指标 | nano-harness 0.1.0 | langgraph 1.3.4 |
 | --- | ---: | ---: |
 | 32 节点链吞吐（节点/秒） | 15534 | 2286 |
 | 单节点 invoke（微秒） | 46.5 | 1131 |
@@ -83,13 +83,13 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
 常用入口：
 
-- `nano_agent::graph`：`StateGraph`、`CompileOptions`、`add_subgraph`
-- `nano_agent::checkpoint::MemorySaver`：进程内检查点
-- `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
-- `nano_agent::prebuilt`：消息、工具节点、模型循环、`AgentTool`
-- `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
-- `nano_agent::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
-- `nano_agent::engine`：直接搭引擎，不经过 DSL
+- `nano_harness::graph`：`StateGraph`、`CompileOptions`、`add_subgraph`
+- `nano_harness::checkpoint::MemorySaver`：进程内检查点
+- `nano_harness::checkpoint_sqlite::SqliteSaver`、`nano_harness::checkpoint_postgres::PostgresSaver`：持久化检查点
+- `nano_harness::prebuilt`：消息、工具节点、模型循环、`AgentTool`
+- `nano_harness::openai`：OpenAI 兼容 HTTP/SSE 客户端
+- `nano_harness::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
+- `nano_harness::engine`：直接搭引擎，不经过 DSL
 
 ## 本地开发
 
@@ -99,31 +99,31 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo doc --workspace --no-deps
-cargo run -p nano-agent --example skeleton
+cargo run -p nano-harness --example skeleton
 ```
 
-Postgres 检查点测试默认连接 `postgresql://postgres:postgres@127.0.0.1:5432/postgres`。连不上且没有设置 `NANO_AGENT_TEST_POSTGRES_URL` 时，这两个测试会跳过。设置了该变量却连不上，测试会失败，不会假装通过：
+Postgres 检查点测试默认连接 `postgresql://postgres:postgres@127.0.0.1:5432/postgres`。连不上且没有设置 `NANO_HARNESS_TEST_POSTGRES_URL` 时，这两个测试会跳过。设置了该变量却连不上，测试会失败，不会假装通过：
 
 ```bash
-NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres \
-  cargo test -p nano-agent-checkpoint-postgres --locked
+NANO_HARNESS_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres \
+  cargo test -p nano-checkpoint-postgres --locked
 ```
 
 ## Workspace 布局
 
 | crate | 职责 |
 | --- | --- |
-| `nano-agent` | 对外门面，重导出下面的 crate |
-| `nano-agent-types` | 错误、命令、中断、配置等公共类型 |
-| `nano-agent-channels` | 通道 trait 与内置合并单元 |
-| `nano-agent-checkpoint` | 检查点 trait、内存实现、序列化约定 |
-| `nano-agent-checkpoint-sqlite` | SQLite 检查点 |
-| `nano-agent-checkpoint-postgres` | Postgres 检查点 |
-| `nano-agent-engine` | 超步执行引擎 |
-| `nano-agent-graph` | 状态图 DSL 与编译 |
-| `nano-agent-stream` | 流式输出模式与片段 |
-| `nano-agent-store` | 跨会话存储 |
-| `nano-agent-cache` | 节点结果缓存 |
-| `nano-agent-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
-| `nano-agent-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
-| `nano-agent-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |
+| `nano-harness` | 对外门面，重导出下面的 crate |
+| `nano-types` | 错误、命令、中断、配置等公共类型 |
+| `nano-channels` | 通道 trait 与内置合并单元 |
+| `nano-checkpoint` | 检查点 trait、内存实现、序列化约定 |
+| `nano-checkpoint-sqlite` | SQLite 检查点 |
+| `nano-checkpoint-postgres` | Postgres 检查点 |
+| `nano-engine` | 超步执行引擎 |
+| `nano-graph` | 状态图 DSL 与编译 |
+| `nano-stream` | 流式输出模式与片段 |
+| `nano-store` | 跨会话存储 |
+| `nano-cache` | 节点结果缓存 |
+| `nano-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
+| `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
+| `nano-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |

@@ -1,0 +1,24 @@
+[package]
+name = "nano-checkpoint-postgres"
+description = "Postgres checkpoint saver for nano-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["graph", "agent", "checkpoint", "postgres"]
+categories = ["database"]
+
+[dependencies]
+async-trait.workspace = true
+deadpool-postgres.workspace = true
+nano-checkpoint.workspace = true
+nano-types.workspace = true
+serde_json.workspace = true
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

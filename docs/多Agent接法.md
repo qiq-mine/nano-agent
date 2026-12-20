@@ -22,7 +22,7 @@ SubAgent 指一个执行者把任务交给另一个执行者。SubGraph 指把�
 
 ## 同一张图
 
-Planner、Worker、Reviewer 都是普通节点，共享一份状态和一条检查点链。适合流程固定的多角色编排。示例：`cargo run -p nano-agent --example multi_agent_same_graph`。
+Planner、Worker、Reviewer 都是普通节点，共享一份状态和一条检查点链。适合流程固定的多角色编排。示例：`cargo run -p nano-harness --example multi_agent_same_graph`。
 
 ## Agent 作为 Tool
 
@@ -32,17 +32,17 @@ Planner、Worker、Reviewer 都是普通节点，共享一份状态和一条检�
 - 子图跑完后，返回最后一条助手文本；没有助手文本时返回子图状态。
 - 子图若返回 `__interrupt__`，`call` 失败。Tool 路径不承接子图 interrupt；要上浮请用子图节点。
 
-示例：`cargo run -p nano-agent --example multi_agent_as_tool`。
+示例：`cargo run -p nano-harness --example multi_agent_as_tool`。
 
 ## 节点内 invoke
 
 异步节点里调用另一张 `CompiledGraph`。调用时机由父图的边决定。`invoke_once` 在子图暂停时返回节点错误，避免把 interrupt JSON 写回父状态。
 
-父检查点只保存该节点的最终写出。子图内部超步默认不进入父图命名空间。示例：`cargo run -p nano-agent --example multi_agent_nested_invoke`。
+父检查点只保存该节点的最终写出。子图内部超步默认不进入父图命名空间。示例：`cargo run -p nano-harness --example multi_agent_nested_invoke`。
 
 ## 子图节点
 
-`parent.add_subgraph("worker", worker_compiled)` 把已编译图注册成父图节点。嵌套执行使用父图的 checkpointer，子图 interrupt 出现在父图输出里，用同一 `thread_id` 恢复。示例：`cargo run -p nano-agent --example multi_agent_subgraph_worker`。
+`parent.add_subgraph("worker", worker_compiled)` 把已编译图注册成父图节点。嵌套执行使用父图的 checkpointer，子图 interrupt 出现在父图输出里，用同一 `thread_id` 恢复。示例：`cargo run -p nano-harness --example multi_agent_subgraph_worker`。
 
 ## 检查点边界
 
