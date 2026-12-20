@@ -58,6 +58,11 @@ impl NodeContext {
         &self.node
     }
 
+    /// Returns the deterministic task identifier for this node execution.
+    pub fn task_id(&self) -> &str {
+        &self.interrupt_prefix
+    }
+
     /// Returns the zero-based super-step index of this execution.
     pub const fn step(&self) -> usize {
         self.step

@@ -521,6 +521,44 @@ impl Engine {
         EngineBuilder::new()
     }
 
+    /// Returns the checkpoint saver attached to this engine, if any.
+    pub fn checkpointer(&self) -> Option<&Arc<dyn CheckpointSaver>> {
+        self.checkpointer.as_ref()
+    }
+
+    /// Returns the store attached to this engine, if any.
+    pub fn store(&self) -> Option<&Arc<dyn Store>> {
+        self.store.as_ref()
+    }
+
+    /// Returns the cache attached to this engine, if any.
+    pub fn cache(&self) -> Option<&Arc<dyn Cache>> {
+        self.cache.as_ref()
+    }
+
+    /// Returns the user channel names declared on this engine.
+    pub fn channel_names(&self) -> impl Iterator<Item = &str> {
+        self.definition.channels.keys().map(String::as_str)
+    }
+
+    /// Clones this engine with a replacement checkpointer, store, and cache.
+    ///
+    /// Nested subgraphs use this to run with the parent graph's runtime
+    /// resources while keeping the child definition.
+    pub fn with_runtime(
+        &self,
+        checkpointer: Option<Arc<dyn CheckpointSaver>>,
+        store: Option<Arc<dyn Store>>,
+        cache: Option<Arc<dyn Cache>>,
+    ) -> Self {
+        Self {
+            definition: Arc::clone(&self.definition),
+            checkpointer,
+            store,
+            cache,
+        }
+    }
+
     /// Invokes the graph and returns its final state.
     ///
     /// Input can be a JSON value or a [`GraphInput`] / [`Command`]. A non-null
@@ -539,6 +577,16 @@ impl Engine {
     ) -> Result<Value> {
         let writer = StreamWriter::noop();
         self.run(input.into(), config, &writer).await
+    }
+
+    /// Invokes the graph while emitting stream events through `writer`.
+    pub async fn invoke_with_writer(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        writer: &StreamWriter,
+    ) -> Result<Value> {
+        self.run(input.into(), config, writer).await
     }
 
     /// Streams events for a graph run while executing it in the background.
@@ -1420,7 +1468,7 @@ impl Engine {
             tasks.push(TaskSnapshot {
                 id: task.id.clone(),
                 name: task.node.clone(),
-                path: Vec::new(),
+                path: self.task_path(&task.node),
                 error: None,
                 interrupts: task.interrupts.clone(),
                 state: task.send_arg.clone(),
@@ -1442,8 +1490,8 @@ impl Engine {
             next.insert(task.node.clone());
             tasks.push(TaskSnapshot {
                 id: task.id,
-                name: task.node,
-                path: Vec::new(),
+                name: task.node.clone(),
+                path: self.task_path(&task.node),
                 error: None,
                 interrupts: Vec::new(),
                 state: Some(task.input),
@@ -1451,6 +1499,19 @@ impl Engine {
             });
         }
         Ok((next.into_iter().collect(), tasks))
+    }
+
+    fn task_path(&self, node: &NodeId) -> Vec<String> {
+        if self
+            .definition
+            .nodes
+            .get(node)
+            .is_some_and(|spec| spec.nested)
+        {
+            vec![node.to_string()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn snapshot_from_tuple(&self, tuple: &CheckpointTuple) -> Result<StateSnapshot> {
