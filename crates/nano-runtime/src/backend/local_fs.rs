@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::{
-    Backend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit, ReadResult, SandboxBackend,
+    Backend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit, HostExecBackend, ReadResult,
     WriteResult, apply_edit, glob_match, normalize_virtual_path, slice_lines,
 };
 use crate::hard_floor::{enforce_exec, enforce_resolved_path};
@@ -40,7 +40,7 @@ impl LocalFsBackend {
         })
     }
 
-    /// Enables or disables [`SandboxBackend::execute`].
+    /// Enables or disables [`HostExecBackend::execute`].
     pub fn with_exec_enabled(mut self, enabled: bool) -> Self {
         self.exec_enabled = enabled;
         self
@@ -327,7 +327,7 @@ impl Backend for LocalFsBackend {
 }
 
 #[async_trait]
-impl SandboxBackend for LocalFsBackend {
+impl HostExecBackend for LocalFsBackend {
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput> {
         if !self.exec_enabled {
             return Err(GraphError::InvalidGraph(
@@ -404,6 +404,7 @@ impl SandboxBackend for LocalFsBackend {
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
             timed_out,
             truncated,
+            execution_location: self.execution_location(),
         })
     }
 }

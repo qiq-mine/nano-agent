@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_runtime::{
-    Backend, CompositeBackend, ExecRequest, LocalFsBackend, SandboxBackend, StateBackend,
-    StoreBackend, normalize_virtual_path,
+    Backend, CompositeBackend, ExecRequest, ExecutionLocation, FilesystemMiddleware,
+    HostExecBackend, LocalFsBackend, Middleware, StateBackend, StoreBackend,
+    normalize_virtual_path,
 };
 use nano_store::MemoryStore;
 
@@ -29,7 +30,7 @@ fn normalize_path_rejects_traversal_and_nul() {
 }
 
 #[tokio::test]
-async fn local_fs_blocks_parent_traversal_and_symlink_escape() {
+async fn local_fs_path_confinement_blocks_parent_traversal_and_symlink_escape() {
     let root = temp_dir("fs-root");
     let outside = temp_dir("fs-out");
     std::fs::write(outside.join("secret.txt"), "nope").expect("secret");
@@ -77,38 +78,97 @@ async fn local_fs_edit_requires_unique_match_unless_replace_all() {
 }
 
 #[tokio::test]
-async fn local_fs_execute_respects_timeout_and_truncates_output() {
+async fn local_fs_host_exec_respects_timeout_and_truncates_output() {
     let root = temp_dir("fs-exec");
     let backend = LocalFsBackend::new(&root)
         .expect("backend")
         .with_exec_enabled(true)
         .with_max_output_bytes(8);
-    let timed = backend
-        .execute(ExecRequest {
+    assert_eq!(backend.execution_location(), ExecutionLocation::HostExec);
+    let timed = HostExecBackend::execute(
+        &backend,
+        ExecRequest {
             argv: vec!["sleep".into(), "2".into()],
             command: None,
             cwd: None,
             env: Default::default(),
             timeout_ms: Some(50),
             shell: false,
-        })
-        .await
-        .expect("timeout exec");
+        },
+    )
+    .await
+    .expect("timeout exec");
     assert!(timed.timed_out);
+    assert_eq!(timed.execution_location, ExecutionLocation::HostExec);
 
-    let truncated = backend
-        .execute(ExecRequest {
+    let truncated = HostExecBackend::execute(
+        &backend,
+        ExecRequest {
             argv: vec!["printf".into(), "0123456789abcdef".into()],
             command: None,
             cwd: None,
             env: Default::default(),
             timeout_ms: Some(2_000),
             shell: false,
-        })
-        .await
-        .expect("truncate exec");
+        },
+    )
+    .await
+    .expect("truncate exec");
     assert!(truncated.truncated);
     assert!(truncated.stdout.len() <= 8);
+    assert_eq!(truncated.execution_location, ExecutionLocation::HostExec);
+}
+
+#[test]
+fn filesystem_execute_descriptor_records_host_exec_location() {
+    let root = temp_dir("fs-host-exec-desc");
+    let backend = Arc::new(
+        LocalFsBackend::new(&root)
+            .expect("backend")
+            .with_exec_enabled(true),
+    );
+    let middleware =
+        FilesystemMiddleware::new(Arc::clone(&backend) as Arc<dyn Backend>).with_host_exec(backend);
+    let execute = middleware
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name() == "execute")
+        .expect("execute tool");
+    assert_eq!(
+        execute.descriptor().execution_location,
+        ExecutionLocation::HostExec
+    );
+    assert_eq!(
+        execute.descriptor().execution_location.as_str(),
+        "host_exec"
+    );
+}
+
+#[tokio::test]
+async fn filesystem_execute_result_records_host_exec_location() {
+    let root = temp_dir("fs-host-exec-result");
+    let backend = Arc::new(
+        LocalFsBackend::new(&root)
+            .expect("backend")
+            .with_exec_enabled(true),
+    );
+    let middleware =
+        FilesystemMiddleware::new(Arc::clone(&backend) as Arc<dyn Backend>).with_host_exec(backend);
+    let execute = middleware
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name() == "execute")
+        .expect("execute tool");
+    let output = execute
+        .call(serde_json::json!({
+            "argv": ["printf", "ok"],
+            "timeout_ms": 2_000,
+            "shell": false
+        }))
+        .await
+        .expect("execute");
+    assert_eq!(output["execution_location"], serde_json::json!("host_exec"));
+    assert_eq!(output["stdout"], serde_json::json!("ok"));
 }
 
 #[tokio::test]
