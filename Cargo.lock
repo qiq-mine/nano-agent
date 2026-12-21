@@ -830,6 +830,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-checkpoint",
+ "nano-checkpoint-sqlite",
  "nano-engine",
  "nano-graph",
  "nano-prebuilt",
