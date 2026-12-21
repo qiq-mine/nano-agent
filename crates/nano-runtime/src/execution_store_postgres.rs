@@ -13,6 +13,7 @@ use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
 use crate::execution_store::{ExecutionStore, consume_locked};
 use crate::grant::Grant;
+use crate::intake::EvalCaseResult;
 use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
@@ -88,6 +89,20 @@ CREATE TABLE IF NOT EXISTS nano_agent_trace_events (
 );
 CREATE INDEX IF NOT EXISTS nano_agent_trace_events_session
     ON nano_agent_trace_events (session_id, ts_ms);
+
+CREATE TABLE IF NOT EXISTS nano_agent_eval_results (
+    run_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (session_id, run_id, case_id)
+);
+CREATE INDEX IF NOT EXISTS nano_agent_eval_results_session
+    ON nano_agent_eval_results (session_id, ordinal);
+CREATE INDEX IF NOT EXISTS nano_agent_eval_results_turn
+    ON nano_agent_eval_results (session_id, turn_id);
 
 CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
@@ -678,6 +693,54 @@ impl ExecutionStore for PostgresExecutionStore {
             .query(
                 "SELECT payload FROM nano_agent_trace_events
                  WHERE session_id = $1 ORDER BY ts_ms ASC, event_id ASC",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {
+        let payload = serde_json::to_string(&result)?;
+        let client = self.client.lock().await;
+        let ordinal: i64 = client
+            .query_one(
+                "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM nano_agent_eval_results",
+                &[],
+            )
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        client
+            .execute(
+                "INSERT INTO nano_agent_eval_results
+                    (run_id, case_id, session_id, turn_id, ordinal, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &result.run_id,
+                    &result.case_id,
+                    &result.session_id,
+                    &result.turn_id,
+                    &ordinal,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(result)
+    }
+
+    async fn list_eval_results(&self, session_id: &str) -> Result<Vec<EvalCaseResult>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_eval_results
+                 WHERE session_id = $1 ORDER BY ordinal ASC",
                 &[&session_id],
             )
             .await

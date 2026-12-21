@@ -20,11 +20,14 @@ use crate::definition::{
     DefinitionMigration, RecordedDefinition, check_restore_compatibility, session_mismatch,
 };
 use crate::execution_batch::ExecutionBatch;
+use crate::intake::{
+    EvalCaseResult, EvalRunResult, assemble_eval_run, group_eval_runs, run_eval_suite,
+};
 use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
 use crate::provenance::ContentSource;
 use crate::session_stream::{EnvelopeStream, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
-use crate::trace::{TraceEvent, TraceTreeNode, build_trace_tree};
+use crate::trace::{TraceEvent, TraceEventKind, TraceStatus, TraceTreeNode, build_trace_tree};
 
 /// Creates and opens sessions for a compiled [`DeepAgent`].
 #[derive(Clone)]
@@ -667,6 +670,150 @@ impl Session {
         Ok(build_trace_tree(
             self.trace_for_submission(submission_id).await?,
         ))
+    }
+
+    /// Runs the 20-case intake eval on this session and persists each case.
+    ///
+    /// Every case row is bound to this session id, a real `submission_id`
+    /// (turn id), the caller-provided `run_id`, and a runtime
+    /// `TraceEvent(kind = eval)` event id. When the session has not started a
+    /// turn yet, a bound eval submission id is created so the linkage is still
+    /// a real session binding rather than an unbound synthetic label.
+    ///
+    /// Eval rows are stored in the execution store and can be queried by
+    /// session, turn, or run id. Re-running an existing `run_id` is rejected
+    /// before any trace or eval rows are written.
+    pub async fn run_intake_eval(
+        &self,
+        run_id: &str,
+        enable_rewrite: bool,
+    ) -> Result<EvalRunResult> {
+        if run_id.trim().is_empty() {
+            return Err(nano_types::GraphError::Internal(
+                "eval run_id must not be empty".into(),
+            ));
+        }
+        if !self
+            .agent
+            .execution_store()
+            .list_eval_results_for_run(&self.id, run_id)
+            .await?
+            .is_empty()
+        {
+            return Err(nano_types::GraphError::Internal(format!(
+                "eval run `{run_id}` already exists for session `{}`",
+                self.id
+            )));
+        }
+        let existing_submission = self
+            .binding()
+            .await?
+            .and_then(|binding| binding.submission_id)
+            .filter(|submission_id| !submission_id.is_empty());
+        let submission_id = match existing_submission {
+            Some(submission_id) => submission_id,
+            None => {
+                let generated = format!(
+                    "sub-{}",
+                    crate::canonical::sha256_hex(
+                        format!(
+                            "eval:{}:{run_id}:{}",
+                            self.id,
+                            crate::backend::now_ms_public()
+                        )
+                        .as_bytes()
+                    )
+                );
+                self.write_binding(Some(generated.clone())).await?;
+                generated
+            }
+        };
+        let parent_event_id = self
+            .agent
+            .execution_store()
+            .list_trace_for_submission(&self.id, &submission_id)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|event| event.kind != TraceEventKind::Eval)
+            .map(|event| event.event_id);
+        let turn_id = submission_id.clone();
+        let mut run = run_eval_suite(&self.id, run_id, enable_rewrite);
+        let now_ms = self.agent.clock().now_ms();
+        for (index, row) in run.rows.iter_mut().enumerate() {
+            row.turn_id = turn_id.clone();
+            let mut event = TraceEvent::started(
+                TraceEventKind::Eval,
+                row.case_id.clone(),
+                self.id.clone(),
+                now_ms.saturating_add(index as u64),
+            );
+            event.status = if row.passed {
+                TraceStatus::Succeeded
+            } else {
+                TraceStatus::Failed
+            };
+            event.submission_id = Some(submission_id.clone());
+            event.parent_event_id = parent_event_id.clone();
+            event.attributes = json!({
+                "run_id": row.run_id,
+                "case_id": row.case_id,
+                "turn_id": row.turn_id,
+                "session_id": self.id,
+                "expected": row.expected,
+                "actual": row.actual,
+                "passed": row.passed,
+            });
+            let stored = self.agent.execution_store().append_trace(event).await?;
+            row.runtime_event_ids = vec![stored.event_id];
+            self.agent
+                .execution_store()
+                .append_eval_result(row.clone())
+                .await?;
+        }
+        Ok(run)
+    }
+
+    /// Returns all stored eval case results for this session.
+    pub async fn eval_results(&self) -> Result<Vec<EvalCaseResult>> {
+        self.agent
+            .execution_store()
+            .list_eval_results(&self.id)
+            .await
+    }
+
+    /// Returns stored eval case results for one real turn / submission id.
+    pub async fn eval_results_for_turn(&self, turn_id: &str) -> Result<Vec<EvalCaseResult>> {
+        self.agent
+            .execution_store()
+            .list_eval_results_for_turn(&self.id, turn_id)
+            .await
+    }
+
+    /// Returns stored eval results for this session grouped by run id.
+    pub async fn eval_runs(&self) -> Result<Vec<EvalRunResult>> {
+        let rows = self.eval_results().await?;
+        Ok(group_eval_runs(&self.id, rows))
+    }
+
+    /// Returns stored eval runs for one real turn / submission id.
+    pub async fn eval_runs_for_turn(&self, turn_id: &str) -> Result<Vec<EvalRunResult>> {
+        let rows = self.eval_results_for_turn(turn_id).await?;
+        Ok(group_eval_runs(&self.id, rows))
+    }
+
+    /// Returns one stored eval run for this session, if present.
+    pub async fn eval_run(&self, run_id: &str) -> Result<Option<EvalRunResult>> {
+        let rows = self
+            .agent
+            .execution_store()
+            .list_eval_results_for_run(&self.id, run_id)
+            .await?;
+        if rows.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(assemble_eval_run(&self.id, run_id, rows)))
+        }
     }
 
     /// Exports the audit ledger when export is enabled.

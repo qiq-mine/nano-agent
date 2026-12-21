@@ -436,6 +436,18 @@ impl ExecutionStore for FailStartStore {
     ) -> nano_types::Result<Vec<nano_runtime::TraceEvent>> {
         self.inner.list_trace(session_id).await
     }
+    async fn append_eval_result(
+        &self,
+        result: nano_runtime::EvalCaseResult,
+    ) -> nano_types::Result<nano_runtime::EvalCaseResult> {
+        self.inner.append_eval_result(result).await
+    }
+    async fn list_eval_results(
+        &self,
+        session_id: &str,
+    ) -> nano_types::Result<Vec<nano_runtime::EvalCaseResult>> {
+        self.inner.list_eval_results(session_id).await
+    }
     async fn insert_execution(&self, record: ToolExecution) -> nano_types::Result<()> {
         self.inner.insert_execution(record).await
     }

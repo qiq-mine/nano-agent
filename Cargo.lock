@@ -848,6 +848,7 @@ dependencies = [
  "nano-stream",
  "nano-types",
  "regex",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

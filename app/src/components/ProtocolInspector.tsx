@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react';
 import { Button } from '@heroui/react';
 import {
+  Activity,
   Check,
   CheckCircle2,
   ClipboardCopy,
   FileJson2,
   History,
   ListChecks,
+  Play,
   PlusCircle,
+  RefreshCw,
   Terminal,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import { EVAL_CASES, type EvalCase, type Verdict } from '../intake/cases';
@@ -18,6 +22,15 @@ import {
   type BenchmarkSummary,
   type IntakeSession,
 } from '../intake/engine';
+import {
+  defaultRuntimeSessionId,
+  defaultServiceBaseUrl,
+  flattenTraceTree,
+  loadRuntimeEvidence,
+  triggerRuntimeEval,
+  type EvidenceLoadResult,
+  type RuntimeTraceEvent,
+} from '../intake/evidence';
 
 interface ProtocolInspectorProps {
   session: IntakeSession | null;
@@ -26,7 +39,7 @@ interface ProtocolInspectorProps {
   onJumpToCase: (evalCase: EvalCase) => void;
 }
 
-type InspectorTab = 'wire' | 'audit' | 'benchmark' | 'export';
+type InspectorTab = 'wire' | 'audit' | 'trace' | 'eval' | 'benchmark' | 'export';
 
 export function ProtocolInspector({
   session,
@@ -42,6 +55,71 @@ export function ProtocolInspector({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [exportVerdict, setExportVerdict] = useState<Verdict>('missing_info');
   const [exportNote, setExportNote] = useState<string>('');
+  const [serviceUrl, setServiceUrl] = useState<string>(
+    () => defaultServiceBaseUrl() || 'http://127.0.0.1:8787',
+  );
+  const [runtimeSessionId, setRuntimeSessionId] = useState<string>(() =>
+    defaultRuntimeSessionId(),
+  );
+  const [evidenceState, setEvidenceState] = useState<EvidenceLoadResult>(() => ({
+    mode: 'demo',
+    baseUrl: defaultServiceBaseUrl() || 'http://127.0.0.1:8787',
+    sessionId: defaultRuntimeSessionId(),
+    reason: '初始为 DEMO 浏览器本地模拟；连接真实 service API 后切换为 runtime 数据',
+  }));
+  const [loadingEvidence, setLoadingEvidence] = useState<boolean>(false);
+  const [selectedTraceEventId, setSelectedTraceEventId] = useState<string | null>(null);
+  const [evalRunId, setEvalRunId] = useState<string>(() => `eval-${Date.now()}`);
+  const [runtimeEvalRewrite, setRuntimeEvalRewrite] = useState<boolean>(true);
+  const [runtimeEvalBusy, setRuntimeEvalBusy] = useState<boolean>(false);
+  const [runtimeEvalError, setRuntimeEvalError] = useState<string | null>(null);
+
+  const liveState = evidenceState.mode === 'live' ? evidenceState : null;
+  const evidence = liveState?.evidence ?? null;
+  const flatTrace = useMemo(
+    () => (evidence ? flattenTraceTree(evidence.trace.tree) : []),
+    [evidence],
+  );
+  const runtimeEvalRows = evidence
+    ? evidence.evalRuns.reduce((total, run) => total + run.rows.length, 0)
+    : 0;
+
+  const handleLoadEvidence = async () => {
+    setLoadingEvidence(true);
+    setRuntimeEvalError(null);
+    const result = await loadRuntimeEvidence(serviceUrl, runtimeSessionId);
+    setEvidenceState(result);
+    setSelectedTraceEventId(null);
+    setLoadingEvidence(false);
+  };
+
+  const handleTriggerRuntimeEval = async () => {
+    if (evidenceState.mode !== 'live') {
+      setRuntimeEvalError('请先读取真实 runtime session 数据，再触发 runtime eval');
+      return;
+    }
+    setRuntimeEvalBusy(true);
+    setRuntimeEvalError(null);
+    try {
+      await triggerRuntimeEval(
+        serviceUrl,
+        runtimeSessionId,
+        evalRunId,
+        runtimeEvalRewrite,
+      );
+      const result = await loadRuntimeEvidence(serviceUrl, runtimeSessionId);
+      if (result.mode === 'live') {
+        setEvidenceState(result);
+        setEvalRunId(`eval-${Date.now()}`);
+      } else {
+        setRuntimeEvalError(result.reason);
+      }
+    } catch (error) {
+      setRuntimeEvalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRuntimeEvalBusy(false);
+    }
+  };
 
   const handleRunBenchmark = (mode: 'rule' | 'stub') => {
     setBenchmarkMode(mode);
@@ -103,7 +181,19 @@ export function ProtocolInspector({
       id: 'audit',
       label: '审计时间线',
       icon: History,
-      count: session?.audit.length ?? 0,
+      count: liveState ? evidence?.audit.length ?? 0 : session?.audit.length ?? 0,
+    },
+    {
+      id: 'trace',
+      label: 'Trace',
+      icon: Activity,
+      count: liveState ? evidence?.trace.events.length ?? 0 : undefined,
+    },
+    {
+      id: 'eval',
+      label: 'Runtime Eval',
+      icon: Play,
+      count: liveState ? runtimeEvalRows : undefined,
     },
     {
       id: 'benchmark',
@@ -126,8 +216,8 @@ export function ProtocolInspector({
           <h2 className="display-md mt-1">协议透视、审计留痕与 20 题回归验证</h2>
         </div>
         <p className="max-w-md text-[14px] text-[#6c6a64]">
-          直接查看每条 A2UI v1.0 出站信封、带 principal 的审计记录，一键跑完 Issue #34
-          起步集，或把误拦样本沉淀成新题。
+          连接真实 runtime service API 逐步读取 session 的 audit / trace / eval；未连接时保留本地
+          demo 并明确标注 DEMO，不伪装成真实 runtime 数据。
         </p>
       </div>
 
@@ -164,11 +254,73 @@ export function ProtocolInspector({
           </div>
 
           <div className="flex items-center gap-2 font-mono-code text-[12px] text-[#a09d96]">
-            <span className="h-2 w-2 rounded-full bg-[#5db8a6]" />
+            <span
+              className={`h-2 w-2 rounded-full ${
+                liveState ? 'bg-[#5db872]' : 'bg-[#cc785c]'
+              }`}
+            />
             <span>
-              {session ? `thread=${session.threadId}` : 'idle · 等待运行'}
+              {liveState
+                ? `LIVE runtime · session=${liveState.sessionId}`
+                : session
+                  ? `DEMO · thread=${session.threadId}（本地模拟）`
+                  : 'DEMO · idle'}
             </span>
           </div>
+        </div>
+
+        {/* Runtime evidence connection bar */}
+        <div className="space-y-3 border-b border-white/10 bg-[#1f1e1b]/70 px-6 py-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex min-w-[220px] flex-1 flex-col gap-1">
+              <span className="font-mono-code text-[11px] uppercase tracking-[1.2px] text-[#a09d96]">
+                Service API base URL
+              </span>
+              <input
+                value={serviceUrl}
+                onChange={(event) => setServiceUrl(event.target.value)}
+                placeholder="http://127.0.0.1:8787"
+                className="h-9 w-full rounded-lg border border-white/15 bg-[#1f1e1b] px-3 font-mono-code text-[12px] text-[#faf9f5] placeholder:text-[#6c6a64] focus:border-[#cc785c] focus:outline-none"
+              />
+            </label>
+            <label className="flex min-w-[200px] flex-1 flex-col gap-1">
+              <span className="font-mono-code text-[11px] uppercase tracking-[1.2px] text-[#a09d96]">
+                Runtime session ID
+              </span>
+              <input
+                value={runtimeSessionId}
+                onChange={(event) => setRuntimeSessionId(event.target.value)}
+                placeholder="real-runtime-session-id"
+                className="h-9 w-full rounded-lg border border-white/15 bg-[#1f1e1b] px-3 font-mono-code text-[12px] text-[#faf9f5] placeholder:text-[#6c6a64] focus:border-[#cc785c] focus:outline-none"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleLoadEvidence}
+              disabled={loadingEvidence}
+              className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg bg-[#cc785c] px-4 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {liveState ? <RefreshCw size={14} /> : <Terminal size={14} />}
+              {loadingEvidence ? '读取中…' : '读取真实 Audit / Trace / Eval'}
+            </button>
+          </div>
+          {liveState ? (
+            <p className="font-mono-code text-[12px] text-[#5db8a6]">
+              LIVE · 已从 {liveState.baseUrl} 读取 session={liveState.sessionId} 的真实 runtime 数据
+              （audit {evidence?.audit.length ?? 0} 条 · trace {evidence?.trace.events.length ?? 0} 条 ·
+              eval {runtimeEvalRows} 行）。
+            </p>
+          ) : (
+            <p className="flex items-start gap-2 font-mono-code text-[12px] text-[#f6bfa9]">
+              <WifiOff size={14} className="mt-0.5 shrink-0" />
+              <span>
+                DEMO 模式：当前显示浏览器本地模拟数据，不是真实 runtime 数据。
+                {evidenceState.mode === 'demo' && evidenceState.reason
+                  ? ` ${evidenceState.reason}`
+                  : ''}
+              </span>
+            </p>
+          )}
         </div>
 
         {/* Panel body */}
@@ -177,7 +329,7 @@ export function ProtocolInspector({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono-code text-[13px] text-[#a09d96]">
-                  StreamMode::A2ui 信封与当前挂起的 Interrupt / response_schema
+                  DEMO 本地模拟 · StreamMode::A2ui 信封与当前挂起的 Interrupt / response_schema
                 </span>
                 {wirePayload ? (
                   <Button
@@ -203,21 +355,76 @@ export function ProtocolInspector({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono-code text-[13px] text-[#a09d96]">
-                  每步判定、回填与改写决策均带 principal + ISO 8601 UTC 时间戳
+                  {liveState
+                    ? `LIVE runtime audit · session=${liveState.sessionId}`
+                    : 'DEMO 本地模拟审计（非真实 runtime 数据）· principal + ISO 8601 UTC 时间戳'}
                 </span>
-                {session && session.audit.length > 0 ? (
+                {liveState && evidence && evidence.audit.length > 0 ? (
+                  <Button
+                    size="sm"
+                    onPress={() => copyText('audit', JSON.stringify(evidence.audit, null, 2))}
+                    className="h-8 rounded-lg bg-[#252320] px-3 text-[12px] font-medium text-[#faf9f5]"
+                  >
+                    {copiedKey === 'audit' ? <Check size={13} /> : <ClipboardCopy size={13} />}
+                    {copiedKey === 'audit' ? '已复制' : '导出真实审计 JSON'}
+                  </Button>
+                ) : !liveState && session && session.audit.length > 0 ? (
                   <Button
                     size="sm"
                     onPress={() => copyText('audit', JSON.stringify(session.audit, null, 2))}
                     className="h-8 rounded-lg bg-[#252320] px-3 text-[12px] font-medium text-[#faf9f5]"
                   >
                     {copiedKey === 'audit' ? <Check size={13} /> : <ClipboardCopy size={13} />}
-                    {copiedKey === 'audit' ? '已复制' : '导出审计 JSON'}
+                    {copiedKey === 'audit' ? '已复制' : '导出 demo 审计 JSON'}
                   </Button>
                 ) : null}
               </div>
 
-              {session && session.audit.length > 0 ? (
+              {liveState ? (
+                evidence && evidence.audit.length > 0 ? (
+                  <div className="space-y-3">
+                    {evidence.audit.map((event) => (
+                      <div key={event.event_id} className="dark-chrome-code flex flex-col gap-2 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono-code text-[12px]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-[#252320] px-2 py-0.5 text-[#5db8a6]">
+                              {event.kind}
+                            </span>
+                            <span className="rounded bg-[#cc785c]/20 px-2 py-0.5 text-[#f6bfa9]">
+                              {event.decision ?? event.decision_origin ?? 'event'}
+                            </span>
+                            <span className="text-[#faf9f5]">
+                              actor={event.actor?.id ?? 'unknown'}
+                            </span>
+                            <span className="text-[#8e8b82]">session={event.session_id}</span>
+                            {event.submission_id ? (
+                              <span className="text-[#8e8b82]">turn={event.submission_id}</span>
+                            ) : null}
+                            {event.tool_name ? (
+                              <span className="text-[#8e8b82]">tool={event.tool_name}</span>
+                            ) : null}
+                          </div>
+                          <span className="text-[#8e8b82]">
+                            {formatTimestamp(event.ts_ms)}
+                          </span>
+                        </div>
+                        <p className="text-[14px] text-[#faf9f5]">
+                          {event.decision_origin ?? 'runtime'}
+                          {event.error_code ? ` · error=${event.error_code}` : ''}
+                          {event.execution_state ? ` · state=${event.execution_state}` : ''}
+                        </p>
+                        <pre className="overflow-x-auto rounded bg-[#181715] px-3 py-2 font-mono-code text-[12px] text-[#a09d96]">
+                          {JSON.stringify(event, null, 2)}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="dark-chrome-code p-5 font-mono-code text-[13px] text-[#a09d96]">
+                    // 已连接真实 runtime，但当前 session 暂无 audit 事件。
+                  </div>
+                )
+              ) : session && session.audit.length > 0 ? (
                 <div className="space-y-3">
                   {session.audit.map((entry) => (
                     <div
@@ -230,7 +437,7 @@ export function ProtocolInspector({
                             {entry.stage}
                           </span>
                           <span className="rounded bg-[#cc785c]/20 px-2 py-0.5 text-[#f6bfa9]">
-                            {entry.verdict}
+                            DEMO
                           </span>
                           <span className="text-[#faf9f5]">principal={entry.principal}</span>
                           <span className="text-[#8e8b82]">
@@ -250,7 +457,232 @@ export function ProtocolInspector({
                 </div>
               ) : (
                 <div className="dark-chrome-code p-5 font-mono-code text-[13px] text-[#a09d96]">
-                  // 暂无审计记录，请先在上方运行一次 Eval 或提交 A2UI 动作。
+                  // DEMO 模式暂无审计记录；连接真实 service API 后可读取 runtime audit ledger。
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {tab === 'trace' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono-code text-[13px] text-[#a09d96]">
+                  {liveState
+                    ? `LIVE runtime trace tree · submission / eval 逐步关联 · session=${liveState.sessionId}`
+                    : 'DEMO 模式：不展示伪造的 runtime trace'}
+                </span>
+                {liveState && evidence && evidence.trace.events.length > 0 ? (
+                  <Button
+                    size="sm"
+                    onPress={() => copyText('trace', JSON.stringify(evidence.trace, null, 2))}
+                    className="h-8 rounded-lg bg-[#252320] px-3 text-[12px] font-medium text-[#faf9f5]"
+                  >
+                    {copiedKey === 'trace' ? <Check size={13} /> : <ClipboardCopy size={13} />}
+                    {copiedKey === 'trace' ? '已复制' : '导出 trace JSON'}
+                  </Button>
+                ) : null}
+              </div>
+              {liveState ? (
+                flatTrace.length > 0 ? (
+                  <div className="space-y-3">
+                    {flatTrace.map((node) => {
+                      const event = node.event;
+                      const selected = selectedTraceEventId === event.event_id;
+                      return (
+                        <div
+                          key={event.event_id}
+                          style={{ marginLeft: `${Math.min(node.depth, 6) * 20}px` }}
+                          className={`dark-chrome-code flex flex-col gap-2 p-4 ${
+                            selected ? 'ring-1 ring-[#cc785c]' : ''
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono-code text-[12px]">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded bg-[#252320] px-2 py-0.5 text-[#5db8a6]">
+                                {event.kind}
+                              </span>
+                              <span className="rounded bg-[#cc785c]/20 px-2 py-0.5 text-[#f6bfa9]">
+                                {event.status}
+                              </span>
+                              <span className="text-[#faf9f5]">{event.name}</span>
+                              <span className="text-[#8e8b82]">{event.event_id}</span>
+                            </div>
+                            <span className="text-[#8e8b82]">
+                              {formatTimestamp(event.ts_ms)}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-[11px] text-[#a09d96]">
+                            {event.submission_id ? (
+                              <span>turn={event.submission_id}</span>
+                            ) : null}
+                            {event.parent_event_id ? (
+                              <span>parent={event.parent_event_id}</span>
+                            ) : null}
+                            <span>{formatTraceUsage(event)}</span>
+                            {event.duration_ms !== undefined ? (
+                              <span>duration_ms={event.duration_ms}</span>
+                            ) : null}
+                            {event.retry_count ? (
+                              <span>retries={event.retry_count}</span>
+                            ) : null}
+                          </div>
+                          <pre className="max-h-[220px] overflow-auto rounded bg-[#181715] px-3 py-2 font-mono-code text-[12px] text-[#a09d96]">
+                            {JSON.stringify(event, null, 2)}
+                          </pre>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="dark-chrome-code p-5 font-mono-code text-[13px] text-[#a09d96]">
+                    // 已连接真实 runtime，但当前 session 暂无 trace 事件。
+                  </div>
+                )
+              ) : (
+                <div className="dark-chrome-code p-5 font-mono-code text-[13px] leading-relaxed text-[#a09d96]">
+                  // DEMO 回退：未连接真实 service API，因此这里不生成也不展示伪造的 trace。
+                  <br />
+                  // 输入 service URL 与真实 session ID 后点击“读取真实 Audit / Trace / Eval”，
+                  // 将从 GET /sessions/:id/trace 读取 runtime trace tree 并与 eval 行关联。
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {tab === 'eval' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono-code text-[13px] text-[#a09d96]">
+                  {liveState
+                    ? `LIVE runtime eval · session=${liveState.sessionId} · 每行关联 turn_id / runtime_event_ids`
+                    : 'DEMO 模式：未读取真实 runtime eval 结果'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-3 rounded-lg bg-[#252320]/60 p-4">
+                <label className="flex min-w-[180px] flex-1 flex-col gap-1">
+                  <span className="font-mono-code text-[11px] uppercase tracking-[1.2px] text-[#a09d96]">
+                    Eval run ID
+                  </span>
+                  <input
+                    value={evalRunId}
+                    onChange={(event) => setEvalRunId(event.target.value)}
+                    className="h-9 w-full rounded-lg border border-white/15 bg-[#1f1e1b] px-3 font-mono-code text-[12px] text-[#faf9f5] focus:border-[#cc785c] focus:outline-none"
+                  />
+                </label>
+                <label className="flex items-center gap-2 pb-2 font-mono-code text-[12px] text-[#a09d96]">
+                  <input
+                    type="checkbox"
+                    checked={runtimeEvalRewrite}
+                    onChange={(event) => setRuntimeEvalRewrite(event.target.checked)}
+                  />
+                  enable_rewrite
+                </label>
+                <button
+                  type="button"
+                  onClick={handleTriggerRuntimeEval}
+                  disabled={!liveState || runtimeEvalBusy}
+                  className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg bg-[#cc785c] px-4 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Play size={14} />
+                  {runtimeEvalBusy ? '运行中…' : '运行 20 题真实 Eval'}
+                </button>
+              </div>
+              {runtimeEvalError ? (
+                <p className="font-mono-code text-[12px] text-[#f6bfa9]">
+                  Runtime eval error: {runtimeEvalError}
+                </p>
+              ) : null}
+
+              {liveState ? (
+                evidence && evidence.evalRuns.length > 0 ? (
+                  <div className="space-y-4">
+                    {evidence.evalRuns.map((run) => (
+                      <div key={run.run_id} className="dark-chrome-code p-4">
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 font-mono-code text-[12px]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-[#252320] px-2 py-0.5 text-[#5db8a6]">
+                              run={run.run_id}
+                            </span>
+                            <span className="text-[#8e8b82]">session={run.session_id}</span>
+                            <span className="text-[#faf9f5]">
+                              passed {run.passed} / {run.rows.length}
+                            </span>
+                          </div>
+                          <span className="text-[#8e8b82]">
+                            turn={run.rows[0]?.turn_id ?? '—'}
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full border-collapse text-left font-mono-code text-[12px]">
+                            <thead>
+                              <tr className="border-b border-white/10 text-[#a09d96]">
+                                <th className="px-3 py-2 font-medium">用例 ID</th>
+                                <th className="px-3 py-2 font-medium">期望</th>
+                                <th className="px-3 py-2 font-medium">实际</th>
+                                <th className="px-3 py-2 font-medium">结果</th>
+                                <th className="px-3 py-2 font-medium">turn_id</th>
+                                <th className="px-3 py-2 font-medium">runtime_event_ids</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {run.rows.map((row) => (
+                                <tr
+                                  key={row.case_id}
+                                  className="border-b border-white/5 text-[#faf9f5] last:border-b-0"
+                                >
+                                  <td className="px-3 py-2">{row.case_id}</td>
+                                  <td className="px-3 py-2 text-[#a09d96]">{row.expected}</td>
+                                  <td className="px-3 py-2 text-[#5db8a6]">{row.actual}</td>
+                                  <td className="px-3 py-2">
+                                    {row.passed ? (
+                                      <span className="inline-flex items-center gap-1 text-[#5db872]">
+                                        <CheckCircle2 size={13} /> PASS
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 text-[#c64545]">
+                                        <XCircle size={13} /> FAIL
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2 text-[#8e8b82]">{row.turn_id}</td>
+                                  <td className="px-3 py-2">
+                                    <div className="flex flex-wrap gap-1">
+                                      {row.runtime_event_ids.map((eventId) => (
+                                        <button
+                                          key={eventId}
+                                          type="button"
+                                          onClick={() => {
+                                            setSelectedTraceEventId(eventId);
+                                            setTab('trace');
+                                          }}
+                                          className="cursor-pointer rounded bg-[#252320] px-2 py-0.5 text-[11px] text-[#f6bfa9] hover:text-white"
+                                        >
+                                          {eventId}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="dark-chrome-code p-5 font-mono-code text-[13px] text-[#a09d96]">
+                    // 已连接真实 runtime，但该 session 尚无 eval run；可点击上方按钮运行 20 题 eval。
+                  </div>
+                )
+              ) : (
+                <div className="dark-chrome-code p-5 font-mono-code text-[13px] leading-relaxed text-[#a09d96]">
+                  // DEMO 回退：这里不展示伪造的 runtime eval；本地 20 题规则回归见“20 题回归”标签，
+                  // 该结果明确标注为 DEMO，不代表真实 runtime eval 事件。
+                  <br />
+                  // 连接真实 service API 后，GET /sessions/:id/eval 会返回关联 turn_id 与
+                  // runtime_event_ids 的 20 题结果。
                 </div>
               )}
             </div>
@@ -258,6 +690,9 @@ export function ProtocolInspector({
 
           {tab === 'benchmark' ? (
             <div className="space-y-5">
+              <p className="font-mono-code text-[12px] text-[#f6bfa9]">
+                DEMO · 本地规则 / 基准桩回归（非真实 runtime eval 事件）
+              </p>
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="rounded-lg bg-[#252320] px-4 py-2.5">
@@ -441,4 +876,15 @@ export function ProtocolInspector({
       </div>
     </section>
   );
+}
+
+function formatTimestamp(tsMs: number): string {
+  if (!Number.isFinite(tsMs)) return String(tsMs);
+  return new Date(tsMs).toISOString();
+}
+
+function formatTraceUsage(event: RuntimeTraceEvent): string {
+  const usage = event.usage;
+  if (!usage || usage.state === 'unknown') return 'usage=unknown';
+  return `usage=${usage.prompt_tokens ?? 0}/${usage.completion_tokens ?? 0}/${usage.total_tokens ?? 0}`;
 }

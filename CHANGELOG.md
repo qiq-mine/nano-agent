@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 0.2.0：Eval 关联真实 runtime 事件。`Session::run_intake_eval` 把 20 题结果绑定真实 session / turn (`submission_id`) / run 与 `TraceEvent(kind = eval)` 事件 id，结果持久化到 execution store 并支持按 session / turn / run 查询；`nano-runtime::EvidenceApi` 提供 audit / trace / eval 查询与触发接口，Protocol Inspector 连接真实 service API 展示 trace/eval 关联，无 API 时明确标注 demo 回退。
 - 0.2.0：产品命名对齐 nano-agent。门面 crate 由 `nano-harness` 改为 `nano-agent`；`Cargo.toml` 的 `repository` 改为 `https://github.com/qiq-mine/nano-agent`；checkpoint 与 execution store 表前缀由 `nano_harness_*` 改为 `nano_agent_*`；测试环境变量由 `NANO_HARNESS_*` 改为 `NANO_AGENT_*`。公开错误类型仍为 `GraphError` / `ErrorCode`，经门面 `nano_agent::types` 导出。GitHub 仓库名保持 `qiq-mine/nano-agent`。
 - 0.2.0：Policy v2。未配置 policy 时按工具 effect 做 allow/ask/deny；未声明 effects 默认 ask，unattended 下 deny。Hard floor 不能被 allowlist 或 bypass 绕过。参数按 RFC 8785 规范化并计算 `args_hash`。
 - 0.2.0：跨重启 Grant 与一次性审批。Grant 绑定 session、工具、`args_hash` 与/或范围，可撤销、会过期，不能只按工具名放行，也不能绕过 deny 或 hard floor。审批必须带回 `approval_id`、`nonce`、`args_hash`，并以 CAS 一次性消费；`edit` 后重跑 policy。
