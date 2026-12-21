@@ -79,6 +79,8 @@ pub struct DeepAgentBuilder {
     definition_id: String,
     definition_version: String,
     model_identity: Option<AgentDefinitionModel>,
+    manifest_hash: Option<String>,
+    tool_allowlist: Option<Vec<String>>,
     trace_parent_event_id: Option<String>,
 }
 
@@ -114,6 +116,8 @@ impl DeepAgentBuilder {
             definition_id: DEFAULT_DEFINITION_ID.into(),
             definition_version: DEFAULT_DEFINITION_VERSION.into(),
             model_identity: None,
+            manifest_hash: None,
+            tool_allowlist: None,
             trace_parent_event_id: None,
         }
     }
@@ -142,10 +146,39 @@ impl DeepAgentBuilder {
         self
     }
 
+    /// Binds a specialist manifest hash into the compiled definition.
+    pub fn manifest_hash(mut self, manifest_hash: impl Into<String>) -> Self {
+        self.manifest_hash = Some(manifest_hash.into());
+        self
+    }
+
     /// Attaches a parent trace event for events recorded by this runtime.
     pub fn trace_parent_event_id(mut self, event_id: impl Into<String>) -> Self {
         self.trace_parent_event_id = Some(event_id.into());
         self
+    }
+
+    pub(crate) fn set_tool_allowlist(mut self, tools: Vec<String>) -> Self {
+        self.tool_allowlist = Some(tools);
+        self
+    }
+
+    pub(crate) fn set_attendance(mut self, attendance: Attendance) -> Self {
+        self.attendance = attendance;
+        self
+    }
+
+    pub(crate) fn current_model_identity(&self) -> AgentDefinitionModel {
+        AgentDefinitionModel::from_chat_model(self.model.as_ref())
+    }
+
+    pub(crate) fn registered_tool_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        names.extend(self.tools.names().map(ToOwned::to_owned));
+        for tool in self.stack.tools() {
+            names.insert(tool.name().to_owned());
+        }
+        names.into_iter().collect()
     }
 
     /// Adds caller tools.
@@ -375,6 +408,15 @@ impl DeepAgentBuilder {
         for tool in self.stack.tools() {
             registry.insert(tool);
         }
+        if let Some(allowlist) = &self.tool_allowlist {
+            let mut filtered = ToolRegistry::new();
+            for name in allowlist {
+                if let Some(tool) = registry.get(name) {
+                    filtered.insert(Arc::clone(tool));
+                }
+            }
+            registry = filtered;
+        }
 
         let mut descriptors = BTreeMap::new();
         let names: Vec<String> = registry.names().map(ToOwned::to_owned).collect();
@@ -395,16 +437,19 @@ impl DeepAgentBuilder {
             .model_identity
             .clone()
             .unwrap_or_else(|| AgentDefinitionModel::from_chat_model(self.model.as_ref()));
-        let definition = AgentDefinition::compile(crate::definition::AgentDefinitionInput {
-            definition_id: self.definition_id.clone(),
-            definition_version: self.definition_version.clone(),
-            instructions: self.system_prompt.clone().unwrap_or_default(),
-            model: model_identity,
-            tools: descriptors.values().cloned().collect(),
-            policy_hash: policy_hash(&policy)?,
-            middleware: middleware_names,
-            runtime_profile_hash: runtime_profile_hash.clone(),
-        })?;
+        let definition = AgentDefinition::compile_with_manifest(
+            crate::definition::AgentDefinitionInput {
+                definition_id: self.definition_id.clone(),
+                definition_version: self.definition_version.clone(),
+                instructions: self.system_prompt.clone().unwrap_or_default(),
+                model: model_identity,
+                tools: descriptors.values().cloned().collect(),
+                policy_hash: policy_hash(&policy)?,
+                middleware: middleware_names,
+                runtime_profile_hash: runtime_profile_hash.clone(),
+            },
+            self.manifest_hash.clone(),
+        )?;
         let definition_hash = definition.definition_hash.clone();
         let audit_identity = AuditIdentity {
             actor: self.principal.clone(),
