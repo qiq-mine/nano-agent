@@ -118,7 +118,7 @@ GitHub 仓库名保持 `qiq-mine/nano-agent`。
 - `nano_agent::checkpoint::MemorySaver`：进程内检查点
 - `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
 - `nano_agent::prebuilt`：消息、工具节点、模型循环、`AgentTool`
-- `nano_agent::runtime`：Policy v2、Session、HostExec、RuntimeProfile、journal、audit、intake eval、持久化子 Agent session 与 creation grant、不可变 Specialist manifest 与 eval 报告
+- `nano_agent::runtime`：Policy v2、Session、HostExec、RuntimeProfile、journal、audit、intake eval、持久化子 Agent session 与 creation grant、不可变 Specialist manifest 与 eval 报告、Skills manifest/registry/installer 治理
 - `nano_agent::mcp`：MCP stdio/HTTP 客户端与 `McpToolset`；经 `nano_agent::runtime::McpMiddleware` 受管接入（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.1）
 - `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
 - `nano_agent::provider`：Provider 与凭据抽象、Anthropic/Gemini/local/OpenAI-compatible 适配、重试与脱敏诊断（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.2）
@@ -161,7 +161,7 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-store-sqlite` | SQLite 跨会话存储 |
 | `nano-cache` | 节点结果缓存 |
 | `nano-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
-| `nano-runtime` | 治理运行时：middleware、Policy v2、HostExec、journal、audit、Session、持久化子 Agent session、Specialist manifest |
+| `nano-runtime` | 治理运行时：middleware、Policy v2、HostExec、journal、audit、Session、持久化子 Agent session、Specialist manifest、Skills 治理 |
 | `nano-mcp` | MCP stdio/HTTP JSON-RPC 客户端、tool allowlist/overrides、凭据解析；由 runtime 的 `McpMiddleware` 受管接入 |
 | `nano-sandbox-docker` | Docker / Podman 隔离执行 adapter |
 | `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |

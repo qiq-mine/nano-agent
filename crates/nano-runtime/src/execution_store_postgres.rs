@@ -154,6 +154,13 @@ CREATE TABLE IF NOT EXISTS nano_agent_subagent_grants (
 );
 CREATE INDEX IF NOT EXISTS nano_agent_subagent_grants_parent
     ON nano_agent_subagent_grants (parent_session_id);
+
+CREATE TABLE IF NOT EXISTS nano_agent_skills (
+    name TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 "#;
 
 /// Postgres-backed [`ExecutionStore`] that can share a checkpoint database.
@@ -1167,6 +1174,71 @@ impl ExecutionStore for PostgresExecutionStore {
         .await
         .map_err(pg_error)?;
         tx.commit().await.map_err(pg_error)?;
+        Ok(())
+    }
+
+    async fn put_skill_record(&self, record: crate::skills::SkillRecord) -> Result<()> {
+        let client = self.client.lock().await;
+        let payload = serde_json::to_string(&record)?;
+        client
+            .execute(
+                "INSERT INTO nano_agent_skills (name, version, content_hash, payload)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (name) DO UPDATE SET
+                    version = EXCLUDED.version,
+                    content_hash = EXCLUDED.content_hash,
+                    payload = EXCLUDED.payload",
+                &[
+                    &record.name,
+                    &record.version,
+                    &record.content_hash,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
+
+    async fn get_skill_record(&self, name: &str) -> Result<Option<crate::skills::SkillRecord>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM nano_agent_skills WHERE name = $1",
+                &[&name],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let payload: String = row.get(0);
+            serde_json::from_str(&payload).map_err(Into::into)
+        })
+        .transpose()
+    }
+
+    async fn list_skill_records(&self) -> Result<Vec<crate::skills::SkillRecord>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_skills ORDER BY name ASC",
+                &[],
+            )
+            .await
+            .map_err(pg_error)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let payload: String = row.get(0);
+            records.push(serde_json::from_str(&payload)?);
+        }
+        Ok(records)
+    }
+
+    async fn remove_skill_record(&self, name: &str) -> Result<()> {
+        let client = self.client.lock().await;
+        client
+            .execute("DELETE FROM nano_agent_skills WHERE name = $1", &[&name])
+            .await
+            .map_err(pg_error)?;
         Ok(())
     }
 

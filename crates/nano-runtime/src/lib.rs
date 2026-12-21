@@ -107,7 +107,11 @@ pub use reviewer::{
 };
 pub use session::{Session, SessionManager};
 pub use session_stream::{EnvelopeStream, dedup_envelopes};
-pub use skills::{SkillMeta, SkillsMiddleware};
+pub use skills::{
+    SkillChangeKind, SkillEvaluationCheck, SkillEvaluationReport, SkillEvaluator,
+    SkillInstallRequest, SkillInstaller, SkillManifest, SkillMeta, SkillPermissions, SkillRecord,
+    SkillRegistry, SkillsMiddleware,
+};
 pub use specialist::{
     EvalSuiteRef, SPECIALIST_MANIFEST_VERSION, Specialist, SpecialistDecision, SpecialistEvalCase,
     SpecialistEvalCaseReport, SpecialistEvalReport, SpecialistManifest, SpecialistManifestInput,

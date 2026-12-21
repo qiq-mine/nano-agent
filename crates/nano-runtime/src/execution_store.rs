@@ -18,6 +18,7 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::skills::SkillRecord;
 use crate::subagent::{
     SubAgentCreationGrant, SubAgentInboxMessage, SubAgentInboxStatus, SubAgentSessionRecord,
     SubAgentSessionStatus, apply_subagent_usage, cancel_subagent_record, close_subagent_record,
@@ -368,6 +369,30 @@ pub trait ExecutionStore: Send + Sync {
         ))
     }
 
+    /// Inserts or replaces a verified skill registry record.
+    async fn put_skill_record(&self, _record: SkillRecord) -> Result<()> {
+        Err(GraphError::Internal(
+            "execution store does not implement skill persistence".into(),
+        ))
+    }
+
+    /// Returns a verified skill registry record by name.
+    async fn get_skill_record(&self, _name: &str) -> Result<Option<SkillRecord>> {
+        Ok(None)
+    }
+
+    /// Lists verified skill registry records ordered by name.
+    async fn list_skill_records(&self) -> Result<Vec<SkillRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Removes a verified skill registry record.
+    async fn remove_skill_record(&self, _name: &str) -> Result<()> {
+        Err(GraphError::Internal(
+            "execution store does not implement skill persistence".into(),
+        ))
+    }
+
     /// Returns the store-level HMAC key used for low-entropy secret summaries.
     async fn hmac_key(&self) -> Result<Vec<u8>>;
 
@@ -396,6 +421,7 @@ struct MemoryState {
     subagent_sessions: BTreeMap<String, SubAgentSessionRecord>,
     subagent_inbox: BTreeMap<String, Vec<SubAgentInboxMessage>>,
     subagent_grants: BTreeMap<String, SubAgentCreationGrant>,
+    skills: BTreeMap<String, SkillRecord>,
 }
 
 impl MemoryExecutionStore {
@@ -1015,6 +1041,28 @@ impl ExecutionStore for MemoryExecutionStore {
         Err(GraphError::TaskNotFound(format!(
             "subagent inbox message `{message_id}` was not found"
         )))
+    }
+
+    async fn put_skill_record(&self, record: SkillRecord) -> Result<()> {
+        let mut state = self.lock()?;
+        state.skills.insert(record.name.clone(), record);
+        Ok(())
+    }
+
+    async fn get_skill_record(&self, name: &str) -> Result<Option<SkillRecord>> {
+        let state = self.lock()?;
+        Ok(state.skills.get(name).cloned())
+    }
+
+    async fn list_skill_records(&self) -> Result<Vec<SkillRecord>> {
+        let state = self.lock()?;
+        Ok(state.skills.values().cloned().collect())
+    }
+
+    async fn remove_skill_record(&self, name: &str) -> Result<()> {
+        let mut state = self.lock()?;
+        state.skills.remove(name);
+        Ok(())
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

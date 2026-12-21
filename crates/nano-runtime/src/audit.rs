@@ -90,6 +90,12 @@ pub enum AuditEventKind {
     SubAgentClosed,
     /// A sub-agent operation exceeded a configured budget.
     SubAgentBudgetExceeded,
+    /// A verified skill was installed after approval.
+    SkillInstalled,
+    /// An existing skill was updated to a new version/hash after approval.
+    SkillUpdated,
+    /// A skill install/update or verification request was rejected.
+    SkillRejected,
 }
 
 impl AuditEventKind {
@@ -116,6 +122,9 @@ impl AuditEventKind {
             Self::SubAgentCancelled => "subagent_cancelled",
             Self::SubAgentClosed => "subagent_closed",
             Self::SubAgentBudgetExceeded => "subagent_budget_exceeded",
+            Self::SkillInstalled => "skill_installed",
+            Self::SkillUpdated => "skill_updated",
+            Self::SkillRejected => "skill_rejected",
         }
     }
 }

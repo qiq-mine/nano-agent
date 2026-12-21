@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use nano_runtime::{
     Backend, HarnessContext, HarnessState, MemoryMiddleware, Middleware, ModelCallRequest,
-    SkillsMiddleware, StateBackend, VirtualFile,
+    SkillManifest, SkillsMiddleware, StateBackend, VirtualFile,
 };
 use nano_types::RunnableConfig;
 use serde_json::json;
@@ -49,13 +49,22 @@ async fn memory_middleware_injects_agents_md_and_skips_missing() {
         .expect("invoke");
 }
 
+fn skill_document(body: &str) -> String {
+    let template = format!(
+        "---\nname: demo\ndescription: demo skill\nversion: 1.0.0\nsource: test\ncontent_hash: {}\npermissions:\n  tools: [read_file]\n  paths: []\n  network_hosts: []\n---\n{body}",
+        "0".repeat(64)
+    );
+    let hash = SkillManifest::compute_content_hash(&template).expect("skill hash");
+    template.replacen(&"0".repeat(64), &hash, 1)
+}
+
 #[tokio::test]
 async fn skills_middleware_discloses_metadata_only() {
     let mut files = BTreeMap::new();
     files.insert(
         "/skills/demo/SKILL.md".into(),
         VirtualFile {
-            content: "---\nname: demo\ndescription: demo skill\n---\nSECRET BODY TEXT THAT SHOULD NOT LEAK".into(),
+            content: skill_document("SECRET BODY TEXT THAT SHOULD NOT LEAK"),
             created_at_ms: 1,
             updated_at_ms: 1,
         },
