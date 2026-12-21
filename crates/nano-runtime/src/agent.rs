@@ -24,6 +24,7 @@ use crate::builtin::{
 };
 use crate::canonical::sha256_hex;
 use crate::clock::{Clock, SystemClock};
+use crate::environment::Environment;
 use crate::execution_batch::{ExecutionBatch, ExecutionTransition};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
 use crate::journal::{ExecutionIdentity, ToolExecutionState, summary_from_output};
@@ -34,6 +35,7 @@ use crate::journal_gate::{
 use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
+use crate::profile::RuntimeProfile;
 use crate::prompt::build_harness_prompt;
 use crate::reviewer::Reviewer;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
@@ -46,6 +48,8 @@ pub struct DeepAgentBuilder {
     backend: Option<Arc<dyn Backend>>,
     host_exec: Option<Arc<dyn HostExecBackend>>,
     sandbox: Option<Arc<dyn SandboxBackend>>,
+    runtime_profile: Option<RuntimeProfile>,
+    environment: Option<Environment>,
     subagents: Vec<SubAgentSpec>,
     stack: MiddlewareStack,
     policy: Option<PolicyEngine>,
@@ -75,6 +79,8 @@ impl DeepAgentBuilder {
             backend: None,
             host_exec: None,
             sandbox: None,
+            runtime_profile: None,
+            environment: None,
             subagents: Vec::new(),
             stack: MiddlewareStack::new(),
             policy: None,
@@ -124,9 +130,27 @@ impl DeepAgentBuilder {
     /// Sets isolated sandbox execution for `execute`.
     ///
     /// [`crate::LocalFsBackend`] cannot be passed here. Docker/Podman adapters
-    /// land in P0b.
+    /// land in P0b. Compile requires a ready isolated [`Environment`].
     pub fn sandbox(mut self, sandbox: Arc<dyn SandboxBackend>) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Sets the declarative [`RuntimeProfile`].
+    ///
+    /// A profile is not an execution environment. Isolated execution still
+    /// requires a provisioned [`Environment`].
+    pub fn runtime_profile(mut self, profile: RuntimeProfile) -> Self {
+        self.runtime_profile = Some(profile);
+        self
+    }
+
+    /// Sets the provisioned [`Environment`].
+    ///
+    /// The environment must be ready. Isolation is required only when
+    /// [`Self::sandbox`] is also set.
+    pub fn environment(mut self, environment: Environment) -> Self {
+        self.environment = Some(environment);
         self
     }
 
@@ -304,8 +328,17 @@ impl DeepAgentBuilder {
             .clock
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
-        let definition_hash =
-            definition_hash_for(self.system_prompt.as_deref(), &descriptors, &self.stack);
+        let runtime_profile_hash = resolve_runtime_profile_hash(
+            self.runtime_profile.as_ref(),
+            self.environment.as_ref(),
+            self.sandbox.is_some(),
+        )?;
+        let definition_hash = definition_hash_for(
+            self.system_prompt.as_deref(),
+            &descriptors,
+            &self.stack,
+            runtime_profile_hash.as_deref(),
+        );
         let audit_identity = AuditIdentity {
             actor: self.principal.clone(),
             definition_id: "nano-agent".into(),
@@ -389,6 +422,8 @@ impl DeepAgentBuilder {
             clock: runtime.clock.clone(),
             definition_id: "nano-agent".into(),
             definition_hash,
+            runtime_profile_hash,
+            environment: self.environment,
             principal: self.principal,
             max_steps: self.max_steps,
         })
@@ -405,6 +440,8 @@ pub struct DeepAgent {
     clock: Arc<dyn Clock>,
     definition_id: String,
     definition_hash: String,
+    runtime_profile_hash: Option<String>,
+    environment: Option<Environment>,
     principal: crate::builtin::Principal,
     max_steps: usize,
 }
@@ -448,6 +485,16 @@ impl DeepAgent {
     /// Returns the definition hash recorded on sessions.
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash
+    }
+
+    /// Returns the runtime profile hash included in [`Self::definition_hash`].
+    pub fn runtime_profile_hash(&self) -> Option<&str> {
+        self.runtime_profile_hash.as_deref()
+    }
+
+    /// Returns the provisioned environment, if one was attached.
+    pub fn environment(&self) -> Option<&Environment> {
+        self.environment.as_ref()
     }
 
     /// Returns the caller principal.
@@ -916,15 +963,54 @@ impl AgentRuntime {
     }
 }
 
+fn resolve_runtime_profile_hash(
+    profile: Option<&RuntimeProfile>,
+    environment: Option<&Environment>,
+    sandbox_requested: bool,
+) -> Result<Option<String>> {
+    if let Some(environment) = environment {
+        if !environment.is_ready() {
+            return Err(nano_types::GraphError::InvalidGraph(format!(
+                "environment `{}` is {}; compile requires a provisioned ready environment",
+                environment.environment_id(),
+                environment.state().as_str()
+            )));
+        }
+        if let Some(profile) = profile {
+            let expected = profile.runtime_profile_hash()?;
+            if expected != environment.profile_hash() {
+                return Err(nano_types::GraphError::InvalidGraph(
+                    "runtime profile hash does not match the provisioned environment".into(),
+                ));
+            }
+        }
+        if sandbox_requested {
+            environment.require_isolated_ready()?;
+        }
+        return Ok(Some(environment.profile_hash().to_owned()));
+    }
+    if sandbox_requested {
+        return Err(nano_types::GraphError::InvalidGraph(
+            "sandbox execution requires a provisioned isolated environment; a runtime profile is not an environment".into(),
+        ));
+    }
+    match profile {
+        Some(profile) => Ok(Some(profile.runtime_profile_hash()?)),
+        None => Ok(None),
+    }
+}
+
 fn definition_hash_for(
     system_prompt: Option<&str>,
     descriptors: &BTreeMap<String, nano_prebuilt::ToolDescriptor>,
     stack: &MiddlewareStack,
+    runtime_profile_hash: Option<&str>,
 ) -> String {
     let payload = json!({
         "instructions": system_prompt.unwrap_or(""),
         "tools": descriptors.keys().cloned().collect::<Vec<_>>(),
         "middleware": stack.names(),
+        "runtime_profile_hash": runtime_profile_hash,
     });
     sha256_hex(payload.to_string().as_bytes())
 }

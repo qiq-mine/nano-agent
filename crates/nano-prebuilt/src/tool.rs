@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::descriptor::ToolDescriptor;
+use crate::descriptor::{ExecutionLocation, ToolDescriptor};
 use crate::journal::{ToolJournal, ToolJournalLookup};
 use crate::message::{ChatState, Message, ToolCall};
 
@@ -166,6 +166,7 @@ pub struct FnTool<F> {
     name: String,
     description: String,
     parameters: Value,
+    descriptor: Option<ToolDescriptor>,
     func: F,
 }
 
@@ -176,6 +177,7 @@ impl<F> FnTool<F> {
             name: name.into(),
             description: description.into(),
             parameters: json!({ "type": "object", "properties": {} }),
+            descriptor: None,
             func,
         }
     }
@@ -183,6 +185,22 @@ impl<F> FnTool<F> {
     /// Sets the JSON Schema describing the arguments accepted by this tool.
     pub fn with_parameters(mut self, parameters: Value) -> Self {
         self.parameters = parameters;
+        self
+    }
+
+    /// Sets the structured descriptor declared at registration.
+    pub fn with_descriptor(mut self, descriptor: ToolDescriptor) -> Self {
+        self.descriptor = Some(descriptor);
+        self
+    }
+
+    /// Declares where this tool runs.
+    pub fn with_execution_location(mut self, location: ExecutionLocation) -> Self {
+        let mut descriptor = self.descriptor.take().unwrap_or_else(|| {
+            ToolDescriptor::undeclared(&self.name, &self.description, self.parameters.clone())
+        });
+        descriptor.execution_location = location;
+        self.descriptor = Some(descriptor);
         self
     }
 }
@@ -202,6 +220,16 @@ where
 
     fn parameters(&self) -> Value {
         self.parameters.clone()
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        let mut descriptor = self.descriptor.clone().unwrap_or_else(|| {
+            ToolDescriptor::undeclared(self.name(), self.description(), self.parameters())
+        });
+        descriptor.name = self.name.clone();
+        descriptor.description = self.description.clone();
+        descriptor.parameters = self.parameters.clone();
+        descriptor
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {

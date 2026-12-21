@@ -10,6 +10,7 @@ pub mod backend;
 pub mod builtin;
 pub mod canonical;
 pub mod clock;
+pub mod environment;
 pub mod execution_batch;
 pub mod execution_store;
 pub mod execution_store_postgres;
@@ -20,6 +21,7 @@ pub mod journal;
 pub mod journal_gate;
 pub mod memory;
 pub mod middleware;
+pub mod profile;
 pub mod prompt;
 pub mod reviewer;
 pub mod session;
@@ -49,6 +51,10 @@ pub use builtin::{
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use environment::{
+    Environment, EnvironmentProvisioner, EnvironmentState, IsolationBoundary,
+    MemoryEnvironmentProvisioner,
+};
 pub use execution_batch::{CheckpointWrite, ExecutionBatch};
 pub use execution_store::{ExecutionStore, MemoryExecutionStore};
 pub use execution_store_postgres::PostgresExecutionStore;
@@ -65,6 +71,9 @@ pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
 pub use nano_prebuilt::ExecutionLocation;
+pub use profile::{
+    Mount, NetworkPolicy, PathAccess, ResourceLimits, RuntimeProfile, SecretInjection,
+};
 pub use prompt::build_harness_prompt;
 pub use reviewer::{
     DEFAULT_REVIEWER_TIMEOUT_MS, REVIEWER_DENY_CIRCUIT_THRESHOLD, Reviewer, ReviewerCircuit,
