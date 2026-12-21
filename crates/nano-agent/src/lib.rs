@@ -66,6 +66,8 @@ pub use nano_mcp as mcp;
 pub use nano_openai as openai;
 /// Prebuilt chat, tool, and approval helpers.
 pub use nano_prebuilt as prebuilt;
+/// Provider and credential abstractions with retries and diagnostics.
+pub use nano_provider as provider;
 /// Product runtime: middleware, workspace backends, and deep agent sessions.
 pub use nano_runtime as runtime;
 /// Cross-thread store trait and memory backend.

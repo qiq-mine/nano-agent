@@ -1,0 +1,30 @@
+[package]
+name = "nano-provider"
+description = "Provider and credential abstractions with retries and diagnostics for nano-agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["llm", "provider", "credentials", "anthropic", "gemini"]
+categories = ["asynchronous", "web-programming::http-client"]
+
+[dependencies]
+async-trait.workspace = true
+nano-openai.workspace = true
+nano-prebuilt.workspace = true
+nano-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nano-checkpoint.workspace = true
+nano-runtime.workspace = true
+nano-stream.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[lints]
+workspace = true
