@@ -76,6 +76,8 @@ pub enum ErrorCode {
     SessionExecutionMismatch,
     /// A referenced task could not be found.
     TaskNotFound,
+    /// A sub-agent session exceeded one of its configured budgets.
+    SubagentBudgetExceeded,
     /// A graph interrupt was raised while running a nested graph.
     GraphInterrupt,
     /// A command was addressed to a parent graph.
@@ -117,6 +119,7 @@ impl ErrorCode {
             Self::AuditWriteFailed => "AUDIT_WRITE_FAILED",
             Self::SessionExecutionMismatch => "SESSION_EXECUTION_MISMATCH",
             Self::TaskNotFound => "TASK_NOT_FOUND",
+            Self::SubagentBudgetExceeded => "SUBAGENT_BUDGET_EXCEEDED",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
             Self::ParentCommand => "PARENT_COMMAND",
             Self::Internal => "INTERNAL",
@@ -169,6 +172,7 @@ impl FromStr for ErrorCode {
             "AUDIT_WRITE_FAILED" => Self::AuditWriteFailed,
             "SESSION_EXECUTION_MISMATCH" => Self::SessionExecutionMismatch,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
+            "SUBAGENT_BUDGET_EXCEEDED" => Self::SubagentBudgetExceeded,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
             "PARENT_COMMAND" => Self::ParentCommand,
             "INTERNAL" => Self::Internal,
@@ -312,6 +316,9 @@ pub enum GraphError {
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
+    /// A sub-agent session exceeded one of its configured budgets.
+    #[error("subagent budget exceeded: {0}")]
+    SubagentBudgetExceeded(String),
     /// A graph interrupt was raised while running a nested graph.
     #[error("graph interrupted")]
     Interrupt,
@@ -356,6 +363,7 @@ impl GraphError {
             Self::AuditWriteFailed(_) => ErrorCode::AuditWriteFailed,
             Self::SessionExecutionMismatch(_) => ErrorCode::SessionExecutionMismatch,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
+            Self::SubagentBudgetExceeded(_) => ErrorCode::SubagentBudgetExceeded,
             Self::Interrupt => ErrorCode::GraphInterrupt,
             Self::ParentCommand => ErrorCode::ParentCommand,
             Self::Internal(_) => ErrorCode::Internal,
@@ -412,6 +420,7 @@ mod tests {
             GraphError::AuditWriteFailed("intent".into()),
             GraphError::SessionExecutionMismatch("definition hash".into()),
             GraphError::TaskNotFound("task-1".into()),
+            GraphError::SubagentBudgetExceeded("max_model_calls".into()),
             GraphError::Interrupt,
             GraphError::ParentCommand,
             GraphError::Internal("unreachable".into()),

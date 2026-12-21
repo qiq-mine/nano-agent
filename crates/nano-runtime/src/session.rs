@@ -1,5 +1,6 @@
 //! Session facade over thread identifiers, checkpoints, and store.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +28,10 @@ use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecut
 use crate::provenance::ContentSource;
 use crate::session_stream::{EnvelopeStream, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
+use crate::subagent::{
+    SubAgentCreationGrant, SubAgentInboxMessage, SubAgentManager, SubAgentRunResult,
+    SubAgentSessionRecord,
+};
 use crate::trace::{TraceEvent, TraceEventKind, TraceStatus, TraceTreeNode, build_trace_tree};
 
 /// Creates and opens sessions for a compiled [`DeepAgent`].
@@ -657,19 +662,188 @@ impl Session {
             .await
     }
 
-    /// Returns this session's trace events organized by `parent_event_id`.
+    /// Returns this session's trace events organized by `parent_event_id`,
+    /// including descendant sub-agent session traces.
     pub async fn trace_tree(&self) -> Result<Vec<TraceTreeNode>> {
-        Ok(build_trace_tree(self.trace().await?))
+        Ok(build_trace_tree(self.trace_with_descendants().await?))
     }
 
-    /// Returns one submission's trace events organized by `parent_event_id`.
+    /// Returns one submission's trace events organized by `parent_event_id`,
+    /// including child events nested under that submission's `task` events.
     pub async fn trace_tree_for_submission(
         &self,
         submission_id: &str,
     ) -> Result<Vec<TraceTreeNode>> {
-        Ok(build_trace_tree(
-            self.trace_for_submission(submission_id).await?,
-        ))
+        let parent_events = self.trace_for_submission(submission_id).await?;
+        if parent_events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut allowed: HashSet<String> = parent_events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        let all_events = self.trace_with_descendants().await?;
+        loop {
+            let mut changed = false;
+            for event in &all_events {
+                if allowed.contains(&event.event_id) {
+                    continue;
+                }
+                if event
+                    .parent_event_id
+                    .as_ref()
+                    .is_some_and(|parent| allowed.contains(parent))
+                {
+                    allowed.insert(event.event_id.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let selected = all_events
+            .into_iter()
+            .filter(|event| allowed.contains(&event.event_id))
+            .collect();
+        Ok(build_trace_tree(selected))
+    }
+
+    async fn trace_with_descendants(&self) -> Result<Vec<TraceEvent>> {
+        let mut events = self.trace().await?;
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(self.id.clone());
+        while let Some(parent_session_id) = queue.pop_front() {
+            if !visited.insert(parent_session_id.clone()) {
+                continue;
+            }
+            let children = self
+                .agent
+                .execution_store()
+                .list_subagent_sessions(&parent_session_id)
+                .await?;
+            for child in children {
+                if visited.contains(&child.session_id) {
+                    continue;
+                }
+                let child_events = self
+                    .agent
+                    .execution_store()
+                    .list_trace(&child.session_id)
+                    .await?;
+                events.extend(child_events);
+                queue.push_back(child.session_id);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Returns the persistent sub-agent manager when defaults enable `task`.
+    pub fn subagent_manager(&self) -> Option<&Arc<SubAgentManager>> {
+        self.agent.subagent_manager()
+    }
+
+    /// Registers an explicit creation grant for this parent session.
+    pub async fn grant_subagent_creation(
+        &self,
+        grant: SubAgentCreationGrant,
+    ) -> Result<SubAgentCreationGrant> {
+        if grant.parent_session_id != self.id {
+            return Err(nano_types::GraphError::PolicyDenied(format!(
+                "subagent creation grant parent `{}` does not match session `{}`",
+                grant.parent_session_id, self.id
+            )));
+        }
+        let manager = self.subagent_manager_required()?;
+        manager.put_creation_grant(grant).await
+    }
+
+    /// Creates a persistent child sub-agent session owned by this session.
+    pub async fn create_subagent(
+        &self,
+        subagent_type: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<SubAgentSessionRecord> {
+        let manager = self.subagent_manager_required()?;
+        manager
+            .create_subagent(&self.id, subagent_type, initial_prompt)
+            .await
+    }
+
+    /// Appends a follow-up message to a child session owned by this session.
+    pub async fn follow_up_subagent(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<SubAgentInboxMessage> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?
+            .follow_up(session_id, text)
+            .await
+    }
+
+    /// Runs a child session owned by this session.
+    pub async fn run_subagent(&self, session_id: &str) -> Result<SubAgentRunResult> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?
+            .run_subagent(session_id)
+            .await
+    }
+
+    /// Cancels a child session owned by this session.
+    pub async fn cancel_subagent(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?.cancel(session_id).await
+    }
+
+    /// Closes a child session owned by this session.
+    pub async fn close_subagent(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?.close(session_id).await
+    }
+
+    /// Returns the persisted status of a child session owned by this session.
+    pub async fn subagent_status(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
+        self.owned_subagent(session_id).await
+    }
+
+    /// Returns the durable inbox of a child session owned by this session.
+    pub async fn subagent_inbox(&self, session_id: &str) -> Result<Vec<SubAgentInboxMessage>> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?.inbox(session_id).await
+    }
+
+    /// Returns child session trace events owned by this session.
+    pub async fn subagent_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?.trace(session_id).await
+    }
+
+    /// Lists direct child sub-agent sessions of this session.
+    pub async fn list_subagents(&self) -> Result<Vec<SubAgentSessionRecord>> {
+        self.subagent_manager_required()?
+            .list_subagents(&self.id)
+            .await
+    }
+
+    fn subagent_manager_required(&self) -> Result<&Arc<SubAgentManager>> {
+        self.agent.subagent_manager().ok_or_else(|| {
+            nano_types::GraphError::InvalidGraph(
+                "sub-agent APIs require an agent compiled with defaults".into(),
+            )
+        })
+    }
+
+    async fn owned_subagent(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
+        let record = self.subagent_manager_required()?.status(session_id).await?;
+        if record.parent_session_id != self.id {
+            return Err(nano_types::GraphError::PolicyDenied(format!(
+                "subagent session `{session_id}` does not belong to session `{}`",
+                self.id
+            )));
+        }
+        Ok(record)
     }
 
     /// Runs the 20-case intake eval on this session and persists each case.

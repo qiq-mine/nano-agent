@@ -18,6 +18,11 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::subagent::{
+    SubAgentCreationGrant, SubAgentInboxMessage, SubAgentInboxStatus, SubAgentSessionRecord,
+    SubAgentSessionStatus, apply_subagent_usage, cancel_subagent_record, close_subagent_record,
+    finish_subagent_run_record, reserve_subagent_call, validate_subagent_creation_record,
+};
 use crate::trace::TraceEvent;
 
 /// Persistence for grants, pending approvals, journal, audit, and session bindings.
@@ -218,6 +223,151 @@ pub trait ExecutionStore: Send + Sync {
             .collect())
     }
 
+    /// Inserts or replaces a sub-agent creation grant.
+    async fn put_subagent_creation_grant(&self, _grant: SubAgentCreationGrant) -> Result<()> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Lists sub-agent creation grants for a parent session.
+    async fn list_subagent_creation_grants(
+        &self,
+        _parent_session_id: &str,
+    ) -> Result<Vec<SubAgentCreationGrant>> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Atomically creates a child session after enforcing grant and tree budgets.
+    async fn create_subagent_session(
+        &self,
+        _record: SubAgentSessionRecord,
+        _max_children: u32,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Returns one persisted sub-agent session.
+    async fn get_subagent_session(
+        &self,
+        _session_id: &str,
+    ) -> Result<Option<SubAgentSessionRecord>> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Lists direct child sub-agent sessions of `parent_session_id`.
+    async fn list_subagent_sessions(
+        &self,
+        _parent_session_id: &str,
+    ) -> Result<Vec<SubAgentSessionRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically checks and reserves one sub-agent model call.
+    async fn reserve_subagent_model_call(
+        &self,
+        _session_id: &str,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Atomically checks and reserves one sub-agent tool call.
+    async fn reserve_subagent_tool_call(
+        &self,
+        _session_id: &str,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Persists one model usage observation for a sub-agent session.
+    async fn record_subagent_usage(
+        &self,
+        _session_id: &str,
+        _prompt_tokens: u64,
+        _completion_tokens: u64,
+        _total_tokens: u64,
+        _usage_reported: bool,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Finishes a sub-agent run, returning a running session to active.
+    async fn finish_subagent_run(
+        &self,
+        _session_id: &str,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Cancels a sub-agent session.
+    async fn cancel_subagent_session(
+        &self,
+        _session_id: &str,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Closes a sub-agent session.
+    async fn close_subagent_session(
+        &self,
+        _session_id: &str,
+        _now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Appends a durable inbox message, assigning its sequence number.
+    async fn append_subagent_inbox(
+        &self,
+        _message: SubAgentInboxMessage,
+    ) -> Result<SubAgentInboxMessage> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Lists durable inbox messages for a child session in sequence order.
+    async fn list_subagent_inbox(&self, _session_id: &str) -> Result<Vec<SubAgentInboxMessage>> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
+    /// Updates the delivery status of an inbox message.
+    async fn update_subagent_inbox_status(
+        &self,
+        _message_id: &str,
+        _status: SubAgentInboxStatus,
+        _now_ms: u64,
+    ) -> Result<()> {
+        Err(GraphError::Internal(
+            "execution store does not implement subagent persistence".into(),
+        ))
+    }
+
     /// Returns the store-level HMAC key used for low-entropy secret summaries.
     async fn hmac_key(&self) -> Result<Vec<u8>>;
 
@@ -243,6 +393,9 @@ struct MemoryState {
     eval_results: Vec<EvalCaseResult>,
     hmac_key: Option<Vec<u8>>,
     checkpoints: BTreeMap<(String, String, String), crate::execution_batch::CheckpointWrite>,
+    subagent_sessions: BTreeMap<String, SubAgentSessionRecord>,
+    subagent_inbox: BTreeMap<String, Vec<SubAgentInboxMessage>>,
+    subagent_grants: BTreeMap<String, SubAgentCreationGrant>,
 }
 
 impl MemoryExecutionStore {
@@ -598,6 +751,270 @@ impl ExecutionStore for MemoryExecutionStore {
             .filter(|row| row.session_id == session_id)
             .cloned()
             .collect())
+    }
+
+    async fn put_subagent_creation_grant(&self, grant: SubAgentCreationGrant) -> Result<()> {
+        let mut state = self.lock()?;
+        state.subagent_grants.insert(grant.grant_id.clone(), grant);
+        Ok(())
+    }
+
+    async fn list_subagent_creation_grants(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubAgentCreationGrant>> {
+        let state = self.lock()?;
+        let mut grants: Vec<SubAgentCreationGrant> = state
+            .subagent_grants
+            .values()
+            .filter(|grant| grant.parent_session_id == parent_session_id)
+            .cloned()
+            .collect();
+        grants.sort_by(|left, right| left.grant_id.cmp(&right.grant_id));
+        Ok(grants)
+    }
+
+    async fn create_subagent_session(
+        &self,
+        record: SubAgentSessionRecord,
+        max_children: u32,
+    ) -> Result<SubAgentSessionRecord> {
+        validate_subagent_creation_record(&record)?;
+        let mut state = self.lock()?;
+        if state.subagent_sessions.contains_key(&record.session_id) {
+            return Err(GraphError::Internal(format!(
+                "subagent session `{}` already exists",
+                record.session_id
+            )));
+        }
+        let grant_children = state
+            .subagent_sessions
+            .values()
+            .filter(|session| session.grant_id == record.grant_id)
+            .count();
+        if grant_children >= max_children as usize {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_children {max_children} exceeded for subagent creation grant `{}`",
+                record.grant_id
+            )));
+        }
+        let total = state
+            .subagent_sessions
+            .values()
+            .filter(|session| session.root_session_id == record.root_session_id)
+            .count();
+        if total >= record.budgets.max_total as usize {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_total {} exceeded for subagent tree `{}`",
+                record.budgets.max_total, record.root_session_id
+            )));
+        }
+        let concurrent = state
+            .subagent_sessions
+            .values()
+            .filter(|session| {
+                session.root_session_id == record.root_session_id
+                    && matches!(
+                        session.status,
+                        SubAgentSessionStatus::Active | SubAgentSessionStatus::Running
+                    )
+            })
+            .count();
+        if concurrent >= record.budgets.max_concurrent as usize {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_concurrent {} exceeded for subagent tree `{}`",
+                record.budgets.max_concurrent, record.root_session_id
+            )));
+        }
+        state
+            .subagent_sessions
+            .insert(record.session_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    async fn get_subagent_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SubAgentSessionRecord>> {
+        let state = self.lock()?;
+        Ok(state.subagent_sessions.get(session_id).cloned())
+    }
+
+    async fn list_subagent_sessions(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubAgentSessionRecord>> {
+        let state = self.lock()?;
+        let mut sessions: Vec<SubAgentSessionRecord> = state
+            .subagent_sessions
+            .values()
+            .filter(|session| session.parent_session_id == parent_session_id)
+            .cloned()
+            .collect();
+        sessions.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        Ok(sessions)
+    }
+
+    async fn reserve_subagent_model_call(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        reserve_subagent_call(record, true, now_ms)?;
+        Ok(record.clone())
+    }
+
+    async fn reserve_subagent_tool_call(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        reserve_subagent_call(record, false, now_ms)?;
+        Ok(record.clone())
+    }
+
+    async fn record_subagent_usage(
+        &self,
+        session_id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        usage_reported: bool,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        apply_subagent_usage(
+            record,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            usage_reported,
+            now_ms,
+        );
+        Ok(record.clone())
+    }
+
+    async fn finish_subagent_run(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        finish_subagent_run_record(record, now_ms);
+        Ok(record.clone())
+    }
+
+    async fn cancel_subagent_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        cancel_subagent_record(record, now_ms)?;
+        Ok(record.clone())
+    }
+
+    async fn close_subagent_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .subagent_sessions
+            .get_mut(session_id)
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?;
+        close_subagent_record(record, now_ms)?;
+        Ok(record.clone())
+    }
+
+    async fn append_subagent_inbox(
+        &self,
+        mut message: SubAgentInboxMessage,
+    ) -> Result<SubAgentInboxMessage> {
+        let mut state = self.lock()?;
+        let inbox = state
+            .subagent_inbox
+            .entry(message.session_id.clone())
+            .or_default();
+        if inbox
+            .iter()
+            .any(|existing| existing.message_id == message.message_id)
+        {
+            return Err(GraphError::Internal(format!(
+                "subagent inbox message `{}` already exists",
+                message.message_id
+            )));
+        }
+        message.seq = inbox.last().map(|item| item.seq + 1).unwrap_or(1);
+        inbox.push(message.clone());
+        Ok(message)
+    }
+
+    async fn list_subagent_inbox(&self, session_id: &str) -> Result<Vec<SubAgentInboxMessage>> {
+        let state = self.lock()?;
+        Ok(state
+            .subagent_inbox
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn update_subagent_inbox_status(
+        &self,
+        message_id: &str,
+        status: SubAgentInboxStatus,
+        now_ms: u64,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        for inbox in state.subagent_inbox.values_mut() {
+            if let Some(message) = inbox
+                .iter_mut()
+                .find(|message| message.message_id == message_id)
+            {
+                message.status = status;
+                match status {
+                    SubAgentInboxStatus::Delivered => {
+                        message.delivered_at_ms.get_or_insert(now_ms);
+                    }
+                    SubAgentInboxStatus::Consumed => {
+                        message.delivered_at_ms.get_or_insert(now_ms);
+                        message.consumed_at_ms.get_or_insert(now_ms);
+                    }
+                    SubAgentInboxStatus::Queued => {}
+                }
+                return Ok(());
+            }
+        }
+        Err(GraphError::TaskNotFound(format!(
+            "subagent inbox message `{message_id}` was not found"
+        )))
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

@@ -46,6 +46,7 @@ use crate::prompt::build_harness_prompt;
 use crate::provenance::{ContentSource, MEMORY_CORPUS_KEY};
 use crate::reviewer::Reviewer;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
+use crate::subagent::SubAgentManager;
 use crate::trace::{TraceEvent, TraceEventKind, TraceStatus, TraceUsage};
 
 /// Builder for [`DeepAgent`].
@@ -78,6 +79,7 @@ pub struct DeepAgentBuilder {
     definition_id: String,
     definition_version: String,
     model_identity: Option<AgentDefinitionModel>,
+    trace_parent_event_id: Option<String>,
 }
 
 impl DeepAgentBuilder {
@@ -112,6 +114,7 @@ impl DeepAgentBuilder {
             definition_id: DEFAULT_DEFINITION_ID.into(),
             definition_version: DEFAULT_DEFINITION_VERSION.into(),
             model_identity: None,
+            trace_parent_event_id: None,
         }
     }
 
@@ -136,6 +139,12 @@ impl DeepAgentBuilder {
     /// Overrides the model identity included in the definition hash.
     pub fn model_identity(mut self, model: AgentDefinitionModel) -> Self {
         self.model_identity = Some(model);
+        self
+    }
+
+    /// Attaches a parent trace event for events recorded by this runtime.
+    pub fn trace_parent_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.trace_parent_event_id = Some(event_id.into());
         self
     }
 
@@ -292,6 +301,30 @@ impl DeepAgentBuilder {
 
     /// Compiles the deep agent.
     pub fn compile(mut self) -> Result<DeepAgent> {
+        let mut policy = self.policy.clone().unwrap_or_default();
+        policy = policy.with_attendance(self.attendance);
+        if self.policy_bypass {
+            policy = policy.with_bypass(true);
+        }
+        if let Some(reviewer) = &self.reviewer {
+            policy = policy.with_reviewer(Arc::clone(reviewer));
+        }
+        if self.reviewer_enabled {
+            policy = policy.enable_reviewer();
+        }
+        if let Some(timeout_ms) = self.reviewer_timeout_ms {
+            policy = policy.with_reviewer_timeout_ms(timeout_ms);
+        }
+        let execution_store = self
+            .execution_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(MemoryExecutionStore::new()) as Arc<dyn ExecutionStore>);
+        let clock = self
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
+
+        let mut subagent_manager: Option<Arc<SubAgentManager>> = None;
         if self.defaults {
             self.stack.push(PatchToolCallsMiddleware::new());
             let backend = self
@@ -321,10 +354,21 @@ impl DeepAgentBuilder {
                 self.subagents
                     .push(crate::builtin::subagent::default_subagent_spec());
             }
-            self.stack.push(SubAgentMiddleware::new(
+            let manager = Arc::new(SubAgentManager::new(
                 Arc::clone(&self.model),
                 self.subagents.clone(),
+                policy.clone(),
+                Arc::clone(&execution_store),
+                Arc::clone(&clock),
+                self.principal.clone(),
+                self.workspace_roots.clone(),
+                self.audit_config.clone(),
+                self.definition_id.clone(),
+                self.definition_version.clone(),
             ));
+            self.stack
+                .push(SubAgentMiddleware::from_manager(Arc::clone(&manager)));
+            subagent_manager = Some(manager);
         }
 
         let mut registry = self.tools.clone();
@@ -339,28 +383,6 @@ impl DeepAgentBuilder {
                 descriptors.insert(name, tool.descriptor());
             }
         }
-        let mut policy = self.policy.clone().unwrap_or_default();
-        policy = policy.with_attendance(self.attendance);
-        if self.policy_bypass {
-            policy = policy.with_bypass(true);
-        }
-        if let Some(reviewer) = &self.reviewer {
-            policy = policy.with_reviewer(Arc::clone(reviewer));
-        }
-        if self.reviewer_enabled {
-            policy = policy.enable_reviewer();
-        }
-        if let Some(timeout_ms) = self.reviewer_timeout_ms {
-            policy = policy.with_reviewer_timeout_ms(timeout_ms);
-        }
-        let execution_store = self
-            .execution_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(MemoryExecutionStore::new()) as Arc<dyn ExecutionStore>);
-        let clock = self
-            .clock
-            .clone()
-            .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
         let runtime_profile_hash = resolve_runtime_profile_hash(
             self.runtime_profile.as_ref(),
             self.environment.as_ref(),
@@ -390,6 +412,9 @@ impl DeepAgentBuilder {
             definition_hash: definition_hash.clone(),
             policy_version: policy.version(),
         };
+        if let Some(manager) = &subagent_manager {
+            manager.set_audit_identity(audit_identity.clone());
+        }
         let mut middleware = PolicyMiddleware::new(policy)
             .with_descriptors(descriptors.clone())
             .with_execution_store(Arc::clone(&execution_store))
@@ -424,6 +449,8 @@ impl DeepAgentBuilder {
             definition_hash: definition_hash.clone(),
             audit_identity,
             audit_config: self.audit_config.clone(),
+            subagent_manager: subagent_manager.clone(),
+            trace_parent_event_id: self.trace_parent_event_id.clone(),
         });
 
         let mut options = CompileOptions::new();
@@ -476,6 +503,7 @@ impl DeepAgentBuilder {
             principal: self.principal,
             max_steps: self.max_steps,
             stack: self.stack.clone(),
+            subagent_manager,
         })
     }
 }
@@ -496,6 +524,7 @@ pub struct DeepAgent {
     principal: crate::builtin::Principal,
     max_steps: usize,
     stack: MiddlewareStack,
+    subagent_manager: Option<Arc<SubAgentManager>>,
 }
 
 impl DeepAgent {
@@ -569,6 +598,11 @@ impl DeepAgent {
         &self.stack
     }
 
+    /// Returns the persistent sub-agent manager when defaults enable `task`.
+    pub fn subagent_manager(&self) -> Option<&Arc<SubAgentManager>> {
+        self.subagent_manager.as_ref()
+    }
+
     /// Runs repeatable input guardrails.
     pub async fn guard_input(
         &self,
@@ -637,6 +671,8 @@ struct AgentRuntime {
     definition_hash: String,
     audit_identity: AuditIdentity,
     audit_config: AuditConfig,
+    subagent_manager: Option<Arc<SubAgentManager>>,
+    trace_parent_event_id: Option<String>,
 }
 
 impl AgentRuntime {
@@ -732,6 +768,7 @@ impl AgentRuntime {
                     event.submission_id = Some(state.submission_id.clone());
                 }
                 event.attempt_id = Some(attempt_id.clone());
+                event.parent_event_id = self.trace_parent_event_id.clone();
                 event.duration_ms = Some(finished_at_ms.saturating_sub(model_started_at_ms));
                 event.attributes = json!({
                     "provider": self.model.definition_provider(),
@@ -766,6 +803,7 @@ impl AgentRuntime {
             model_event.submission_id = Some(state.submission_id.clone());
         }
         model_event.attempt_id = Some(attempt_id.clone());
+        model_event.parent_event_id = self.trace_parent_event_id.clone();
         model_event.duration_ms = Some(model_finished_at_ms.saturating_sub(model_started_at_ms));
         model_event.usage = usage;
         model_event.retry_count = output
@@ -1092,6 +1130,31 @@ impl AgentRuntime {
             let identity = identity_for_call(ctx, &call, index as u32);
             let execution_id = identity.execution_id();
             let tool_started_at_ms = self.clock.now_ms();
+            let session_id = ctx.config().thread_id.clone().unwrap_or_default();
+            let mut pending_task_trace = if call.name == "task" {
+                let subagent_type = call
+                    .arguments
+                    .get("subagent_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general-purpose")
+                    .to_owned();
+                let tool_event = TraceEvent::started(
+                    TraceEventKind::Tool,
+                    call.name.clone(),
+                    session_id.clone(),
+                    tool_started_at_ms,
+                );
+                let mut subagent_event = TraceEvent::started(
+                    TraceEventKind::Subagent,
+                    subagent_type,
+                    session_id.clone(),
+                    tool_started_at_ms,
+                );
+                subagent_event.parent_event_id = Some(tool_event.event_id.clone());
+                Some((tool_event, subagent_event))
+            } else {
+                None
+            };
             let args_hash = args_hash_for(&call);
             let execution_location = self
                 .tools
@@ -1150,7 +1213,16 @@ impl AgentRuntime {
                             self.commit_started(&identity, &call_mut)
                                 .await
                                 .map_err(|error| NodeError::failed(error.to_string()))?;
-                            if let Some(tool) = self.tools.get(&call_mut.name) {
+                            if let Some((_, subagent_event)) = pending_task_trace.as_ref()
+                                && let Some(manager) = &self.subagent_manager
+                            {
+                                manager.register_pending_task_event(
+                                    &session_id,
+                                    &call_mut.id,
+                                    &subagent_event.event_id,
+                                );
+                            }
+                            let tool_output = if let Some(tool) = self.tools.get(&call_mut.name) {
                                 match tool.call_node(call_mut.arguments.clone(), &tool_ctx).await {
                                     Ok(output) => {
                                         self.finish_or_unknown(&identity, &call_mut, output).await
@@ -1167,7 +1239,11 @@ impl AgentRuntime {
                                 let output =
                                     ToolOutput::error(format!("unknown tool `{}`", call_mut.name));
                                 self.finish_or_unknown(&identity, &call_mut, output).await
+                            };
+                            if let Some(manager) = &self.subagent_manager {
+                                manager.clear_pending_task_event(&session_id, &call_mut.id);
                             }
+                            tool_output
                         }
                         Err(NodeError::Interrupted(interrupt)) => {
                             return Err(NodeError::Interrupted(interrupt));
@@ -1194,19 +1270,25 @@ impl AgentRuntime {
             } else {
                 TraceStatus::Succeeded
             };
-            let session_id = ctx.config().thread_id.clone().unwrap_or_default();
-            let mut tool_event = TraceEvent::started(
-                TraceEventKind::Tool,
-                call_mut.name.clone(),
-                session_id.clone(),
-                tool_finished_at_ms,
-            );
+            let (mut tool_event, pending_subagent_event) = match pending_task_trace.take() {
+                Some((tool_event, subagent_event)) => (tool_event, Some(subagent_event)),
+                None => (
+                    TraceEvent::started(
+                        TraceEventKind::Tool,
+                        call_mut.name.clone(),
+                        session_id.clone(),
+                        tool_finished_at_ms,
+                    ),
+                    None,
+                ),
+            };
             tool_event.status = tool_status;
             if !state.submission_id.is_empty() {
                 tool_event.submission_id = Some(state.submission_id.clone());
             }
             tool_event.attempt_id = Some(identity.attempt_id.clone());
             tool_event.execution_id = Some(execution_id.clone());
+            tool_event.parent_event_id = self.trace_parent_event_id.clone();
             tool_event.duration_ms = Some(tool_finished_at_ms.saturating_sub(tool_started_at_ms));
             tool_event.attributes = json!({
                 "execution_location": execution_location.as_str(),
@@ -1223,12 +1305,16 @@ impl AgentRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("general-purpose")
                     .to_owned();
-                let mut subagent_event = TraceEvent::started(
-                    TraceEventKind::Subagent,
-                    subagent_type.clone(),
-                    session_id.clone(),
-                    tool_finished_at_ms,
-                );
+                let mut subagent_event = pending_subagent_event.unwrap_or_else(|| {
+                    let mut event = TraceEvent::started(
+                        TraceEventKind::Subagent,
+                        subagent_type.clone(),
+                        session_id.clone(),
+                        tool_finished_at_ms,
+                    );
+                    event.parent_event_id = Some(tool_event_id.clone());
+                    event
+                });
                 subagent_event.status = tool_status;
                 if !state.submission_id.is_empty() {
                     subagent_event.submission_id = Some(state.submission_id.clone());

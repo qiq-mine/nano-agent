@@ -11,9 +11,10 @@ use nano_prebuilt::{
     ProviderUsageState, ToolCall, ToolRegistry,
 };
 use nano_runtime::{
-    ExecutionStore, MemoryExecutionStore, PolicyEngine, PolicyRule, PolicyRuleDecision,
-    SessionManager, SqliteExecutionStore, SubAgentSpec, TraceEvent, TraceEventKind, TraceStatus,
-    TraceTreeNode, TraceUsage, UsageTotals, build_trace_tree, create_deep_agent,
+    ExecutionStore, MemoryExecutionStore, PolicyEngine, PolicyRule, PolicyRuleDecision, Principal,
+    SessionManager, SqliteExecutionStore, SubAgentBudgets, SubAgentCreationGrant, SubAgentSpec,
+    TraceEvent, TraceEventKind, TraceStatus, TraceTreeNode, TraceUsage, UsageTotals,
+    build_trace_tree, create_deep_agent,
 };
 use nano_types::Result;
 
@@ -124,6 +125,7 @@ fn worker_spec() -> SubAgentSpec {
             Ok(Message::assistant("worker result"))
         }))),
         max_steps: Some(2),
+        budgets: SubAgentBudgets::default(),
     }
 }
 
@@ -139,6 +141,18 @@ async fn session_trace_records_model_tool_and_subagent_with_tree_and_filters() {
         .compile()
         .expect("compile");
     let session = SessionManager::new(agent, None).create("trace-session");
+    session
+        .grant_subagent_creation(SubAgentCreationGrant::new(
+            "trace-session",
+            vec!["worker".into()],
+            4,
+            2,
+            SubAgentBudgets::default(),
+            Principal::default(),
+            u64::MAX,
+        ))
+        .await
+        .expect("creation grant");
     session.send("start").await.expect("send");
     let first_submission = session
         .binding()
@@ -240,7 +254,16 @@ async fn session_trace_records_model_tool_and_subagent_with_tree_and_filters() {
         tool_root.children[0].event.event_id, subagent.event_id,
         "subagent event must nest under its parent"
     );
-    assert!(tool_root.children[0].children.is_empty());
+    let child_model = tool_root.children[0]
+        .children
+        .iter()
+        .find(|node| node.event.kind == TraceEventKind::Model)
+        .expect("child model trace event nests under subagent");
+    assert_eq!(
+        child_model.event.parent_event_id.as_deref(),
+        Some(subagent.event_id.as_str())
+    );
+    assert_ne!(child_model.event.session_id, "trace-session");
 
     let filtered = session
         .trace_for_submission(&first_submission)
