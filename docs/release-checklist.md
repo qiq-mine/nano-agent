@@ -42,3 +42,5 @@ cargo publish -p <crate-name> --dry-run --locked --registry crates-io
 `nano-agent` 的 readme 指向仓库根目录的 `README.md`。
 
 TypeScript SDK 不在 crates.io 发布；发布前运行 `cd sdk/typescript && npm ci && npm run typecheck && npm test`（依赖变更时先用 `npm install` 更新已提交的 `package-lock.json`）。`@nano-agent/sdk` 若发布到 npm，发布前需另行复核包名与 registry 配置。
+
+发布前同时运行 `cargo run -p nano-agent --example full_app --locked` 与 `cargo test -p nano-agent --test full_app --locked`，确认 Builder skill 通过 `SkillEvaluator`、文档链接与完整示例可用。
