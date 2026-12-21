@@ -19,6 +19,7 @@ pub mod execution_store_sqlite;
 pub mod grant;
 pub mod guardrail;
 pub mod hard_floor;
+pub mod intake;
 pub mod journal;
 pub mod journal_gate;
 pub mod memory;
@@ -70,6 +71,11 @@ pub use execution_store_sqlite::SqliteExecutionStore;
 pub use grant::{DEFAULT_GRANT_TTL_MS, Grant, GrantScope, MAX_GRANT_TTL_MS, grant_matches};
 pub use guardrail::GuardrailMiddleware;
 pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
+pub use intake::{
+    EvalCase, EvalCaseResult, EvalRunResult, IntakeAssessment, IntakeRisk, IntakeVerdict,
+    analyze_with_rules, decide_verdict, detect_risk, eval_cases, evaluate_intake, run_eval_suite,
+    score_assessment, workspace_members,
+};
 pub use journal::{
     ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding, ToolExecution,
     ToolExecutionState, execution_id,

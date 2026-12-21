@@ -1222,7 +1222,7 @@ impl Middleware for PolicyMiddleware {
         if let Ok(state) = HarnessState::from_state(ctx.node_ctx.state()) {
             context.apply_provenance(&ProvenanceSnapshot::from_state(&state));
         }
-        Box::pin(self.evaluate_with_approval(ctx, call, &context, 0)).await
+        Box::pin(self.evaluate_with_approval(ctx, call, &context, 0, None)).await
     }
 }
 
@@ -1233,6 +1233,7 @@ impl PolicyMiddleware {
         call: &mut ToolCall,
         context: &PolicyContext,
         edit_rounds: u32,
+        previous_arguments: Option<Value>,
     ) -> NodeResult<ToolGate> {
         let descriptor = self.descriptor_for_call(&call.name);
         let engine = self.engine_for_session(&context.session_id).await?;
@@ -1270,7 +1271,14 @@ impl PolicyMiddleware {
                     descriptor: &descriptor,
                     edit_rounds,
                 };
-                Box::pin(self.request_approval(turn, call, &evaluation, reason)).await
+                Box::pin(self.request_approval(
+                    turn,
+                    call,
+                    &evaluation,
+                    reason,
+                    previous_arguments.as_ref(),
+                ))
+                .await
             }
         }
     }
@@ -1281,6 +1289,7 @@ impl PolicyMiddleware {
         call: &mut ToolCall,
         evaluation: &crate::builtin::policy::PolicyEvaluation,
         reason: &str,
+        previous_arguments: Option<&Value>,
     ) -> NodeResult<ToolGate> {
         let args_hash = evaluation
             .args_hash
@@ -1305,12 +1314,21 @@ impl PolicyMiddleware {
             )));
         }
         let interrupt_index = turn.ctx.node_ctx.interrupt_call_index();
-        let answer =
-            turn.ctx
-                .node_ctx
-                .interrupt(serde_json::to_value(&pending.payload).map_err(|error| {
-                    NodeError::failed(format!("failed to encode approval request: {error}"))
-                })?)?;
+        let already_answered = turn
+            .ctx
+            .node_ctx
+            .resume_values()
+            .get(interrupt_index)
+            .is_some();
+        let display = tool_approval_display(&pending.payload, &call.arguments, previous_arguments);
+        if !already_answered {
+            emit_tool_approval_surface(turn.ctx.node_ctx, &display)?;
+        }
+        let payload = tool_approval_interrupt_payload(&pending.payload, &display)?;
+        let answer = turn
+            .ctx
+            .node_ctx
+            .interrupt_with_response_schema(payload, nano_a2ui::tool_approval_response_schema())?;
         let replay = turn.ctx.node_ctx.resume_values().len() > interrupt_index + 1;
         Box::pin(self.apply_resume(turn, call, answer, replay)).await
     }
@@ -1521,9 +1539,17 @@ impl PolicyMiddleware {
                 PolicyOrigin::Approval,
             )));
         };
+        let previous_arguments = call.arguments.clone();
         call.arguments = arguments.clone();
         // Re-run Policy v2 and taint guardrails after an edit.
-        Box::pin(self.evaluate_with_approval(turn.ctx, call, turn.context, next_rounds)).await
+        Box::pin(self.evaluate_with_approval(
+            turn.ctx,
+            call,
+            turn.context,
+            next_rounds,
+            Some(previous_arguments),
+        ))
+        .await
     }
 
     async fn persist_session_grant(
@@ -1740,6 +1766,57 @@ fn deny_graph_error(error: &GraphError) -> ToolOutput {
         state_updates: Default::default(),
         is_error: true,
     }
+}
+
+fn tool_approval_display(
+    request: &ApprovalRequest,
+    arguments: &Value,
+    previous_arguments: Option<&Value>,
+) -> nano_a2ui::ToolApprovalDisplay {
+    let arguments = redact_arguments(arguments);
+    let previous = previous_arguments.map(redact_arguments);
+    nano_a2ui::ToolApprovalDisplay {
+        approval_id: request.approval_id.clone(),
+        args_hash: request.args_hash.clone(),
+        nonce: request.nonce.clone(),
+        expires_at_ms: request.expires_at_ms,
+        tool_name: request.tool_name.clone(),
+        arguments: arguments.clone(),
+        reason: request.reason.clone(),
+        risk: request.risk.clone(),
+        diff: nano_a2ui::argument_diff(&request.tool_name, &arguments, previous.as_ref()),
+        grant_scope: request
+            .grant_scope_offer
+            .as_ref()
+            .map(|scope| serde_json::to_value(scope).unwrap_or(Value::Null)),
+    }
+}
+
+fn emit_tool_approval_surface(
+    ctx: &nano_engine::NodeContext,
+    display: &nano_a2ui::ToolApprovalDisplay,
+) -> NodeResult<()> {
+    let modes = ctx.writer().modes();
+    if modes.contains(nano_stream::StreamMode::A2ui)
+        || modes.contains(nano_stream::StreamMode::Custom)
+    {
+        nano_a2ui::try_send_all(ctx, &nano_a2ui::tool_approval_messages(display))?;
+    }
+    Ok(())
+}
+
+fn tool_approval_interrupt_payload(
+    request: &ApprovalRequest,
+    display: &nano_a2ui::ToolApprovalDisplay,
+) -> NodeResult<Value> {
+    let mut payload = serde_json::to_value(request).map_err(|error| {
+        NodeError::failed(format!("failed to encode approval request: {error}"))
+    })?;
+    if let Value::Object(map) = &mut payload {
+        map.extend(nano_a2ui::tool_approval_interrupt_fields(display));
+        map.insert("arguments_preview".into(), display.arguments.clone());
+    }
+    Ok(payload)
 }
 
 fn deny_output(reason: &str, error_code: Option<ErrorCode>, origin: PolicyOrigin) -> ToolOutput {
