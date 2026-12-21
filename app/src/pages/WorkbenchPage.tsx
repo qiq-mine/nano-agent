@@ -256,38 +256,39 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
               {inboxCount}
             </span>
           ) : null}
+          {view === 'sessions' ? (
+            <button
+              type="button"
+              onClick={() => setRightDrawer(true)}
+              aria-label={`打开审批与详情（${inboxCount} 等待批准）`}
+              className="wb-btn-approve flex h-8 items-center gap-1.5 px-2.5 text-[12px] font-semibold"
+            >
+              <PanelRightOpen size={14} />
+              审批
+              {inboxCount > 0 ? (
+                <span className="rounded-full bg-[var(--color-warning)] px-1.5 py-0.5 text-[10.5px] font-bold text-[var(--color-canvas)]">
+                  {inboxCount}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
         </div>
 
         <main className="min-h-0 flex-1">{mainContent}</main>
       </div>
 
-      {/* 桌面右栏（会话/收件箱视图显示） */}
+      {/* 桌面右栏（≥1024px，会话/收件箱视图显示） */}
       {view === 'sessions' || view === 'inbox' ? (
-        <div className="hidden xl:flex">
+        <div className="hidden lg:flex">
           <div className="w-[348px]">{rightPanel}</div>
         </div>
       ) : null}
 
-      {/* <1024px：右栏变底部抽屉 */}
+      {/* <1024px：右栏变底部抽屉，入口在移动端顶栏 */}
       {view === 'sessions' && transcript ? (
-        <div className="xl:hidden">
-          <button
-            type="button"
-            onClick={() => setRightDrawer(true)}
-            aria-label={`打开审批与详情（${inboxCount} 等待批准）`}
-            className="wb-btn-approve fixed bottom-16 right-4 z-30 flex h-11 items-center gap-2 px-4 text-[13px] font-semibold shadow-none lg:bottom-6"
-          >
-            <PanelRightOpen size={15} />
-            审批与详情
-            {inboxCount > 0 ? (
-              <span className="rounded-full bg-[var(--color-warning)] px-1.5 py-0.5 text-[11px] font-bold text-[var(--color-canvas)]">
-                {inboxCount}
-              </span>
-            ) : null}
-          </button>
-
+        <div className="lg:hidden">
           {rightDrawer ? (
-            <div className="fixed inset-0 z-40 xl:hidden">
+            <div className="fixed inset-0 z-40 lg:hidden">
               <div
                 className="absolute inset-0 bg-black/30"
                 onClick={() => setRightDrawer(false)}
@@ -326,13 +327,13 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
         </div>
       ) : null}
 
-      {/* 窄屏收件箱快捷入口（无右栏浮窗时） */}
+      {/* 窄屏（<1024px）非会话视图的收件箱快捷入口 */}
       {view !== 'sessions' && view !== 'inbox' && inboxCount > 0 ? (
         <button
           type="button"
           onClick={() => navigate('inbox')}
           aria-label="前往收件箱处理等待批准"
-          className="wb-btn-approve fixed bottom-6 right-4 z-30 flex h-11 items-center gap-2 px-4 text-[13px] font-semibold xl:hidden"
+          className="wb-btn-approve fixed bottom-6 right-4 z-30 flex h-11 items-center gap-2 px-4 text-[13px] font-semibold lg:hidden"
         >
           <Inbox size={15} />
           收件箱
