@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use nano_engine::{NodeError, NodeResult};
+use nano_graph::GraphState;
 use nano_prebuilt::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
 use nano_types::{ErrorCode, GraphError};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,9 @@ use crate::hard_floor::{
     canonicalize_hard_floor_path, command_hits_hard_floor, path_hits_hard_floor,
 };
 use crate::middleware::{Middleware, ToolGate};
+use crate::provenance::{ContentSource, ProvenanceSnapshot, args_clearly_from_untrusted};
 use crate::reviewer::{DEFAULT_REVIEWER_TIMEOUT_MS, Reviewer, ReviewerCircuit, apply_reviewer};
+use crate::state::HarnessState;
 
 /// Why a [`PolicyDecision`] was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,8 +270,12 @@ pub struct PolicyInput {
     pub canonical_arguments: Value,
     /// Canonical argument hash.
     pub args_hash: String,
-    /// Content sources. Empty in P0a.
-    pub content_sources: Vec<String>,
+    /// Content sources. Mandatory from P0b.
+    pub content_sources: Vec<ContentSource>,
+    /// Untrusted text used to decide whether arguments clearly come from taint.
+    pub untrusted_content: Vec<String>,
+    /// Trusted text used to avoid tainting arguments the user already supplied.
+    pub trusted_content: Vec<String>,
     /// Explicit bypass. Still cannot cross a hard floor.
     pub bypass: bool,
 }
@@ -475,7 +482,11 @@ impl PolicyEngine {
         ctx: &PolicyContext,
     ) -> PolicyEvaluation {
         let (evaluation, input) = self.evaluate_without_reviewer(call, descriptor, ctx);
-        self.apply_bypass(evaluation, input.as_ref())
+        let evaluation = self.apply_bypass(evaluation, input.as_ref());
+        match input.as_ref() {
+            Some(input) => self.apply_taint(evaluation, input),
+            None => evaluation,
+        }
     }
 
     /// Evaluates `call` and, when enabled, consults the reviewer.
@@ -500,7 +511,11 @@ impl PolicyEngine {
             }
             None => evaluation,
         };
-        self.apply_bypass(evaluation, input.as_ref())
+        let evaluation = self.apply_bypass(evaluation, input.as_ref());
+        match input.as_ref() {
+            Some(input) => self.apply_taint(evaluation, input),
+            None => evaluation,
+        }
     }
 
     /// Evaluates a fully built [`PolicyInput`].
@@ -518,6 +533,8 @@ impl PolicyEngine {
             attendance: input.attendance,
             bypass: input.bypass,
             content_sources: input.content_sources.clone(),
+            untrusted_content: input.untrusted_content.clone(),
+            trusted_content: input.trusted_content.clone(),
         };
         let canonical = CanonicalCall {
             arguments: input.canonical_arguments.clone(),
@@ -525,7 +542,8 @@ impl PolicyEngine {
             bytes: Vec::new(),
         };
         let evaluation = self.evaluate_canonical(&call, &input.descriptor, &ctx, canonical);
-        self.apply_bypass(evaluation, Some(input))
+        let evaluation = self.apply_bypass(evaluation, Some(input));
+        self.apply_taint(evaluation, input)
     }
 
     /// Evaluates a fully built [`PolicyInput`] and consults the reviewer when enabled.
@@ -540,7 +558,8 @@ impl PolicyEngine {
             &self.reviewer_circuit,
         )
         .await;
-        self.apply_bypass(evaluation, Some(input))
+        let evaluation = self.apply_bypass(evaluation, Some(input));
+        self.apply_taint(evaluation, input)
     }
 
     fn evaluate_input_without_bypass(&self, input: &PolicyInput) -> PolicyEvaluation {
@@ -557,6 +576,8 @@ impl PolicyEngine {
             attendance: input.attendance,
             bypass: input.bypass,
             content_sources: input.content_sources.clone(),
+            untrusted_content: input.untrusted_content.clone(),
+            trusted_content: input.trusted_content.clone(),
         };
         let canonical = CanonicalCall {
             arguments: input.canonical_arguments.clone(),
@@ -625,6 +646,8 @@ impl PolicyEngine {
             canonical_arguments: canonical.arguments.clone(),
             args_hash: canonical.args_hash.clone(),
             content_sources: ctx.content_sources.clone(),
+            untrusted_content: ctx.untrusted_content.clone(),
+            trusted_content: ctx.trusted_content.clone(),
             bypass: ctx.bypass || self.bypass,
         }
     }
@@ -732,6 +755,36 @@ impl PolicyEngine {
         }
         evaluation
     }
+
+    fn apply_taint(&self, evaluation: PolicyEvaluation, input: &PolicyInput) -> PolicyEvaluation {
+        if !evaluation.decision.is_allow() {
+            return evaluation;
+        }
+        if input.descriptor.is_read_only() {
+            return evaluation;
+        }
+        if !args_clearly_from_untrusted(
+            &input.canonical_arguments,
+            &input.untrusted_content,
+            &input.trusted_content,
+        ) {
+            return evaluation;
+        }
+        let canonical = CanonicalCall {
+            arguments: input.canonical_arguments.clone(),
+            args_hash: input.args_hash.clone(),
+            bytes: Vec::new(),
+        };
+        self.finish(
+            PolicyDecision::Ask {
+                origin: PolicyOrigin::DefaultEffect,
+                reason: "untrusted content cannot drive a non-read tool without review".into(),
+            },
+            None,
+            input,
+            &canonical,
+        )
+    }
 }
 
 /// Extra evaluation context supplied by the runtime.
@@ -750,7 +803,20 @@ pub struct PolicyContext {
     /// Explicit bypass.
     pub bypass: bool,
     /// Content sources.
-    pub content_sources: Vec<String>,
+    pub content_sources: Vec<ContentSource>,
+    /// Untrusted text collected from tool, memory, and sub-agent sources.
+    pub untrusted_content: Vec<String>,
+    /// Trusted text collected from user, application, and system sources.
+    pub trusted_content: Vec<String>,
+}
+
+impl PolicyContext {
+    /// Fills content sources and taint corpora from harness state.
+    pub fn apply_provenance(&mut self, snapshot: &ProvenanceSnapshot) {
+        self.content_sources = snapshot.content_sources.clone();
+        self.untrusted_content = snapshot.untrusted_content.clone();
+        self.trusted_content = snapshot.trusted_content.clone();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -937,7 +1003,9 @@ fn hard_floor_hit_raw(call: &ToolCall, descriptor: &ToolDescriptor, ctx: &Policy
         tool_name: call.name.clone(),
         canonical_arguments: call.arguments.clone(),
         args_hash: String::new(),
-        content_sources: Vec::new(),
+        content_sources: ctx.content_sources.clone(),
+        untrusted_content: ctx.untrusted_content.clone(),
+        trusted_content: ctx.trusted_content.clone(),
         bypass: ctx.bypass,
     };
     hard_floor_reason(&input).is_some()
@@ -1150,6 +1218,9 @@ impl Middleware for PolicyMiddleware {
         let mut context = self.context.clone();
         if context.session_id.is_empty() {
             context.session_id = ctx.node_ctx.config().thread_id.clone().unwrap_or_default();
+        }
+        if let Ok(state) = HarnessState::from_state(ctx.node_ctx.state()) {
+            context.apply_provenance(&ProvenanceSnapshot::from_state(&state));
         }
         Box::pin(self.evaluate_with_approval(ctx, call, &context, 0)).await
     }
@@ -1451,8 +1522,7 @@ impl PolicyMiddleware {
             )));
         };
         call.arguments = arguments.clone();
-        // Re-run Policy v2, including hard floors. Guardrail middleware lands in P0b;
-        // this re-evaluation is the current guardrail surface after an edit.
+        // Re-run Policy v2 and taint guardrails after an edit.
         Box::pin(self.evaluate_with_approval(turn.ctx, call, turn.context, next_rounds)).await
     }
 

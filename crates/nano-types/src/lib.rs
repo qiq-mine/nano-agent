@@ -30,6 +30,7 @@ pub use policy::{CachePolicy, RefreshOn, RetryPolicy, TimeoutPolicy};
 pub use send::Send;
 pub use snapshot::{StateSnapshot, TaskSnapshot};
 pub use stream::{
-    CheckpointPayload, DebugEvent, DebugEventKind, StreamMode, StreamPart, TaskPayload,
-    TaskResultPayload, TaskStreamEvent, ToolStreamEvent, UnknownStreamMode,
+    CheckpointPayload, DebugEvent, DebugEventKind, StreamEnvelope, StreamMode, StreamPart,
+    TaskPayload, TaskResultPayload, TaskStreamEvent, ToolStreamEvent, UnknownStreamMode,
+    stream_commit_flags,
 };

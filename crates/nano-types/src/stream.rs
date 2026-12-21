@@ -222,6 +222,96 @@ pub enum ToolStreamEvent {
     },
 }
 
+/// Envelope attached to every 0.2.0 session stream event.
+///
+/// Existing [`StreamPart`] `type` / `ns` / payload stay inside [`Self::part`].
+/// Clients deduplicate on `(session_id, seq)` or `event_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamEnvelope {
+    /// Stable event identifier.
+    pub event_id: String,
+    /// Monotonic sequence number within [`Self::session_id`].
+    pub seq: u64,
+    /// Session / thread identifier.
+    pub session_id: String,
+    /// Turn identifier, when a submission is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+    /// Model attempt identifier, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Internal tool execution identifier, when the event is tool-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    /// `true` when the event is not yet checkpointed or journal-committed.
+    pub provisional: bool,
+    /// `true` when the event is a committed result. Mutually exclusive with [`Self::provisional`].
+    pub committed: bool,
+    /// Event timestamp in Unix milliseconds.
+    pub ts_ms: u64,
+    /// Existing stream fragment.
+    pub part: StreamPart,
+}
+
+impl StreamEnvelope {
+    /// Builds an envelope and enforces the provisional / committed split.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event_id: impl Into<String>,
+        seq: u64,
+        session_id: impl Into<String>,
+        submission_id: Option<String>,
+        attempt_id: Option<String>,
+        execution_id: Option<String>,
+        ts_ms: u64,
+        part: StreamPart,
+    ) -> Self {
+        let (provisional, committed) = stream_commit_flags(&part);
+        Self {
+            event_id: event_id.into(),
+            seq,
+            session_id: session_id.into(),
+            submission_id,
+            attempt_id,
+            execution_id,
+            provisional,
+            committed,
+            ts_ms,
+            part,
+        }
+    }
+
+    /// Dedup key using session and sequence.
+    pub fn seq_key(&self) -> (&str, u64) {
+        (&self.session_id, self.seq)
+    }
+}
+
+/// Returns `(provisional, committed)` for a stream fragment.
+///
+/// Streaming tokens and tool stdout deltas are provisional. Checkpoint, values,
+/// updates, and finished tool results are committed.
+pub fn stream_commit_flags(part: &StreamPart) -> (bool, bool) {
+    match part {
+        StreamPart::Messages { .. } => (true, false),
+        StreamPart::Tools { data, .. } => match data {
+            ToolStreamEvent::ToolStarted { .. } | ToolStreamEvent::ToolOutputDelta { .. } => {
+                (true, false)
+            }
+            ToolStreamEvent::ToolFinished { .. } | ToolStreamEvent::ToolError { .. } => {
+                (false, true)
+            }
+        },
+        StreamPart::Custom { .. }
+        | StreamPart::Tasks { .. }
+        | StreamPart::Debug { .. }
+        | StreamPart::A2ui { .. } => (true, false),
+        StreamPart::Values { .. } | StreamPart::Updates { .. } | StreamPart::Checkpoints { .. } => {
+            (false, true)
+        }
+    }
+}
+
 /// A single event emitted while streaming a graph run.
 ///
 /// Serializes as a JSON object with a `type` discriminator matching the
@@ -477,6 +567,86 @@ mod tests {
             },
             "a2ui",
         );
+    }
+
+    #[test]
+    fn stream_envelope_marks_tokens_provisional_and_values_committed() {
+        let token = StreamEnvelope::new(
+            "evt-1",
+            1,
+            "session-a",
+            Some("sub-1".into()),
+            Some("attempt-1".into()),
+            None,
+            10,
+            StreamPart::Messages {
+                ns: Vec::new(),
+                data: (json!("hi"), json!({ "node": "model" })),
+            },
+        );
+        assert!(token.provisional);
+        assert!(!token.committed);
+        assert_eq!(token.seq_key(), ("session-a", 1));
+
+        let committed = StreamEnvelope::new(
+            "evt-2",
+            2,
+            "session-a",
+            Some("sub-1".into()),
+            Some("attempt-1".into()),
+            None,
+            11,
+            StreamPart::Values {
+                ns: Vec::new(),
+                data: json!({ "ok": true }),
+                interrupts: Vec::new(),
+            },
+        );
+        assert!(!committed.provisional);
+        assert!(committed.committed);
+
+        let delta = StreamEnvelope::new(
+            "evt-3",
+            3,
+            "session-a",
+            None,
+            None,
+            Some("exec-1".into()),
+            12,
+            StreamPart::Tools {
+                ns: Vec::new(),
+                data: ToolStreamEvent::ToolOutputDelta {
+                    tool_call_id: "c".into(),
+                    delta: json!("chunk"),
+                },
+            },
+        );
+        assert!(delta.provisional);
+        assert!(!delta.committed);
+
+        let finished = StreamEnvelope::new(
+            "evt-4",
+            4,
+            "session-a",
+            None,
+            None,
+            Some("exec-1".into()),
+            13,
+            StreamPart::Tools {
+                ns: Vec::new(),
+                data: ToolStreamEvent::ToolFinished {
+                    tool_call_id: "c".into(),
+                    output: json!({ "ok": true }),
+                },
+            },
+        );
+        assert!(!finished.provisional);
+        assert!(finished.committed);
+
+        let encoded = serde_json::to_value(&finished).expect("serialize envelope");
+        let decoded: StreamEnvelope =
+            serde_json::from_value(encoded).expect("deserialize envelope");
+        assert_eq!(decoded, finished);
     }
 
     #[test]

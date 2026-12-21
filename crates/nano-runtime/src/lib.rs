@@ -17,6 +17,7 @@ pub mod execution_store;
 pub mod execution_store_postgres;
 pub mod execution_store_sqlite;
 pub mod grant;
+pub mod guardrail;
 pub mod hard_floor;
 pub mod journal;
 pub mod journal_gate;
@@ -24,8 +25,10 @@ pub mod memory;
 pub mod middleware;
 pub mod profile;
 pub mod prompt;
+pub mod provenance;
 pub mod reviewer;
 pub mod session;
+pub mod session_stream;
 pub mod skills;
 pub mod state;
 
@@ -65,6 +68,7 @@ pub use execution_store::{ExecutionStore, MemoryExecutionStore};
 pub use execution_store_postgres::PostgresExecutionStore;
 pub use execution_store_sqlite::SqliteExecutionStore;
 pub use grant::{DEFAULT_GRANT_TTL_MS, Grant, GrantScope, MAX_GRANT_TTL_MS, grant_matches};
+pub use guardrail::GuardrailMiddleware;
 pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
 pub use journal::{
     ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding, ToolExecution,
@@ -73,18 +77,23 @@ pub use journal::{
 pub use journal_gate::StoreToolJournal;
 pub use memory::MemoryMiddleware;
 pub use middleware::{
-    HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
+    BoundaryContext, HarnessContext, InputEvent, Middleware, MiddlewareStack, ModelCallRequest,
+    OutputEvent, StateUpdates, ToolGate,
 };
 pub use nano_prebuilt::ExecutionLocation;
 pub use profile::{
     Mount, NetworkPolicy, PathAccess, ResourceLimits, RuntimeProfile, SecretInjection,
 };
 pub use prompt::build_harness_prompt;
+pub use provenance::{
+    ContentSource, MEMORY_CORPUS_KEY, ProvenanceSnapshot, args_clearly_from_untrusted,
+};
 pub use reviewer::{
     DEFAULT_REVIEWER_TIMEOUT_MS, REVIEWER_DENY_CIRCUIT_THRESHOLD, Reviewer, ReviewerCircuit,
     ReviewerDecision, ReviewerError,
 };
 pub use session::{Session, SessionManager};
+pub use session_stream::{EnvelopeStream, dedup_envelopes};
 pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{
     CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem, TodoStatus, UsageTotals,

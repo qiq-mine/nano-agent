@@ -280,6 +280,7 @@ async fn sqlite_journal_shares_checkpoint_database_and_survives_reopen() {
                 definition_id: "nano-agent".into(),
                 definition_hash: "abc".into(),
                 submission_id: Some("sub".into()),
+                last_stream_seq: 0,
             })
             .await
             .expect("binding");

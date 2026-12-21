@@ -6,9 +6,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nano_engine::{NodeContext, NodeResult};
 use nano_prebuilt::{ModelOutput, Tool, ToolCall, ToolContext, ToolDefinition, ToolOutput};
-use nano_types::Result;
+use nano_types::{Result, StreamEnvelope};
 use serde_json::Value;
 
+use crate::provenance::ContentSource;
 use crate::state::{HarnessState, MessageDelta};
 
 /// Runtime context shared by middleware hooks.
@@ -48,6 +49,32 @@ pub enum ToolGate {
     Proceed,
     /// Skip tool execution and use this result.
     ShortCircuit(ToolOutput),
+}
+
+/// Input presented at the session boundary.
+#[derive(Clone, Debug)]
+pub struct InputEvent {
+    /// Raw input text.
+    pub text: String,
+    /// Declared content source.
+    pub source: ContentSource,
+}
+
+/// Output presented before it is committed to the client.
+#[derive(Clone, Debug)]
+pub struct OutputEvent {
+    /// Output text or serialized payload.
+    pub text: String,
+    /// Declared content source.
+    pub source: ContentSource,
+}
+
+/// Context for input, output, and event guardrail hooks.
+pub struct BoundaryContext<'a> {
+    /// Session identifier, when known.
+    pub session_id: Option<&'a str>,
+    /// Current harness state snapshot.
+    pub state: &'a HarnessState,
 }
 
 /// Composable unit of harness behavior.
@@ -101,6 +128,32 @@ pub trait Middleware: Send + Sync {
         _call: &ToolCall,
         _output: &mut ToolOutput,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Hook invoked before session input is accepted.
+    ///
+    /// Guardrails must be safe to run more than once for cancel, reconnect, and
+    /// restore checks.
+    async fn before_input(
+        &self,
+        _ctx: &BoundaryContext<'_>,
+        _input: &mut InputEvent,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Hook invoked before output is released to the client.
+    async fn before_output(
+        &self,
+        _ctx: &BoundaryContext<'_>,
+        _output: &mut OutputEvent,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Hook invoked for each stream envelope.
+    async fn on_event(&self, _ctx: &BoundaryContext<'_>, _event: &StreamEnvelope) -> Result<()> {
         Ok(())
     }
 }
@@ -216,6 +269,38 @@ impl MiddlewareStack {
     ) -> Result<()> {
         for middleware in self.middlewares.iter().rev() {
             middleware.after_tool(ctx, call, output).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `before_input` in registration order.
+    pub async fn before_input(
+        &self,
+        ctx: &BoundaryContext<'_>,
+        input: &mut InputEvent,
+    ) -> Result<()> {
+        for middleware in &self.middlewares {
+            middleware.before_input(ctx, input).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `before_output` in reverse registration order.
+    pub async fn before_output(
+        &self,
+        ctx: &BoundaryContext<'_>,
+        output: &mut OutputEvent,
+    ) -> Result<()> {
+        for middleware in self.middlewares.iter().rev() {
+            middleware.before_output(ctx, output).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `on_event` in registration order.
+    pub async fn on_event(&self, ctx: &BoundaryContext<'_>, event: &StreamEnvelope) -> Result<()> {
+        for middleware in &self.middlewares {
+            middleware.on_event(ctx, event).await?;
         }
         Ok(())
     }
