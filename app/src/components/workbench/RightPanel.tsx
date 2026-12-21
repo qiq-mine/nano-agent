@@ -81,7 +81,7 @@ export function RightPanel({
             return (
               <li key={entry.event_id} className="wb-row flex items-center gap-2.5 text-[12px]">
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dotClass}`} aria-hidden="true" />
-                <span className={`w-9 shrink-0 font-medium ${meta.textClass}`}>{meta.label}</span>
+                <span className={`shrink-0 font-medium ${meta.textClass}`}>{meta.label}</span>
                 <code className="wb-mono min-w-0 flex-1 truncate text-[11.5px] text-[var(--color-ink)]">
                   {entry.tool}
                 </code>

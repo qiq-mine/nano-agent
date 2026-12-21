@@ -11,6 +11,7 @@ interface PaletteApprovalItem {
   command: string;
   execution_id: string;
   risk: string;
+  resolved: boolean;
 }
 
 interface PaletteSessionItem {
@@ -55,16 +56,15 @@ export function CommandPalette({
   const listRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo<PaletteItem[]>(() => {
-    const pendingApprovals: PaletteItem[] = approvals
-      .filter((a) => a.status === 'pending')
-      .map((a) => ({
-        kind: 'approval' as const,
-        approval_id: a.approval_id,
-        tool: a.tool,
-        command: a.command,
-        execution_id: a.execution_id,
-        risk: a.risk,
-      }));
+    const approvalItems: PaletteItem[] = approvals.map((a) => ({
+      kind: 'approval' as const,
+      approval_id: a.approval_id,
+      tool: a.tool,
+      command: a.command,
+      execution_id: a.execution_id,
+      risk: a.risk,
+      resolved: a.status !== 'pending',
+    }));
     const sessionItems: PaletteItem[] = sessions.map((s) => ({
       kind: 'session' as const,
       session_id: s.session_id,
@@ -79,7 +79,7 @@ export function CommandPalette({
         ['sessions', '会话'],
       ] as Array<[WorkbenchView, string]>
     ).map(([view, label]) => ({ kind: 'view' as const, view, label }));
-    return [...pendingApprovals, ...sessionItems, ...viewItems];
+    return [...approvalItems, ...sessionItems, ...viewItems];
   }, [approvals, sessions]);
 
   const filtered = useMemo(() => {
@@ -216,6 +216,7 @@ export function CommandPalette({
                       <span className="wb-mono text-[12.5px]">{item.command}</span>
                       <span className="ml-2 text-[11px] text-[var(--color-muted)]">
                         {item.tool} · {item.execution_id}
+                        {item.resolved ? ' · 已处理' : ''}
                       </span>
                     </span>
                   ) : item.kind === 'session' ? (
