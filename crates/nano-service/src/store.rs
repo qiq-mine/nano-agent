@@ -309,9 +309,15 @@ impl PostgresServiceStore {
             let _ = connection.await;
         });
         client
-            .batch_execute(POSTGRES_SCHEMA)
+            .batch_execute("SELECT pg_advisory_lock(hashtext('nano_service_schema'))")
             .await
             .map_err(pg_error)?;
+        let schema_result = client.batch_execute(POSTGRES_SCHEMA).await;
+        let unlock_result = client
+            .batch_execute("SELECT pg_advisory_unlock(hashtext('nano_service_schema'))")
+            .await;
+        schema_result.map_err(pg_error)?;
+        unlock_result.map_err(pg_error)?;
         Ok(Self {
             client: AsyncMutex::new(client),
         })
