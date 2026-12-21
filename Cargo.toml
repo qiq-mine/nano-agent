@@ -32,6 +32,7 @@ nano-openai = { version = "0.2.0", path = "crates/nano-openai" }
 nano-a2ui = { version = "0.2.0", path = "crates/nano-a2ui" }
 nano-mcp = { version = "0.2.0", path = "crates/nano-mcp" }
 nano-provider = { version = "0.2.0", path = "crates/nano-provider" }
+nano-service = { version = "0.2.0", path = "crates/nano-service" }
 nano-runtime = { version = "0.2.0", path = "crates/nano-runtime" }
 nano-store-sqlite = { version = "0.2.0", path = "crates/nano-store-sqlite" }
 async-trait = "0.1"
