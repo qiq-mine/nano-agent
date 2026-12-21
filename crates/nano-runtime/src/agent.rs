@@ -46,6 +46,7 @@ use crate::prompt::build_harness_prompt;
 use crate::provenance::{ContentSource, MEMORY_CORPUS_KEY};
 use crate::reviewer::Reviewer;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
+use crate::trace::{TraceEvent, TraceEventKind, TraceStatus, TraceUsage};
 
 /// Builder for [`DeepAgent`].
 pub struct DeepAgentBuilder {
@@ -639,6 +640,34 @@ struct AgentRuntime {
 }
 
 impl AgentRuntime {
+    async fn record_trace(&self, event: TraceEvent) {
+        if let Err(error) = self.execution_store.append_trace(event.clone()).await {
+            let mut audit = AuditEvent::new(
+                AuditEventKind::TraceDegraded,
+                &self.audit_identity,
+                event.session_id.clone(),
+                self.clock.now_ms(),
+                "degraded",
+                "trace",
+            );
+            audit.submission_id = event.submission_id.clone();
+            audit.attempt_id = event.attempt_id.clone();
+            audit.execution_id = event.execution_id.clone();
+            audit.error_code = Some("TRACE_DEGRADED".into());
+            audit.result_summary = Some(json!({
+                "kind": event.kind.as_str(),
+                "name": event.name,
+                "error": error.to_string(),
+            }));
+            let _ = self.execution_store.append_audit(audit).await;
+            eprintln!(
+                "trace_degraded kind={} name={} error={error}",
+                event.kind.as_str(),
+                event.name
+            );
+        }
+    }
+
     async fn call_model(&self, ctx: &NodeContext, state: HarnessState) -> NodeResult<NodeOutput> {
         let harness_ctx = HarnessContext {
             node_ctx: ctx,
@@ -670,11 +699,92 @@ impl AgentRuntime {
             tools: &req.tools,
             writer: ctx.writer(),
         };
-        let mut output = self
+        let attempt_id = format!(
+            "attempt-{}",
+            sha256_hex(
+                format!(
+                    "{}:{}:{}",
+                    ctx.config().thread_id.as_deref().unwrap_or("thread"),
+                    ctx.task_id(),
+                    ctx.step()
+                )
+                .as_bytes()
+            )
+        );
+        let session_id = ctx.config().thread_id.clone().unwrap_or_default();
+        let model_started_at_ms = self.clock.now_ms();
+        let mut output = match self
             .model
             .invoke_response(&model_messages, &model_ctx)
             .await
-            .map_err(|error| NodeError::failed(error.to_string()))?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                let finished_at_ms = self.clock.now_ms();
+                let mut event = TraceEvent::started(
+                    TraceEventKind::Model,
+                    self.model.definition_model_name(),
+                    session_id.clone(),
+                    finished_at_ms,
+                );
+                event.status = TraceStatus::Failed;
+                if !state.submission_id.is_empty() {
+                    event.submission_id = Some(state.submission_id.clone());
+                }
+                event.attempt_id = Some(attempt_id.clone());
+                event.duration_ms = Some(finished_at_ms.saturating_sub(model_started_at_ms));
+                event.attributes = json!({
+                    "provider": self.model.definition_provider(),
+                    "model": self.model.definition_model_name(),
+                    "error_code": error.error_code().as_str(),
+                    "usage_state": "unknown",
+                });
+                self.record_trace(event).await;
+                return Err(NodeError::failed(error.to_string()));
+            }
+        };
+        let model_finished_at_ms = self.clock.now_ms();
+        let trace_model = output
+            .model
+            .clone()
+            .unwrap_or_else(|| self.model.definition_model_name().to_owned());
+        let trace_provider = output
+            .provider_diagnostics
+            .as_ref()
+            .map(|diagnostics| diagnostics.provider.clone())
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or_else(|| self.model.definition_provider().to_owned());
+        let usage = TraceUsage::from_model_usage(output.usage.as_ref());
+        let mut model_event = TraceEvent::started(
+            TraceEventKind::Model,
+            trace_model.clone(),
+            session_id.clone(),
+            model_finished_at_ms,
+        );
+        model_event.status = TraceStatus::Succeeded;
+        if !state.submission_id.is_empty() {
+            model_event.submission_id = Some(state.submission_id.clone());
+        }
+        model_event.attempt_id = Some(attempt_id.clone());
+        model_event.duration_ms = Some(model_finished_at_ms.saturating_sub(model_started_at_ms));
+        model_event.usage = usage;
+        model_event.retry_count = output
+            .provider_diagnostics
+            .as_ref()
+            .map(|diagnostics| diagnostics.attempt.saturating_sub(1))
+            .unwrap_or(0);
+        model_event.diagnostics = output.provider_diagnostics.clone();
+        model_event.attributes = json!({
+            "provider": trace_provider,
+            "model": trace_model,
+            "finish_reason": output.finish_reason.clone(),
+            "request_id": output.id.clone(),
+            "usage_state": if usage.is_unknown() { "unknown" } else { "known" },
+            "message_count": model_messages.len(),
+            "tool_count": req.tools.len(),
+        });
+        self.record_trace(model_event).await;
+
         let mut updates = StateUpdates::default();
         self.stack
             .after_model(&harness_ctx, &mut output, &mut updates)
@@ -751,24 +861,13 @@ impl AgentRuntime {
             model_calls: 1,
             ..UsageTotals::default()
         };
-        if let Some(model_usage) = output.usage {
+        if let Some(model_usage) = &output.usage {
+            usage.usage_reported = true;
             usage.prompt_tokens = model_usage.prompt_tokens;
             usage.completion_tokens = model_usage.completion_tokens;
             usage.total_tokens = model_usage.total_tokens;
         }
         node_output = node_output.with_update("usage", json!(usage));
-        let attempt_id = format!(
-            "attempt-{}",
-            sha256_hex(
-                format!(
-                    "{}:{}:{}",
-                    ctx.config().thread_id.as_deref().unwrap_or("thread"),
-                    ctx.task_id(),
-                    ctx.step()
-                )
-                .as_bytes()
-            )
-        );
         node_output = node_output.with_update("attempt_id", json!(attempt_id));
         if state.definition_hash.is_empty() {
             node_output =
@@ -992,12 +1091,19 @@ impl AgentRuntime {
             let mut call_mut = call.clone();
             let identity = identity_for_call(ctx, &call, index as u32);
             let execution_id = identity.execution_id();
+            let tool_started_at_ms = self.clock.now_ms();
+            let args_hash = args_hash_for(&call);
+            let execution_location = self
+                .tools
+                .get(&call.name)
+                .map(|tool| tool.descriptor().execution_location)
+                .unwrap_or(nano_prebuilt::ExecutionLocation::ApplicationCallback);
             let decision = lookup_or_propose(
                 self.execution_store.as_ref(),
                 self.clock.as_ref(),
                 &identity,
                 &call,
-                &args_hash_for(&call),
+                &args_hash,
                 ctx.resumed(),
             )
             .await
@@ -1075,6 +1181,70 @@ impl AgentRuntime {
                 .after_tool(&tool_ctx, &call_mut, &mut output)
                 .await
                 .map_err(|error| NodeError::failed(error.to_string()))?;
+            let tool_finished_at_ms = self.clock.now_ms();
+            let error_code = output
+                .content
+                .get("error_code")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let tool_status = if error_code.as_deref() == Some("UNKNOWN_OUTCOME") {
+                TraceStatus::Unknown
+            } else if output.is_error {
+                TraceStatus::Failed
+            } else {
+                TraceStatus::Succeeded
+            };
+            let session_id = ctx.config().thread_id.clone().unwrap_or_default();
+            let mut tool_event = TraceEvent::started(
+                TraceEventKind::Tool,
+                call_mut.name.clone(),
+                session_id.clone(),
+                tool_finished_at_ms,
+            );
+            tool_event.status = tool_status;
+            if !state.submission_id.is_empty() {
+                tool_event.submission_id = Some(state.submission_id.clone());
+            }
+            tool_event.attempt_id = Some(identity.attempt_id.clone());
+            tool_event.execution_id = Some(execution_id.clone());
+            tool_event.duration_ms = Some(tool_finished_at_ms.saturating_sub(tool_started_at_ms));
+            tool_event.attributes = json!({
+                "execution_location": execution_location.as_str(),
+                "args_hash": args_hash,
+                "is_error": output.is_error,
+                "error_code": error_code,
+            });
+            let tool_event_id = tool_event.event_id.clone();
+            self.record_trace(tool_event).await;
+            if call_mut.name == "task" {
+                let subagent_type = call_mut
+                    .arguments
+                    .get("subagent_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general-purpose")
+                    .to_owned();
+                let mut subagent_event = TraceEvent::started(
+                    TraceEventKind::Subagent,
+                    subagent_type.clone(),
+                    session_id.clone(),
+                    tool_finished_at_ms,
+                );
+                subagent_event.status = tool_status;
+                if !state.submission_id.is_empty() {
+                    subagent_event.submission_id = Some(state.submission_id.clone());
+                }
+                subagent_event.attempt_id = Some(identity.attempt_id.clone());
+                subagent_event.execution_id = Some(execution_id.clone());
+                subagent_event.parent_event_id = Some(tool_event_id.clone());
+                subagent_event.duration_ms =
+                    Some(tool_finished_at_ms.saturating_sub(tool_started_at_ms));
+                subagent_event.attributes = json!({
+                    "parent_session_id": session_id,
+                    "parent_tool_event_id": tool_event_id,
+                    "subagent_type": subagent_type,
+                });
+                self.record_trace(subagent_event).await;
+            }
             if output.is_error {
                 ctx.writer().send_tool(ToolStreamEvent::ToolError {
                     tool_call_id: call.id.clone(),

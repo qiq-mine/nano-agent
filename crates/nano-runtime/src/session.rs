@@ -24,6 +24,7 @@ use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecut
 use crate::provenance::ContentSource;
 use crate::session_stream::{EnvelopeStream, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
+use crate::trace::{TraceEvent, TraceTreeNode, build_trace_tree};
 
 /// Creates and opens sessions for a compiled [`DeepAgent`].
 #[derive(Clone)]
@@ -638,6 +639,34 @@ impl Session {
     /// Returns the append-only audit ledger for this session.
     pub async fn audit(&self) -> Result<Vec<AuditEvent>> {
         self.agent.execution_store().list_audit(&self.id).await
+    }
+
+    /// Returns trace events for this session in recording order.
+    pub async fn trace(&self) -> Result<Vec<TraceEvent>> {
+        self.agent.execution_store().list_trace(&self.id).await
+    }
+
+    /// Returns trace events for one submission within this session.
+    pub async fn trace_for_submission(&self, submission_id: &str) -> Result<Vec<TraceEvent>> {
+        self.agent
+            .execution_store()
+            .list_trace_for_submission(&self.id, submission_id)
+            .await
+    }
+
+    /// Returns this session's trace events organized by `parent_event_id`.
+    pub async fn trace_tree(&self) -> Result<Vec<TraceTreeNode>> {
+        Ok(build_trace_tree(self.trace().await?))
+    }
+
+    /// Returns one submission's trace events organized by `parent_event_id`.
+    pub async fn trace_tree_for_submission(
+        &self,
+        submission_id: &str,
+    ) -> Result<Vec<TraceTreeNode>> {
+        Ok(build_trace_tree(
+            self.trace_for_submission(submission_id).await?,
+        ))
     }
 
     /// Exports the audit ledger when export is enabled.

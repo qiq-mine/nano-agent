@@ -32,6 +32,7 @@ pub mod session;
 pub mod session_stream;
 pub mod skills;
 pub mod state;
+pub mod trace;
 
 pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
 pub use approval::{
@@ -87,7 +88,7 @@ pub use middleware::{
     BoundaryContext, HarnessContext, InputEvent, Middleware, MiddlewareStack, ModelCallRequest,
     OutputEvent, StateUpdates, ToolGate,
 };
-pub use nano_prebuilt::ExecutionLocation;
+pub use nano_prebuilt::{ExecutionLocation, ProviderDiagnostics, ProviderUsageState};
 pub use profile::{
     Mount, NetworkPolicy, PathAccess, ResourceLimits, RuntimeProfile, SecretInjection,
 };
@@ -105,4 +106,7 @@ pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{
     CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem, TodoStatus, UsageTotals,
     VirtualFile, apply_message_delta,
+};
+pub use trace::{
+    TraceEvent, TraceEventKind, TraceStatus, TraceTreeNode, TraceUsage, build_trace_tree,
 };

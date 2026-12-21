@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use nano_prebuilt::{
-    ChatModel, Message, ModelContext, ModelOutput, ModelUsage, ToolCall, ToolDefinition,
+    ChatModel, Message, ModelContext, ModelOutput, ModelUsage, ProviderDiagnostics,
+    ProviderUsageState, ToolCall, ToolDefinition,
 };
 use nano_stream::StreamMode;
 use nano_types::Result as GraphResult;
@@ -387,8 +388,29 @@ impl ChatModel for OpenAiChatModel {
         messages: &[Message],
         ctx: &ModelContext<'_>,
     ) -> GraphResult<ModelOutput> {
+        let started = std::time::Instant::now();
         let resp = self.complete(messages, ctx).await?;
-        Ok(build_model_output(resp))
+        let mut output = build_model_output(resp);
+        let usage_state = if output.usage.is_some() {
+            ProviderUsageState::Known
+        } else {
+            ProviderUsageState::Unknown
+        };
+        let model = output.model.clone().unwrap_or_else(|| self.model.clone());
+        output.provider_diagnostics = Some(ProviderDiagnostics {
+            provider: "openai-compatible".into(),
+            model,
+            request_id: output.id.clone(),
+            attempt: 1,
+            status_code: Some(200),
+            retryable: false,
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            finish_reason: output.finish_reason.clone(),
+            usage_state,
+            error_code: None,
+            error_message: None,
+        });
+        Ok(output)
     }
 
     fn definition_provider(&self) -> &str {
@@ -477,6 +499,7 @@ fn build_model_output(resp: ChatResponse) -> ModelOutput {
         finish_reason: resp.finish_reason,
         model: resp.model,
         id: resp.id,
+        provider_diagnostics: None,
     }
 }
 
