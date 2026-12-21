@@ -244,6 +244,9 @@ pub struct SessionBinding {
     /// Latest submission identifier, when a turn has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<String>,
+    /// Last emitted stream sequence number for reconnect.
+    #[serde(default)]
+    pub last_stream_seq: u64,
 }
 
 /// Outcome chosen by reconcile.

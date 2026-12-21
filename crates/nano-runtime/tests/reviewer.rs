@@ -195,6 +195,8 @@ async fn apply_reviewer_unattended_fail_closed_denies() {
             .expect("canonical arguments"),
         args_hash: evaluation.args_hash.clone().expect("args hash"),
         content_sources: Vec::new(),
+        untrusted_content: Vec::new(),
+        trusted_content: Vec::new(),
         bypass: false,
     };
     let closed = nano_runtime::reviewer::apply_reviewer(
@@ -300,6 +302,8 @@ async fn apply_reviewer_ignores_non_ask_even_if_enabled() {
         canonical_arguments: json!({ "path": "/.env", "content": "x" }),
         args_hash: "00".into(),
         content_sources: Vec::new(),
+        untrusted_content: Vec::new(),
+        trusted_content: Vec::new(),
         bypass: false,
     };
     let kept = nano_runtime::reviewer::apply_reviewer(

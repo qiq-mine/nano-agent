@@ -31,16 +31,19 @@ use crate::definition::{
 use crate::environment::Environment;
 use crate::execution_batch::{ExecutionBatch, ExecutionTransition};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
+use crate::guardrail::GuardrailMiddleware;
 use crate::journal::{ExecutionIdentity, ToolExecutionState, summary_from_output};
 use crate::journal_gate::{
     JournalDecision, args_hash_for, identity_for_call, lookup_or_propose, mark_approved,
     mark_terminal, mark_unknown, unknown_output,
 };
 use crate::middleware::{
-    HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
+    BoundaryContext, HarnessContext, InputEvent, Middleware, MiddlewareStack, ModelCallRequest,
+    OutputEvent, StateUpdates, ToolGate,
 };
 use crate::profile::RuntimeProfile;
 use crate::prompt::build_harness_prompt;
+use crate::provenance::{ContentSource, MEMORY_CORPUS_KEY};
 use crate::reviewer::Reviewer;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
 
@@ -362,8 +365,9 @@ impl DeepAgentBuilder {
             self.environment.as_ref(),
             self.sandbox.is_some(),
         )?;
-        let mut middleware_names = vec!["policy".to_owned()];
+        let mut middleware_names = vec!["guardrail".to_owned(), "policy".to_owned()];
         middleware_names.extend(self.stack.names());
+        middleware_names.dedup();
         let model_identity = self
             .model_identity
             .clone()
@@ -403,8 +407,11 @@ impl DeepAgentBuilder {
             attendance: self.attendance,
             bypass: self.policy_bypass,
             content_sources: Vec::new(),
+            untrusted_content: Vec::new(),
+            trusted_content: Vec::new(),
         });
         self.stack.push_front(middleware);
+        self.stack.push_front(GuardrailMiddleware::new());
 
         let runtime = Arc::new(AgentRuntime {
             model: Arc::clone(&self.model),
@@ -467,6 +474,7 @@ impl DeepAgentBuilder {
             environment: self.environment,
             principal: self.principal,
             max_steps: self.max_steps,
+            stack: self.stack.clone(),
         })
     }
 }
@@ -486,6 +494,7 @@ pub struct DeepAgent {
     environment: Option<Environment>,
     principal: crate::builtin::Principal,
     max_steps: usize,
+    stack: MiddlewareStack,
 }
 
 impl DeepAgent {
@@ -553,6 +562,63 @@ impl DeepAgent {
     pub fn principal(&self) -> &crate::builtin::Principal {
         &self.principal
     }
+
+    /// Returns the compiled middleware stack, including policy and guardrails.
+    pub fn stack(&self) -> &MiddlewareStack {
+        &self.stack
+    }
+
+    /// Runs repeatable input guardrails.
+    pub async fn guard_input(
+        &self,
+        session_id: &str,
+        state: &HarnessState,
+        text: impl Into<String>,
+        source: ContentSource,
+    ) -> Result<()> {
+        let ctx = BoundaryContext {
+            session_id: Some(session_id),
+            state,
+        };
+        let mut input = InputEvent {
+            text: text.into(),
+            source,
+        };
+        self.stack.before_input(&ctx, &mut input).await
+    }
+
+    /// Runs repeatable output guardrails.
+    pub async fn guard_output(
+        &self,
+        session_id: &str,
+        state: &HarnessState,
+        text: impl Into<String>,
+        source: ContentSource,
+    ) -> Result<()> {
+        let ctx = BoundaryContext {
+            session_id: Some(session_id),
+            state,
+        };
+        let mut output = OutputEvent {
+            text: text.into(),
+            source,
+        };
+        self.stack.before_output(&ctx, &mut output).await
+    }
+
+    /// Runs repeatable stream-event guardrails.
+    pub async fn guard_event(
+        &self,
+        session_id: &str,
+        state: &HarnessState,
+        event: &nano_types::StreamEnvelope,
+    ) -> Result<()> {
+        let ctx = BoundaryContext {
+            session_id: Some(session_id),
+            state,
+        };
+        self.stack.on_event(&ctx, event).await
+    }
 }
 
 /// Creates a [`DeepAgentBuilder`].
@@ -588,6 +654,12 @@ impl AgentRuntime {
             .before_model(&harness_ctx, &mut req)
             .await
             .map_err(|error| NodeError::failed(error.to_string()))?;
+        let memory_corpus: Vec<String> = req
+            .system_prompts
+            .iter()
+            .filter(|prompt| prompt.starts_with("Memory from "))
+            .cloned()
+            .collect();
         let prompt = build_harness_prompt(self.system_prompt.as_deref(), &harness_ctx, &self.stack);
         let mut model_messages = vec![Message::system(prompt)];
         model_messages.extend(req.system_prompts.iter().cloned().map(Message::system));
@@ -655,8 +727,26 @@ impl AgentRuntime {
             format!("msg-{}", state.messages.len() + 1),
             output.message.clone(),
         )
-        .with_source("model");
+        .with_source(ContentSource::System);
         node_output = node_output.with_update("messages", json!(MessageDelta::Append(record)));
+        if !memory_corpus.is_empty() {
+            node_output =
+                node_output.with_update("extra", json!({ MEMORY_CORPUS_KEY: memory_corpus }));
+        }
+        if let Some(text) = output.message.text() {
+            let boundary = BoundaryContext {
+                session_id: ctx.config().thread_id.as_deref(),
+                state: &state,
+            };
+            let mut released = OutputEvent {
+                text: text.to_owned(),
+                source: ContentSource::System,
+            };
+            self.stack
+                .before_output(&boundary, &mut released)
+                .await
+                .map_err(|error| NodeError::failed(error.to_string()))?;
+        }
         let mut usage = UsageTotals {
             model_calls: 1,
             ..UsageTotals::default()
@@ -1006,7 +1096,11 @@ impl AgentRuntime {
                     format!("tool-{}", call.id),
                     Message::tool(call.id.clone(), call_mut.name.clone(), output.content),
                 )
-                .with_source("tool"),
+                .with_source(if call_mut.name == "task" {
+                    ContentSource::Subagent
+                } else {
+                    ContentSource::Tool
+                }),
             ));
         }
         node_output = node_output.with_update("messages", json!(messages));

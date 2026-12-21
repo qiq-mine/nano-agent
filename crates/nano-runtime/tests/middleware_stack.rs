@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use nano_engine::NodeResult;
 use nano_prebuilt::{Message, ModelOutput, ToolCall, ToolContext, ToolOutput};
 use nano_runtime::{
-    HarnessContext, HarnessState, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates,
-    ToolGate,
+    BoundaryContext, ContentSource, HarnessContext, HarnessState, InputEvent, Middleware,
+    MiddlewareStack, ModelCallRequest, OutputEvent, StateUpdates, ToolGate,
 };
 use nano_types::Result;
+use nano_types::StreamEnvelope;
 
 struct Recorder {
     name: &'static str,
@@ -76,6 +77,38 @@ impl Middleware for Recorder {
             .push(format!("{}:after_tool", self.name));
         Ok(())
     }
+
+    async fn before_input(
+        &self,
+        _ctx: &BoundaryContext<'_>,
+        _input: &mut InputEvent,
+    ) -> Result<()> {
+        self.log
+            .lock()
+            .expect("log")
+            .push(format!("{}:before_input", self.name));
+        Ok(())
+    }
+
+    async fn before_output(
+        &self,
+        _ctx: &BoundaryContext<'_>,
+        _output: &mut OutputEvent,
+    ) -> Result<()> {
+        self.log
+            .lock()
+            .expect("log")
+            .push(format!("{}:before_output", self.name));
+        Ok(())
+    }
+
+    async fn on_event(&self, _ctx: &BoundaryContext<'_>, _event: &StreamEnvelope) -> Result<()> {
+        self.log
+            .lock()
+            .expect("log")
+            .push(format!("{}:on_event", self.name));
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -135,6 +168,34 @@ async fn middleware_stack_orders_before_fifo_and_after_lifo() {
                         .after_tool(&tool_ctx, &call, &mut tool_out)
                         .await
                         .unwrap();
+                    let boundary = BoundaryContext {
+                        session_id: None,
+                        state: &state,
+                    };
+                    let mut input = InputEvent {
+                        text: "hi".into(),
+                        source: ContentSource::User,
+                    };
+                    stack.before_input(&boundary, &mut input).await.unwrap();
+                    let mut output_event = OutputEvent {
+                        text: "ok".into(),
+                        source: ContentSource::System,
+                    };
+                    stack
+                        .before_output(&boundary, &mut output_event)
+                        .await
+                        .unwrap();
+                    let event = StreamEnvelope::new(
+                        "evt",
+                        1,
+                        "s",
+                        None,
+                        None,
+                        None,
+                        1,
+                        nano_runtime_stream_part(),
+                    );
+                    stack.on_event(&boundary, &event).await.unwrap();
                     Ok(nano_engine::NodeOutput::new())
                 }
             }
@@ -160,8 +221,21 @@ async fn middleware_stack_orders_before_fifo_and_after_lifo() {
             "B:before_tool",
             "B:after_tool",
             "A:after_tool",
+            "A:before_input",
+            "B:before_input",
+            "B:before_output",
+            "A:before_output",
+            "A:on_event",
+            "B:on_event",
         ]
     );
+}
+
+fn nano_runtime_stream_part() -> nano_types::StreamPart {
+    nano_types::StreamPart::Custom {
+        ns: Vec::new(),
+        data: serde_json::json!({ "ok": true }),
+    }
 }
 
 #[tokio::test]

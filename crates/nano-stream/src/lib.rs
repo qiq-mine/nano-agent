@@ -34,8 +34,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub use nano_types::{
-    CheckpointPayload, DebugEvent, DebugEventKind, StreamMode, StreamPart, TaskPayload,
-    TaskResultPayload, TaskStreamEvent, ToolStreamEvent, UnknownStreamMode,
+    CheckpointPayload, DebugEvent, DebugEventKind, StreamEnvelope, StreamMode, StreamPart,
+    TaskPayload, TaskResultPayload, TaskStreamEvent, ToolStreamEvent, UnknownStreamMode,
+    stream_commit_flags,
 };
 
 /// Default buffer size for [`stream_channel`].

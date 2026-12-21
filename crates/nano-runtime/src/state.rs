@@ -8,6 +8,8 @@ use nano_types::{GraphError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::provenance::ContentSource;
+
 /// One conversation message with a stable identifier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageRecord {
@@ -18,9 +20,9 @@ pub struct MessageRecord {
     /// Optional token estimate for summarization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_estimate: Option<u64>,
-    /// Optional origin tag such as `user`, `model`, `tool`, `summary`, or `patch`.
+    /// Closed content source. Legacy 0.1.x tags deserialize onto this set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub source: Option<ContentSource>,
 }
 
 impl MessageRecord {
@@ -35,9 +37,22 @@ impl MessageRecord {
     }
 
     /// Sets the origin tag.
-    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+    pub fn with_source(mut self, source: impl Into<ContentSource>) -> Self {
         self.source = Some(source.into());
         self
+    }
+
+    /// Returns the closed source, inferring from the message role when missing.
+    pub fn resolved_source(&self) -> ContentSource {
+        if let Some(source) = self.source {
+            return source;
+        }
+        match &self.message {
+            Message::User { .. } => ContentSource::User,
+            Message::Tool { name, .. } if name == "task" => ContentSource::Subagent,
+            Message::Tool { .. } => ContentSource::Tool,
+            Message::Assistant { .. } | Message::System { .. } => ContentSource::System,
+        }
     }
 }
 

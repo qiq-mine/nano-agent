@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use nano_checkpoint::ListOpts;
 use nano_store::Store;
+use nano_stream::{StreamHandle, StreamModes};
 use nano_types::{Command, Result, RunnableConfig, StateSnapshot};
 use serde_json::json;
 
@@ -16,6 +17,8 @@ use crate::definition::{
 };
 use crate::execution_batch::ExecutionBatch;
 use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
+use crate::provenance::ContentSource;
+use crate::session_stream::{EnvelopeStream, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
 
 /// Creates and opens sessions for a compiled [`DeepAgent`].
@@ -73,7 +76,16 @@ impl Session {
     /// caller first runs [`Self::migrate`].
     pub async fn restore(&self) -> Result<()> {
         let recorded = self.recorded_definition().await?;
-        check_restore_compatibility(&recorded, self.agent.definition())
+        check_restore_compatibility(&recorded, self.agent.definition())?;
+        if let Ok(state) = self.state().await {
+            // Guardrails are repeatable: restore recomputes provenance instead of
+            // treating historical tool results as new session input.
+            let _snapshot = crate::provenance::ProvenanceSnapshot::from_state(&state);
+            self.agent
+                .guard_output(&self.id, &state, "", ContentSource::System)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Rebinds an incompatible session to the current definition and writes audit.
@@ -141,8 +153,21 @@ impl Session {
 
     /// Sends a user message and runs the agent.
     pub async fn send(&self, user_text: impl Into<String>) -> Result<HarnessState> {
+        self.send_from(user_text, ContentSource::User).await
+    }
+
+    /// Sends input labeled with `source` and runs the agent.
+    pub async fn send_from(
+        &self,
+        user_text: impl Into<String>,
+        source: ContentSource,
+    ) -> Result<HarnessState> {
         self.restore().await?;
         let text = user_text.into();
+        let state = self.state().await.unwrap_or_default();
+        self.agent
+            .guard_input(&self.id, &state, text.clone(), source)
+            .await?;
         let submission_id = format!(
             "sub-{}",
             crate::canonical::sha256_hex(
@@ -158,14 +183,101 @@ impl Session {
                     "messages": [MessageRecord::new(
                         format!("user-{}", crate::backend::now_ms_public()),
                         nano_prebuilt::Message::user(text),
-                    ).with_source("user")],
+                    ).with_source(source)],
                     "submission_id": submission_id,
                     "definition_hash": self.agent.definition_hash(),
                 }),
                 &self.config(),
             )
             .await?;
-        decode_state(output)
+        let decoded = decode_state(output)?;
+        if let Some(text) = decoded
+            .messages
+            .last()
+            .and_then(|record| record.message.text())
+        {
+            self.agent
+                .guard_output(&self.id, &decoded, text, ContentSource::System)
+                .await?;
+        }
+        Ok(decoded)
+    }
+
+    /// Streams a user message and yields [`nano_types::StreamEnvelope`] events.
+    pub async fn stream(
+        &self,
+        user_text: impl Into<String>,
+        modes: impl Into<StreamModes>,
+    ) -> Result<EnvelopeStream> {
+        self.restore().await?;
+        let text = user_text.into();
+        let state = self.state().await.unwrap_or_default();
+        self.agent
+            .guard_input(&self.id, &state, text.clone(), ContentSource::User)
+            .await?;
+        let submission_id = format!(
+            "sub-{}",
+            crate::canonical::sha256_hex(
+                format!("{}:{}", self.id, crate::backend::now_ms_public()).as_bytes()
+            )
+        );
+        self.write_binding(Some(submission_id.clone())).await?;
+        let last_seq = self
+            .binding()
+            .await?
+            .map(|binding| binding.last_stream_seq)
+            .unwrap_or(0);
+        let handle: StreamHandle = self
+            .agent
+            .graph()
+            .stream(
+                json!({
+                    "messages": [MessageRecord::new(
+                        format!("user-{}", crate::backend::now_ms_public()),
+                        nano_prebuilt::Message::user(text),
+                    ).with_source(ContentSource::User)],
+                    "submission_id": submission_id.clone(),
+                    "definition_hash": self.agent.definition_hash(),
+                }),
+                &self.config(),
+                modes,
+            )
+            .await?;
+        Ok(EnvelopeStream::new(
+            handle,
+            self.id.clone(),
+            Some(submission_id),
+            if state.attempt_id.is_empty() {
+                None
+            } else {
+                Some(state.attempt_id)
+            },
+            last_seq,
+            self.agent.clock().as_ref(),
+        ))
+    }
+
+    /// Records the last emitted stream sequence for reconnect.
+    pub async fn record_stream_seq(&self, seq: u64) -> Result<()> {
+        let mut binding = self.binding().await?.unwrap_or(SessionBinding {
+            session_id: self.id.clone(),
+            definition_id: self.agent.definition_id().to_owned(),
+            definition_hash: self.agent.definition_hash().to_owned(),
+            submission_id: None,
+            last_stream_seq: 0,
+        });
+        binding.last_stream_seq = seq;
+        self.agent
+            .execution_store()
+            .put_session_binding(binding)
+            .await
+    }
+
+    /// Drops duplicate stream envelopes by seq or event id.
+    pub fn dedup_stream(
+        events: Vec<nano_types::StreamEnvelope>,
+    ) -> Vec<nano_types::StreamEnvelope> {
+        dedup_envelopes(events)
     }
 
     /// Resumes a paused session with `command`.
@@ -403,6 +515,13 @@ impl Session {
     }
 
     async fn write_binding(&self, submission_id: Option<String>) -> Result<()> {
+        let last_stream_seq = self
+            .agent
+            .execution_store()
+            .get_session_binding(&self.id)
+            .await?
+            .map(|binding| binding.last_stream_seq)
+            .unwrap_or(0);
         self.agent
             .execution_store()
             .put_session_binding(SessionBinding {
@@ -410,6 +529,7 @@ impl Session {
                 definition_id: self.agent.definition_id().to_owned(),
                 definition_hash: self.agent.definition_hash().to_owned(),
                 submission_id,
+                last_stream_seq,
             })
             .await
     }
