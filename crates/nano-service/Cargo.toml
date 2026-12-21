@@ -1,0 +1,29 @@
+[package]
+name = "nano-service"
+description = "API/worker service layer with leased durable jobs and environment lifecycle for nano-agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["agent", "service", "worker", "jobs", "fencing"]
+categories = ["asynchronous", "web-programming"]
+
+[dependencies]
+async-trait.workspace = true
+nano-runtime.workspace = true
+nano-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+nano-checkpoint.workspace = true
+nano-prebuilt.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

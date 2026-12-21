@@ -2,7 +2,7 @@
 
 还没有执行 `cargo publish`。下面的顺序是依赖顺序：后一个 crate 的 registry 依赖要等前一个已经在 crates.io 上。
 
-2026-12-20 已复核当时的门面名 `nano-harness` 以及 `nano-types`、`nano-channels`、`nano-checkpoint`、`nano-stream`、`nano-store`、`nano-cache`、`nano-checkpoint-sqlite`、`nano-checkpoint-postgres`、`nano-engine`、`nano-graph`、`nano-prebuilt`、`nano-openai`、`nano-a2ui` 在 crates.io 上均未被占用。0.2.0 门面改回 `nano-agent`，并新增 `nano-runtime`、`nano-store-sqlite`、`nano-sandbox-docker`、`nano-mcp`、`nano-provider`，发布前再复核一次。
+2026-12-20 已复核当时的门面名 `nano-harness` 以及 `nano-types`、`nano-channels`、`nano-checkpoint`、`nano-stream`、`nano-store`、`nano-cache`、`nano-checkpoint-sqlite`、`nano-checkpoint-postgres`、`nano-engine`、`nano-graph`、`nano-prebuilt`、`nano-openai`、`nano-a2ui` 在 crates.io 上均未被占用。0.2.0 门面改回 `nano-agent`，并新增 `nano-runtime`、`nano-store-sqlite`、`nano-sandbox-docker`、`nano-mcp`、`nano-provider`、`nano-service`，发布前再复核一次。
 
 1. `nano-types`
 2. `nano-channels`
@@ -22,7 +22,8 @@
 16. `nano-mcp`
 17. `nano-runtime`
 18. `nano-sandbox-docker`
-19. `nano-agent`
+19. `nano-service`
+20. `nano-agent`
 
 本机 Cargo 把 crates.io 换成了 rsproxy，dry-run 要加 `--registry crates-io`：
 

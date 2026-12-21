@@ -703,6 +703,7 @@ dependencies = [
  "nano-prebuilt",
  "nano-provider",
  "nano-runtime",
+ "nano-service",
  "nano-store",
  "nano-store-sqlite",
  "nano-stream",
@@ -903,6 +904,22 @@ dependencies = [
  "nano-runtime",
  "nano-types",
  "tokio",
+]
+
+[[package]]
+name = "nano-service"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "nano-checkpoint",
+ "nano-prebuilt",
+ "nano-runtime",
+ "nano-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ nano-openai.workspace = true
 nano-provider.workspace = true
 nano-prebuilt.workspace = true
 nano-runtime.workspace = true
+nano-service.workspace = true
 nano-store.workspace = true
 nano-store-sqlite.workspace = true
 nano-stream.workspace = true
