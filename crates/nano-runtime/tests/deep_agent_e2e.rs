@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, Message, ToolCall};
 use nano_runtime::{
-    Backend, CompositeBackend, HarnessState, LocalFsBackend, PolicyDecision, PolicyEngine,
-    PolicyRule, StateBackend, create_deep_agent,
+    Backend, CompositeBackend, HarnessState, LocalFsBackend, PolicyEngine, PolicyRule,
+    PolicyRuleDecision, StateBackend, create_deep_agent,
 };
 use nano_store::MemoryStore;
 use nano_types::{Command, Resume, RunnableConfig};
@@ -79,14 +79,45 @@ async fn deep_agent_end_to_end_workflow() {
     let agent = create_deep_agent(Arc::new(model))
         .backend(Arc::new(composite))
         .policy(
-            PolicyEngine::new(PolicyDecision::Allow).with_rule(PolicyRule {
-                tool: "write_file".into(),
-                path_prefix: None,
-                command_prefix: None,
-                decision: PolicyDecision::Ask {
-                    reason: "confirm write".into(),
-                },
-            }),
+            PolicyEngine::new()
+                .with_rule(PolicyRule {
+                    tool: "write_todos".into(),
+                    effect: None,
+                    path_prefix: None,
+                    host: None,
+                    argv_prefix: None,
+                    command_prefix: None,
+                    decision: PolicyRuleDecision::Allow,
+                })
+                .with_rule(PolicyRule {
+                    tool: "edit_file".into(),
+                    effect: None,
+                    path_prefix: None,
+                    host: None,
+                    argv_prefix: None,
+                    command_prefix: None,
+                    decision: PolicyRuleDecision::Allow,
+                })
+                .with_rule(PolicyRule {
+                    tool: "task".into(),
+                    effect: None,
+                    path_prefix: None,
+                    host: None,
+                    argv_prefix: None,
+                    command_prefix: None,
+                    decision: PolicyRuleDecision::Allow,
+                })
+                .with_rule(PolicyRule {
+                    tool: "write_file".into(),
+                    effect: None,
+                    path_prefix: None,
+                    host: None,
+                    argv_prefix: None,
+                    command_prefix: None,
+                    decision: PolicyRuleDecision::Ask {
+                        reason: "confirm write".into(),
+                    },
+                }),
         )
         .checkpointer(saver)
         .store(store)

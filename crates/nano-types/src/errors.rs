@@ -46,6 +46,14 @@ pub enum ErrorCode {
     InvalidGraph,
     /// A policy value failed validation.
     InvalidPolicy,
+    /// A tool call was denied by an explicit rule or effect default.
+    PolicyDenied,
+    /// A tool call hit a hard floor that cannot be bypassed.
+    HardFloorDenied,
+    /// Tool arguments could not be canonicalized or were out of range.
+    InvalidToolArguments,
+    /// An `ask` decision was denied because the session is unattended.
+    UnattendedAskDenied,
     /// A referenced task could not be found.
     TaskNotFound,
     /// A graph interrupt was raised while running a nested graph.
@@ -74,6 +82,10 @@ impl ErrorCode {
             Self::InvalidUpdate => "INVALID_UPDATE",
             Self::InvalidGraph => "INVALID_GRAPH",
             Self::InvalidPolicy => "INVALID_POLICY",
+            Self::PolicyDenied => "POLICY_DENIED",
+            Self::HardFloorDenied => "HARD_FLOOR_DENIED",
+            Self::InvalidToolArguments => "INVALID_TOOL_ARGUMENTS",
+            Self::UnattendedAskDenied => "UNATTENDED_ASK_DENIED",
             Self::TaskNotFound => "TASK_NOT_FOUND",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
             Self::ParentCommand => "PARENT_COMMAND",
@@ -112,6 +124,10 @@ impl FromStr for ErrorCode {
             "INVALID_UPDATE" => Self::InvalidUpdate,
             "INVALID_GRAPH" => Self::InvalidGraph,
             "INVALID_POLICY" => Self::InvalidPolicy,
+            "POLICY_DENIED" => Self::PolicyDenied,
+            "HARD_FLOOR_DENIED" => Self::HardFloorDenied,
+            "INVALID_TOOL_ARGUMENTS" => Self::InvalidToolArguments,
+            "UNATTENDED_ASK_DENIED" => Self::UnattendedAskDenied,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
             "PARENT_COMMAND" => Self::ParentCommand,
@@ -211,6 +227,18 @@ pub enum GraphError {
     /// A policy value failed validation.
     #[error("invalid policy: {0}")]
     InvalidPolicy(String),
+    /// A tool call was denied by an explicit rule or effect default.
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
+    /// A tool call hit a hard floor that cannot be bypassed.
+    #[error("hard floor denied: {0}")]
+    HardFloorDenied(String),
+    /// Tool arguments could not be canonicalized or were out of range.
+    #[error("invalid tool arguments: {0}")]
+    InvalidToolArguments(String),
+    /// An `ask` decision was denied because the session is unattended.
+    #[error("unattended ask denied: {0}")]
+    UnattendedAskDenied(String),
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
@@ -243,6 +271,10 @@ impl GraphError {
             Self::InvalidUpdate(_) => ErrorCode::InvalidUpdate,
             Self::InvalidGraph(_) => ErrorCode::InvalidGraph,
             Self::InvalidPolicy(_) => ErrorCode::InvalidPolicy,
+            Self::PolicyDenied(_) => ErrorCode::PolicyDenied,
+            Self::HardFloorDenied(_) => ErrorCode::HardFloorDenied,
+            Self::InvalidToolArguments(_) => ErrorCode::InvalidToolArguments,
+            Self::UnattendedAskDenied(_) => ErrorCode::UnattendedAskDenied,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
             Self::Interrupt => ErrorCode::GraphInterrupt,
             Self::ParentCommand => ErrorCode::ParentCommand,
@@ -285,6 +317,10 @@ mod tests {
             GraphError::InvalidUpdate("unknown channel".into()),
             GraphError::InvalidGraph("edge references missing node".into()),
             GraphError::InvalidPolicy("max_attempts must be at least 1".into()),
+            GraphError::PolicyDenied("rule matched".into()),
+            GraphError::HardFloorDenied("protected path".into()),
+            GraphError::InvalidToolArguments("path contains NUL".into()),
+            GraphError::UnattendedAskDenied("write requires approval".into()),
             GraphError::TaskNotFound("task-1".into()),
             GraphError::Interrupt,
             GraphError::ParentCommand,
@@ -331,6 +367,16 @@ mod tests {
         assert_eq!(
             ErrorCode::InvalidChatHistory.as_str(),
             "INVALID_CHAT_HISTORY"
+        );
+        assert_eq!(ErrorCode::PolicyDenied.as_str(), "POLICY_DENIED");
+        assert_eq!(ErrorCode::HardFloorDenied.as_str(), "HARD_FLOOR_DENIED");
+        assert_eq!(
+            ErrorCode::InvalidToolArguments.as_str(),
+            "INVALID_TOOL_ARGUMENTS"
+        );
+        assert_eq!(
+            ErrorCode::UnattendedAskDenied.as_str(),
+            "UNATTENDED_ASK_DENIED"
         );
         assert_eq!(
             "NOT_A_CODE".parse::<ErrorCode>(),

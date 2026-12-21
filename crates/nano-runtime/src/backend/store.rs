@@ -6,6 +6,7 @@ use super::{
     Backend, EditResult, FileInfo, GrepHit, ReadResult, WriteResult, apply_edit, glob_match,
     join_virtual, normalize_virtual_path, now_ms, slice_lines,
 };
+use crate::hard_floor::enforce_write_path;
 use crate::state::VirtualFile;
 use async_trait::async_trait;
 use nano_store::{Namespace, Store, StoreQuery};
@@ -123,6 +124,7 @@ impl Backend for StoreBackend {
 
     async fn write(&self, path: &str, content: &str, create_only: bool) -> Result<WriteResult> {
         let path = normalize_virtual_path(path)?;
+        enforce_write_path(&path, None)?;
         if create_only
             && self
                 .store
@@ -163,6 +165,7 @@ impl Backend for StoreBackend {
         replace_all: bool,
     ) -> Result<EditResult> {
         let path = normalize_virtual_path(path)?;
+        enforce_write_path(&path, None)?;
         let file = self.load(&path).await?;
         let (updated, replacements) = apply_edit(&file.content, old, new, replace_all)?;
         self.save(

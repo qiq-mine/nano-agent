@@ -130,6 +130,14 @@ impl MiddlewareStack {
         self.middlewares.push(middleware);
     }
 
+    /// Inserts a middleware at the front of the stack.
+    pub fn push_front<M>(&mut self, middleware: M)
+    where
+        M: Middleware + 'static,
+    {
+        self.middlewares.insert(0, Arc::new(middleware));
+    }
+
     /// Returns registered middleware in insertion order.
     pub fn middlewares(&self) -> &[Arc<dyn Middleware>] {
         &self.middlewares

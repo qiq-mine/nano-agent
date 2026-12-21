@@ -10,6 +10,7 @@ use super::{
     Backend, EditResult, FileInfo, GrepHit, ReadResult, WriteResult, apply_edit, glob_match,
     join_virtual, normalize_virtual_path, now_ms, slice_lines,
 };
+use crate::hard_floor::enforce_write_path;
 use crate::state::VirtualFile;
 
 /// Backend that reads and writes an in-memory file snapshot.
@@ -96,6 +97,7 @@ impl Backend for StateBackend {
 
     async fn write(&self, path: &str, content: &str, create_only: bool) -> Result<WriteResult> {
         let path = normalize_virtual_path(path)?;
+        enforce_write_path(&path, None)?;
         let mut files = self.lock()?;
         if create_only && files.contains_key(&path) {
             return Err(GraphError::InvalidGraph(format!(
@@ -129,6 +131,7 @@ impl Backend for StateBackend {
         replace_all: bool,
     ) -> Result<EditResult> {
         let path = normalize_virtual_path(path)?;
+        enforce_write_path(&path, None)?;
         let mut files = self.lock()?;
         let file = files
             .get(&path)

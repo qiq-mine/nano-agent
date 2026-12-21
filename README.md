@@ -16,7 +16,7 @@ S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超
 
 ```toml
 [dependencies]
-nano-harness = "0.1"
+nano-harness = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -75,7 +75,7 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
 ## 版本
 
-当前版本 **0.1.0**。0.x 阶段，破坏性变更升次版本号（0.1.0 → 0.2.0），兼容改动升修订号。变更记在 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **0.2.0**。0.x 阶段，破坏性变更升次版本号（0.1.0 → 0.2.0），兼容改动升修订号。变更记在 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

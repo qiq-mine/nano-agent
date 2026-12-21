@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{ChatModel, FnModel, Message, Tool, ToolContext, ToolOutput, ToolRegistry};
+use nano_prebuilt::{
+    ChatModel, FnModel, Message, Tool, ToolContext, ToolDescriptor, ToolOutput, ToolRegistry,
+};
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
+use crate::builtin::descriptors::descriptor_for;
 use crate::middleware::{HarnessContext, Middleware};
 
 /// Specification for one named sub-agent.
@@ -92,6 +95,12 @@ impl Tool for TaskTool {
             },
             "required": ["subagent_type", "prompt"]
         })
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        let mut descriptor = descriptor_for("task");
+        descriptor.parameters = self.parameters();
+        descriptor
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {

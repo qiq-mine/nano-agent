@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::descriptor::ToolDescriptor;
 use crate::message::{ChatState, Message, ToolCall};
 
 /// Serializable schema description of a registered tool.
@@ -41,6 +42,14 @@ pub trait Tool: Send + Sync {
     /// JSON Schema describing the arguments accepted by this tool.
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": {} })
+    }
+
+    /// Structured descriptor used by Policy v2.
+    ///
+    /// The default marks effects as undeclared, which Policy v2 treats as
+    /// `exec` plus `external`.
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor::undeclared(self.name(), self.description(), self.parameters())
     }
 
     /// Executes the tool with JSON arguments.
