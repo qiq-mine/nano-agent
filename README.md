@@ -2,6 +2,8 @@
 
 nano-agent 是可嵌入的 governed runtime，底层是有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。治理契约见 [docs/治理运行时设计.md](docs/治理运行时设计.md)，落地叙述见 [docs/治理运行时架构.md](docs/治理运行时架构.md)，稳定 HTTP/SSE 接口见 [docs/服务HTTP接口.md](docs/服务HTTP接口.md)。
 
+从 0 构建应用见 [docs/Builder指南.md](docs/Builder指南.md)，版本/存储/协议兼容见 [docs/兼容性矩阵.md](docs/兼容性矩阵.md)，错误码与恢复路径见 [docs/故障排查.md](docs/故障排查.md)。Builder skill 见 [`skills/nano-agent-builder/SKILL.md`](skills/nano-agent-builder/SKILL.md)，完整可运行示例见 `crates/nano-agent/examples/full_app`（测试 `crates/nano-agent/tests/full_app.rs`）。
+
 行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
 S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超步引擎、状态图 DSL、流式输出、中断与恢复、跨会话存储、节点缓存、函数式入口，以及预置对话组件。异步节点用 `StateGraph::add_async_node` 注册，和同步闭包并存。已编译图用 `StateGraph::add_subgraph` 嵌进父图。恢复按任务（节点名 + task id + send 参数）重建，不按节点名折叠。多 Agent 接法见 [docs/多Agent接法.md](docs/多Agent接法.md)。
@@ -155,6 +157,18 @@ npm test
 ```
 
 HTTP/SSE 集成测试在 `crates/nano-service/tests/http.rs`；TS 客户端类型与 SSE parser 测试在 `sdk/typescript/test/client.test.mjs`。
+
+完整示例（local provider + policy/approval + MCP + subagent + skill + service HTTP）不依赖外部网络：
+
+```bash
+cargo run -p nano-agent --example full_app --locked
+cargo test -p nano-agent --test full_app --locked
+```
+
+文档索引：
+
+- [Builder 指南](docs/Builder指南.md) · [兼容性矩阵](docs/兼容性矩阵.md) · [故障排查](docs/故障排查.md)
+- [服务 HTTP/SSE 接口](docs/服务HTTP接口.md) · [Builder skill](skills/nano-agent-builder/SKILL.md)
 
 ## Workspace 布局
 
