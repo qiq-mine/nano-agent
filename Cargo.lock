@@ -846,6 +846,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nano-sandbox-docker"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "nano-engine",
+ "nano-graph",
+ "nano-prebuilt",
+ "nano-runtime",
+ "nano-types",
+ "tokio",
+]
+
+[[package]]
 name = "nano-store"
 version = "0.2.0"
 dependencies = [

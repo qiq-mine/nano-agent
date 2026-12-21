@@ -69,8 +69,8 @@ impl FilesystemMiddleware {
 
     /// Attaches isolated sandbox execution for `execute`.
     ///
-    /// [`crate::LocalFsBackend`] cannot be passed here. Docker/Podman adapters
-    /// land in P0b.
+    /// [`crate::LocalFsBackend`] cannot be passed here. Isolated execution is
+    /// provided by a sandbox adapter such as `nano-sandbox-docker`.
     pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxBackend>) -> Self {
         self.exec = Some(AttachedExec::Sandbox(sandbox));
         self

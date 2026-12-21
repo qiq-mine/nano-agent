@@ -1,0 +1,26 @@
+[package]
+name = "nano-sandbox-docker"
+description = "Docker/Podman sandbox adapter for isolated nano-agent execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["sandbox", "docker", "podman", "agent"]
+categories = ["asynchronous"]
+
+[dependencies]
+async-trait.workspace = true
+nano-prebuilt.workspace = true
+nano-runtime.workspace = true
+nano-types.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nano-engine.workspace = true
+nano-graph.workspace = true
+nano-runtime.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
