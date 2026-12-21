@@ -1,4 +1,4 @@
-//! Postgres execution store for grants and pending approvals.
+//! Postgres execution store for grants, pending approvals, journal, and audit.
 
 use async_trait::async_trait;
 use nano_types::{GraphError, Result};
@@ -6,6 +6,8 @@ use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
 use crate::approval::{ApprovalResponse, PendingApproval, PendingStatus};
+use crate::audit::{AuditEvent, generate_hmac_key};
+use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
 use crate::execution_store::{ExecutionStore, consume_locked};
 use crate::grant::Grant;
 use crate::journal::{
@@ -47,6 +49,34 @@ CREATE TABLE IF NOT EXISTS nano_harness_session_bindings (
     definition_id TEXT NOT NULL,
     definition_hash TEXT NOT NULL,
     payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nano_harness_audit_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS nano_harness_audit_events_session
+    ON nano_harness_audit_events (session_id, seq);
+
+CREATE TABLE IF NOT EXISTS nano_harness_audit_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    type_tag TEXT NOT NULL,
+    checkpoint BYTEA NOT NULL,
+    metadata_type_tag TEXT NOT NULL,
+    metadata BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
 );
 "#;
 
@@ -467,6 +497,45 @@ impl ExecutionStore for PostgresExecutionStore {
         })
         .transpose()
     }
+
+    async fn append_audit(&self, event: AuditEvent) -> Result<AuditEvent> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let stored = append_audit_pg(&tx, event).await?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(stored)
+    }
+
+    async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_harness_audit_events
+                 WHERE session_id = $1 ORDER BY seq ASC",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn hmac_key(&self) -> Result<Vec<u8>> {
+        let client = self.client.lock().await;
+        hmac_key_pg(&client).await
+    }
+
+    async fn commit_batch(&self, batch: ExecutionBatch) -> Result<()> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        apply_pg_batch(&tx, batch).await?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(())
+    }
 }
 
 async fn load_execution(client: &Client, execution_id: &str) -> Result<Option<ToolExecution>> {
@@ -510,4 +579,265 @@ fn status_str(status: PendingStatus) -> &'static str {
 
 fn pg_error(error: tokio_postgres::Error) -> GraphError {
     GraphError::Internal(format!("postgres execution store error: {error}"))
+}
+
+async fn hmac_key_pg(client: &Client) -> Result<Vec<u8>> {
+    let existing = client
+        .query_opt(
+            "SELECT value FROM nano_harness_audit_meta WHERE key = 'hmac_key'",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    if let Some(row) = existing {
+        let value: String = row.get(0);
+        return decode_hex_key(&value);
+    }
+    let key = generate_hmac_key();
+    client
+        .execute(
+            "INSERT INTO nano_harness_audit_meta (key, value) VALUES ('hmac_key', $1)
+             ON CONFLICT (key) DO NOTHING",
+            &[&encode_hex_key(&key)],
+        )
+        .await
+        .map_err(pg_error)?;
+    hmac_key_pg_reload(client).await
+}
+
+async fn hmac_key_pg_reload(client: &Client) -> Result<Vec<u8>> {
+    let row = client
+        .query_one(
+            "SELECT value FROM nano_harness_audit_meta WHERE key = 'hmac_key'",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let value: String = row.get(0);
+    decode_hex_key(&value)
+}
+
+fn encode_hex_key(key: &[u8]) -> String {
+    let mut hex = String::with_capacity(key.len() * 2);
+    for byte in key {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+fn decode_hex_key(value: &str) -> Result<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return Err(GraphError::Internal("invalid audit hmac key".into()));
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&value[index..index + 2], 16)
+                .map_err(|_| GraphError::Internal("invalid audit hmac key".into()))
+        })
+        .collect()
+}
+
+async fn append_audit_pg(
+    tx: &tokio_postgres::Transaction<'_>,
+    mut event: AuditEvent,
+) -> Result<AuditEvent> {
+    let last = tx
+        .query_opt(
+            "SELECT seq, payload FROM nano_harness_audit_events
+             WHERE session_id = $1 ORDER BY seq DESC LIMIT 1",
+            &[&event.session_id],
+        )
+        .await
+        .map_err(pg_error)?;
+    let seq = last
+        .as_ref()
+        .map(|row| row.get::<_, i64>(0) + 1)
+        .unwrap_or(1);
+    event.seq = u64::try_from(seq).unwrap_or(1);
+    event.prev_event_hash = last
+        .map(|row| {
+            let payload: String = row.get(1);
+            serde_json::from_str::<AuditEvent>(&payload)
+        })
+        .transpose()?
+        .map(|previous| previous.content_hash())
+        .transpose()?;
+    let payload = serde_json::to_string(&event)?;
+    tx.execute(
+        "INSERT INTO nano_harness_audit_events (event_id, session_id, seq, payload)
+         VALUES ($1, $2, $3, $4)",
+        &[&event.event_id, &event.session_id, &seq, &payload],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(event)
+}
+
+async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBatch) -> Result<()> {
+    for record in batch.insert_executions {
+        let payload = serde_json::to_string(&record)?;
+        let state = record.state.as_str();
+        tx.execute(
+            "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+             VALUES ($1, $2, $3, $4)",
+            &[&record.execution_id, &record.session_id, &state, &payload],
+        )
+        .await
+        .map_err(pg_error)?;
+    }
+    for pending in batch.put_pending {
+        let payload = serde_json::to_string(&pending)?;
+        let status = status_str(pending.status);
+        tx.execute(
+            "INSERT INTO nano_harness_pending_interactions
+                (interaction_id, session_id, execution_id, status, payload)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (interaction_id) DO UPDATE SET
+                session_id = EXCLUDED.session_id,
+                execution_id = EXCLUDED.execution_id,
+                status = EXCLUDED.status,
+                payload = EXCLUDED.payload",
+            &[
+                &pending.interaction_id,
+                &pending.session_id,
+                &pending.execution_id,
+                &status,
+                &payload,
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    }
+    for consume in batch.consume_pending {
+        let row = tx
+            .query_opt(
+                "SELECT payload FROM nano_harness_pending_interactions
+                 WHERE interaction_id = $1 FOR UPDATE",
+                &[&consume.approval_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        let mut pending = row
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str::<PendingApproval>(&payload).map_err(GraphError::from)
+            })
+            .transpose()?;
+        let consumed = consume_locked(
+            pending.as_mut(),
+            &consume.approval_id,
+            &consume.nonce,
+            &consume.args_hash,
+            consume.now_ms,
+            consume.response,
+        )?;
+        let payload = serde_json::to_string(&consumed)?;
+        let status = status_str(consumed.status);
+        let updated = tx
+            .execute(
+                "UPDATE nano_harness_pending_interactions
+                 SET status = $1, payload = $2
+                 WHERE interaction_id = $3 AND status = 'pending'",
+                &[&status, &payload, &consume.approval_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        if updated == 0 {
+            return Err(GraphError::ApprovalAlreadyConsumed(consume.approval_id));
+        }
+    }
+    for grant in batch.put_grants {
+        let payload = serde_json::to_string(&grant)?;
+        tx.execute(
+            "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (grant_id) DO UPDATE SET
+                session_id = EXCLUDED.session_id,
+                tool_name = EXCLUDED.tool_name,
+                payload = EXCLUDED.payload",
+            &[
+                &grant.grant_id,
+                &grant.session_id,
+                &grant.tool_name,
+                &payload,
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    }
+    for (grant_id, now_ms) in batch.revoke_grants {
+        let row = tx
+            .query_opt(
+                "SELECT payload FROM nano_harness_grants WHERE grant_id = $1",
+                &[&grant_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        let payload: String = row
+            .ok_or_else(|| GraphError::GrantInvalid(format!("unknown grant `{grant_id}`")))?
+            .get(0);
+        let mut grant: Grant = serde_json::from_str(&payload)?;
+        grant.revoked_at_ms = Some(now_ms);
+        let payload = serde_json::to_string(&grant)?;
+        tx.execute(
+            "UPDATE nano_harness_grants SET payload = $1 WHERE grant_id = $2",
+            &[&payload, &grant_id],
+        )
+        .await
+        .map_err(pg_error)?;
+    }
+    for transition in batch.transition_executions {
+        ensure_transition(transition.from, transition.record.state)?;
+        let payload = serde_json::to_string(&transition.record)?;
+        let state = transition.record.state.as_str();
+        let from_state = transition.from.as_str();
+        let updated = tx
+            .execute(
+                "UPDATE nano_harness_tool_executions
+                 SET state = $1, payload = $2
+                 WHERE execution_id = $3 AND state = $4",
+                &[&state, &payload, &transition.execution_id, &from_state],
+            )
+            .await
+            .map_err(pg_error)?;
+        if updated == 0 {
+            return Err(GraphError::Internal(format!(
+                "execution `{}` could not transition from {from_state}",
+                transition.execution_id
+            )));
+        }
+    }
+    for event in batch.audit_events {
+        append_audit_pg(tx, event).await?;
+    }
+    if let Some(checkpoint) = batch.checkpoint {
+        insert_checkpoint_pg(tx, &checkpoint).await?;
+    }
+    Ok(())
+}
+
+async fn insert_checkpoint_pg(
+    tx: &tokio_postgres::Transaction<'_>,
+    checkpoint: &CheckpointWrite,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO nano_harness_checkpoints (
+            thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+            type_tag, checkpoint, metadata_type_tag, metadata, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())",
+        &[
+            &checkpoint.thread_id,
+            &checkpoint.checkpoint_ns,
+            &checkpoint.checkpoint_id,
+            &checkpoint.parent_checkpoint_id,
+            &checkpoint.type_tag,
+            &checkpoint.checkpoint,
+            &checkpoint.metadata_type_tag,
+            &checkpoint.metadata,
+        ],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(())
 }

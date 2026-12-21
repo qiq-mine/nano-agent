@@ -13,8 +13,9 @@ use nano_store::Store;
 use nano_stream::ToolStreamEvent;
 use nano_types::Result;
 use nano_types::constants::{END, START};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_write_failed};
 use crate::backend::{Backend, SandboxBackend, StateBackend};
 use crate::builtin::{
     Attendance, FilesystemMiddleware, PatchToolCallsMiddleware, PolicyContext, PolicyEngine,
@@ -23,10 +24,12 @@ use crate::builtin::{
 };
 use crate::canonical::sha256_hex;
 use crate::clock::{Clock, SystemClock};
+use crate::execution_batch::{ExecutionBatch, ExecutionTransition};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
+use crate::journal::{ExecutionIdentity, ToolExecutionState, summary_from_output};
 use crate::journal_gate::{
     JournalDecision, args_hash_for, identity_for_call, lookup_or_propose, mark_approved,
-    mark_finished, mark_started, mark_terminal, unknown_output,
+    mark_terminal, mark_unknown, unknown_output,
 };
 use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
@@ -52,6 +55,7 @@ pub struct DeepAgentBuilder {
     store: Option<Arc<dyn Store>>,
     execution_store: Option<Arc<dyn ExecutionStore>>,
     clock: Option<Arc<dyn Clock>>,
+    audit_config: AuditConfig,
     max_steps: usize,
     defaults: bool,
 }
@@ -76,6 +80,7 @@ impl DeepAgentBuilder {
             store: None,
             execution_store: None,
             clock: None,
+            audit_config: AuditConfig::default(),
             max_steps: 32,
             defaults: false,
         }
@@ -171,6 +176,12 @@ impl DeepAgentBuilder {
         self
     }
 
+    /// Sets audit capture, retention, and export configuration.
+    pub fn audit_config(mut self, config: AuditConfig) -> Self {
+        self.audit_config = config;
+        self
+    }
+
     /// Sets the recursion limit.
     pub fn max_steps(mut self, limit: usize) -> Self {
         self.max_steps = limit;
@@ -237,24 +248,35 @@ impl DeepAgentBuilder {
             .clock
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
+        let definition_hash =
+            definition_hash_for(self.system_prompt.as_deref(), &descriptors, &self.stack);
+        let audit_identity = AuditIdentity {
+            actor: self.principal.clone(),
+            definition_id: "nano-agent".into(),
+            definition_hash: definition_hash.clone(),
+            policy_version: policy.version(),
+        };
         let mut middleware = PolicyMiddleware::new(policy)
             .with_descriptors(descriptors.clone())
             .with_execution_store(Arc::clone(&execution_store))
-            .with_clock(Arc::clone(&clock));
+            .with_clock(Arc::clone(&clock))
+            .with_audit_identity(audit_identity.clone())
+            .with_audit_config(self.audit_config.clone());
         middleware = middleware.with_context(PolicyContext {
             principal: self.principal.clone(),
+            definition: crate::builtin::PolicyDefinition {
+                definition_id: "nano-agent".into(),
+                definition_version: "0.2.0".into(),
+                definition_hash: definition_hash.clone(),
+            },
+            session_id: String::new(),
             workspace_roots: self.workspace_roots.clone(),
             attendance: self.attendance,
             bypass: self.policy_bypass,
-            ..PolicyContext::default()
+            content_sources: Vec::new(),
         });
-        if let Some(store) = &self.store {
-            middleware = middleware.with_audit_store(Arc::clone(store));
-        }
         self.stack.push_front(middleware);
 
-        let definition_hash =
-            definition_hash_for(self.system_prompt.as_deref(), &descriptors, &self.stack);
         let runtime = Arc::new(AgentRuntime {
             model: Arc::clone(&self.model),
             tools: registry,
@@ -263,6 +285,8 @@ impl DeepAgentBuilder {
             execution_store: Arc::clone(&execution_store),
             clock: Arc::clone(&clock),
             definition_hash: definition_hash.clone(),
+            audit_identity,
+            audit_config: self.audit_config.clone(),
         });
 
         let mut options = CompileOptions::new();
@@ -389,6 +413,8 @@ struct AgentRuntime {
     execution_store: Arc<dyn ExecutionStore>,
     clock: Arc<dyn Clock>,
     definition_hash: String,
+    audit_identity: AuditIdentity,
+    audit_config: AuditConfig,
 }
 
 impl AgentRuntime {
@@ -512,6 +538,188 @@ impl AgentRuntime {
         Ok(node_output)
     }
 
+    async fn commit_started(
+        &self,
+        identity: &ExecutionIdentity,
+        call: &ToolCall,
+    ) -> nano_types::Result<()> {
+        let execution_id = identity.execution_id();
+        let mut record = self
+            .execution_store
+            .get_execution(&execution_id)
+            .await?
+            .ok_or_else(|| {
+                audit_write_failed(format!("missing journal record `{execution_id}`"))
+            })?;
+        let now = self.clock.now_ms();
+        let mut batch = ExecutionBatch::new();
+        if record.state == ToolExecutionState::Proposed {
+            let from = record.state;
+            record.state = ToolExecutionState::Approved;
+            record.updated_at_ms = now;
+            batch.transition_executions.push(ExecutionTransition {
+                execution_id: execution_id.clone(),
+                from,
+                record: record.clone(),
+            });
+        }
+        if record.state != ToolExecutionState::Started {
+            let from = record.state;
+            record.state = ToolExecutionState::Started;
+            record.updated_at_ms = now;
+            record.started_at_ms = Some(now);
+            batch.transition_executions.push(ExecutionTransition {
+                execution_id: execution_id.clone(),
+                from,
+                record: record.clone(),
+            });
+        }
+        let mut event = AuditEvent::new(
+            AuditEventKind::ExecutionStarted,
+            &self.audit_identity,
+            identity.session_id.clone(),
+            now,
+            "allow",
+            record
+                .decision_origin
+                .clone()
+                .unwrap_or_else(|| "policy".into()),
+        );
+        event.submission_id = Some(identity.submission_id.clone());
+        event.attempt_id = Some(identity.attempt_id.clone());
+        event.execution_id = Some(execution_id);
+        event.call_id = Some(identity.call_id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.args_hash = Some(record.args_hash.clone());
+        event.execution_state = Some(ToolExecutionState::Started);
+        batch.audit_events.push(event);
+        self.execution_store
+            .commit_batch(batch)
+            .await
+            .map_err(audit_write_failed)
+    }
+
+    async fn finish_or_unknown(
+        &self,
+        identity: &ExecutionIdentity,
+        call: &ToolCall,
+        output: ToolOutput,
+    ) -> ToolOutput {
+        match self.commit_finished(identity, call, &output).await {
+            Ok(()) => output,
+            Err(_) => {
+                let _ = self.mark_post_exec_unknown(identity, call).await;
+                unknown_output(&identity.execution_id())
+            }
+        }
+    }
+
+    async fn commit_finished(
+        &self,
+        identity: &ExecutionIdentity,
+        call: &ToolCall,
+        output: &ToolOutput,
+    ) -> nano_types::Result<()> {
+        let execution_id = identity.execution_id();
+        let mut record = self
+            .execution_store
+            .get_execution(&execution_id)
+            .await?
+            .ok_or_else(|| {
+                nano_types::GraphError::UnknownOutcome(format!(
+                    "missing journal record `{execution_id}`"
+                ))
+            })?;
+        let from = record.state;
+        let now = self.clock.now_ms();
+        record.state = if output.is_error {
+            ToolExecutionState::Failed
+        } else {
+            ToolExecutionState::Committed
+        };
+        record.result_summary = Some(summary_from_output(output));
+        record.error_code = output
+            .content
+            .get("error_code")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        record.updated_at_ms = now;
+        record.finished_at_ms = Some(now);
+        let duration_ms = record
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        let hmac_key = self.execution_store.hmac_key().await?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::ExecutionFinished,
+            &self.audit_identity,
+            identity.session_id.clone(),
+            now,
+            if output.is_error {
+                "failed"
+            } else {
+                "committed"
+            },
+            record
+                .decision_origin
+                .clone()
+                .unwrap_or_else(|| "policy".into()),
+        );
+        event.submission_id = Some(identity.submission_id.clone());
+        event.attempt_id = Some(identity.attempt_id.clone());
+        event.execution_id = Some(execution_id.clone());
+        event.call_id = Some(identity.call_id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.args_hash = Some(record.args_hash.clone());
+        event.execution_state = Some(record.state);
+        event.result_summary = Some(crate::audit::audit_result_summary(
+            &output.content,
+            &hmac_key,
+            self.audit_config.capture_content,
+        ));
+        event.duration_ms = duration_ms;
+        event.error_code = record.error_code.clone();
+        let mut batch = ExecutionBatch::new();
+        batch.transition_executions.push(ExecutionTransition {
+            execution_id,
+            from,
+            record,
+        });
+        batch.audit_events.push(event);
+        self.execution_store.commit_batch(batch).await
+    }
+
+    async fn mark_post_exec_unknown(
+        &self,
+        identity: &ExecutionIdentity,
+        call: &ToolCall,
+    ) -> nano_types::Result<()> {
+        let execution_id = identity.execution_id();
+        let _ = mark_unknown(
+            self.execution_store.as_ref(),
+            self.clock.as_ref(),
+            &execution_id,
+        )
+        .await;
+        let mut event = AuditEvent::new(
+            AuditEventKind::AuditDegraded,
+            &self.audit_identity,
+            identity.session_id.clone(),
+            self.clock.now_ms(),
+            "unknown",
+            "audit",
+        );
+        event.execution_id = Some(execution_id.clone());
+        event.call_id = Some(identity.call_id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.execution_state = Some(ToolExecutionState::Unknown);
+        event.error_code = Some("UNKNOWN_OUTCOME".into());
+        let _ = self.execution_store.append_audit(event.clone()).await;
+        event.kind = AuditEventKind::ExecutionUnknown;
+        event.event_id = format!("{}-unknown", event.event_id);
+        let _ = self.execution_store.append_audit(event).await;
+        Ok(())
+    }
+
     async fn call_tools(&self, ctx: &NodeContext, state: HarnessState) -> NodeResult<NodeOutput> {
         let calls = last_tool_calls(&state);
         if calls.is_empty() {
@@ -548,7 +756,7 @@ impl AgentRuntime {
                 ctx.resumed(),
             )
             .await
-            .map_err(|error| NodeError::failed(error.to_string()))?;
+            .map_err(|error| NodeError::failed(audit_write_failed(error).to_string()))?;
             let output = match decision {
                 JournalDecision::Replay(output) => output,
                 JournalDecision::Unknown { execution_id } => unknown_output(&execution_id),
@@ -588,54 +796,26 @@ impl AgentRuntime {
                                 .await
                                 .map_err(|error| NodeError::failed(error.to_string()))?;
                             }
-                            mark_started(
-                                self.execution_store.as_ref(),
-                                self.clock.as_ref(),
-                                &execution_id,
-                            )
-                            .await
-                            .map_err(|error| NodeError::failed(error.to_string()))?;
+                            self.commit_started(&identity, &call_mut)
+                                .await
+                                .map_err(|error| NodeError::failed(error.to_string()))?;
                             if let Some(tool) = self.tools.get(&call_mut.name) {
                                 match tool.call_node(call_mut.arguments.clone(), &tool_ctx).await {
                                     Ok(output) => {
-                                        mark_finished(
-                                            self.execution_store.as_ref(),
-                                            self.clock.as_ref(),
-                                            &execution_id,
-                                            &output,
-                                        )
-                                        .await
-                                        .map_err(|error| NodeError::failed(error.to_string()))?;
-                                        output
+                                        self.finish_or_unknown(&identity, &call_mut, output).await
                                     }
                                     Err(NodeError::Interrupted(interrupt)) => {
                                         return Err(NodeError::Interrupted(interrupt));
                                     }
                                     Err(error) => {
                                         let output = ToolOutput::error(error.to_string());
-                                        mark_finished(
-                                            self.execution_store.as_ref(),
-                                            self.clock.as_ref(),
-                                            &execution_id,
-                                            &output,
-                                        )
-                                        .await
-                                        .map_err(|error| NodeError::failed(error.to_string()))?;
-                                        output
+                                        self.finish_or_unknown(&identity, &call_mut, output).await
                                     }
                                 }
                             } else {
                                 let output =
                                     ToolOutput::error(format!("unknown tool `{}`", call_mut.name));
-                                mark_finished(
-                                    self.execution_store.as_ref(),
-                                    self.clock.as_ref(),
-                                    &execution_id,
-                                    &output,
-                                )
-                                .await
-                                .map_err(|error| NodeError::failed(error.to_string()))?;
-                                output
+                                self.finish_or_unknown(&identity, &call_mut, output).await
                             }
                         }
                         Err(NodeError::Interrupted(interrupt)) => {

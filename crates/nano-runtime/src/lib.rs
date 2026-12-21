@@ -5,10 +5,12 @@
 
 pub mod agent;
 pub mod approval;
+pub mod audit;
 pub mod backend;
 pub mod builtin;
 pub mod canonical;
 pub mod clock;
+pub mod execution_batch;
 pub mod execution_store;
 pub mod execution_store_postgres;
 pub mod execution_store_sqlite;
@@ -28,6 +30,9 @@ pub use approval::{
     ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS, PendingApproval,
     PendingStatus,
 };
+pub use audit::{
+    AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_args_summary, hmac_sha256_hex,
+};
 pub use backend::{
     Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit,
     LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend, WriteResult,
@@ -43,6 +48,7 @@ pub use builtin::{
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use execution_batch::{CheckpointWrite, ExecutionBatch};
 pub use execution_store::{ExecutionStore, MemoryExecutionStore};
 pub use execution_store_postgres::PostgresExecutionStore;
 pub use execution_store_sqlite::SqliteExecutionStore;

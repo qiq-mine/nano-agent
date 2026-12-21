@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use nano_engine::{NodeError, NodeResult};
 use nano_prebuilt::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
-use nano_store::Store;
 use nano_types::{ErrorCode, GraphError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,10 +16,14 @@ use crate::approval::{
     ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS, MAX_EDIT_ROUNDS,
     PendingApproval, PendingStatus, redact_arguments,
 };
+use crate::audit::{
+    AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_args_summary, audit_write_failed,
+};
 use crate::backend::glob_match_for_policy;
 use crate::builtin::descriptors::descriptor_for;
 use crate::canonical::{CanonicalCall, canonicalize_arguments, sha256_hex};
 use crate::clock::{Clock, SystemClock};
+use crate::execution_batch::{ExecutionBatch, PendingConsume};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
 use crate::grant::{
     DEFAULT_GRANT_TTL_MS, Grant, GrantScope, clamp_grant_ttl, grant_matches, grant_scope_offer,
@@ -364,6 +367,21 @@ impl PolicyEngine {
     pub fn with_approval_ttl_ms(mut self, approval_ttl_ms: u64) -> Self {
         self.approval_ttl_ms = approval_ttl_ms;
         self
+    }
+
+    /// Stable policy version recorded on audit events.
+    pub fn version(&self) -> String {
+        let payload = serde_json::json!({
+            "rules": self.rules,
+            "attendance": self.attendance,
+            "bypass": self.bypass,
+            "grant_ttl_ms": self.grant_ttl_ms,
+            "approval_ttl_ms": self.approval_ttl_ms,
+        });
+        format!(
+            "policy-v2-{}",
+            crate::canonical::sha256_hex(payload.to_string().as_bytes())
+        )
     }
 
     /// Returns the configured attendance.
@@ -817,11 +835,12 @@ fn deny_eval(
 #[derive(Clone)]
 pub struct PolicyMiddleware {
     engine: PolicyEngine,
-    audit_store: Option<Arc<dyn Store>>,
     descriptors: BTreeMap<String, ToolDescriptor>,
     context: PolicyContext,
     execution_store: Arc<dyn ExecutionStore>,
     clock: Arc<dyn Clock>,
+    audit_identity: AuditIdentity,
+    audit_config: AuditConfig,
 }
 
 impl PolicyMiddleware {
@@ -829,17 +848,24 @@ impl PolicyMiddleware {
     pub fn new(engine: PolicyEngine) -> Self {
         Self {
             engine,
-            audit_store: None,
             descriptors: BTreeMap::new(),
             context: PolicyContext::default(),
             execution_store: Arc::new(MemoryExecutionStore::new()),
             clock: Arc::new(SystemClock),
+            audit_identity: AuditIdentity::default(),
+            audit_config: AuditConfig::default(),
         }
     }
 
-    /// Writes audit records to `store`.
-    pub fn with_audit_store(mut self, store: Arc<dyn Store>) -> Self {
-        self.audit_store = Some(store);
+    /// Sets the identity recorded on ledger events.
+    pub fn with_audit_identity(mut self, identity: AuditIdentity) -> Self {
+        self.audit_identity = identity;
+        self
+    }
+
+    /// Sets audit capture, retention, and export configuration.
+    pub fn with_audit_config(mut self, config: AuditConfig) -> Self {
+        self.audit_config = config;
         self
     }
 
@@ -892,24 +918,54 @@ impl PolicyMiddleware {
             .with_grant_matcher(Arc::new(SnapshotGrantMatcher { grants, now_ms })))
     }
 
-    async fn audit(&self, call: &ToolCall, decision: &PolicyDecision, reason: &str) {
-        let Some(store) = &self.audit_store else {
-            return;
+    async fn audit_policy(
+        &self,
+        ctx: &ToolContext<'_>,
+        call: &ToolCall,
+        evaluation: &PolicyEvaluation,
+        context: &PolicyContext,
+    ) -> NodeResult<()> {
+        let decision = match &evaluation.decision {
+            PolicyDecision::Allow { .. } => "allow",
+            PolicyDecision::Ask { .. } => "ask",
+            PolicyDecision::Deny { .. } => "deny",
         };
-        let key = format!("{}-{}", call.id, crate::backend::now_ms_public());
-        let _ = store
-            .put(
-                &["policy".into(), "audit".into()],
-                &key,
-                json!({
-                    "tool": call.name,
-                    "decision": decision,
-                    "reason": reason,
-                    "timestamp_ms": crate::backend::now_ms_public(),
-                }),
-                None,
-            )
-            .await;
+        let kind = if evaluation.decision.origin() == PolicyOrigin::HardFloor {
+            AuditEventKind::HardFloorDenied
+        } else {
+            AuditEventKind::PolicyDecision
+        };
+        let hmac_key = self
+            .execution_store
+            .hmac_key()
+            .await
+            .map_err(|error| NodeError::failed(audit_write_failed(error).to_string()))?;
+        let mut event = AuditEvent::new(
+            kind,
+            &self.audit_identity,
+            context.session_id.clone(),
+            self.clock.now_ms(),
+            decision,
+            origin_str(evaluation.decision.origin()),
+        );
+        event.actor = context.principal.clone();
+        event.submission_id = Some(submission_id_for(ctx, &context.session_id));
+        event.attempt_id = Some(attempt_id_for(ctx));
+        event.execution_id = Some(execution_id_for(ctx, &context.session_id, call));
+        event.call_id = Some(call.id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.args_hash = evaluation.args_hash.clone();
+        event.args_summary = Some(audit_args_summary(
+            &call.arguments,
+            &hmac_key,
+            self.audit_config.capture_content,
+        ));
+        event.error_code = evaluation.error_code.map(|code| code.as_str().to_owned());
+        self.execution_store
+            .append_audit(event)
+            .await
+            .map_err(|error| NodeError::failed(audit_write_failed(error).to_string()))?;
+        Ok(())
     }
 }
 
@@ -947,12 +1003,12 @@ impl PolicyMiddleware {
             call.arguments = arguments.clone();
         }
         match &evaluation.decision {
-            PolicyDecision::Allow { reason, .. } => {
-                self.audit(call, &evaluation.decision, reason).await;
+            PolicyDecision::Allow { .. } => {
+                self.audit_policy(ctx, call, &evaluation, context).await?;
                 Ok(ToolGate::Proceed)
             }
             PolicyDecision::Deny { reason, origin } => {
-                self.audit(call, &evaluation.decision, reason).await;
+                self.audit_policy(ctx, call, &evaluation, context).await?;
                 Ok(ToolGate::ShortCircuit(deny_output(
                     reason,
                     evaluation.error_code,
@@ -960,7 +1016,7 @@ impl PolicyMiddleware {
                 )))
             }
             PolicyDecision::Ask { reason, .. } => {
-                self.audit(call, &evaluation.decision, reason).await;
+                self.audit_policy(ctx, call, &evaluation, context).await?;
                 if context.attendance == Attendance::Unattended
                     || engine.attendance() == Attendance::Unattended
                 {
@@ -1080,10 +1136,39 @@ impl PolicyMiddleware {
             edit_rounds: turn.edit_rounds,
             consumed_response: None,
         };
-        self.execution_store
-            .put_pending(pending.clone())
+        let hmac_key = self
+            .execution_store
+            .hmac_key()
             .await
-            .map_err(node_error)?;
+            .map_err(|error| NodeError::failed(audit_write_failed(error).to_string()))?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::ApprovalRequested,
+            &self.audit_identity,
+            turn.context.session_id.clone(),
+            now_ms,
+            "ask",
+            "approval",
+        );
+        event.actor = turn.context.principal.clone();
+        event.submission_id = Some(pending.payload.submission_id.clone());
+        event.attempt_id = Some(pending.payload.attempt_id.clone());
+        event.execution_id = Some(pending.execution_id.clone());
+        event.call_id = Some(pending.payload.call_id.clone());
+        event.tool_name = Some(pending.payload.tool_name.clone());
+        event.args_hash = Some(pending.args_hash.clone());
+        event.args_summary = Some(audit_args_summary(
+            &call.arguments,
+            &hmac_key,
+            self.audit_config.capture_content,
+        ));
+        event.grant_scope = pending.payload.grant_scope_offer.clone();
+        let mut batch = ExecutionBatch::new();
+        batch.put_pending.push(pending.clone());
+        batch.audit_events.push(event);
+        self.execution_store
+            .commit_batch(batch)
+            .await
+            .map_err(|error| NodeError::failed(audit_write_failed(error).to_string()))?;
         Ok(pending)
     }
 
@@ -1123,17 +1208,13 @@ impl PolicyMiddleware {
             pending
         } else {
             match self
-                .execution_store
-                .consume_pending(
-                    &response.approval_id,
-                    &response.nonce,
-                    &response.args_hash,
-                    self.clock.now_ms(),
-                    response.clone(),
-                )
+                .consume_pending_with_audit(turn, call, &pending, response.clone())
                 .await
             {
                 Ok(consumed) => consumed,
+                Err(error) if error.error_code() == ErrorCode::AuditWriteFailed => {
+                    return Err(NodeError::failed(error.to_string()));
+                }
                 Err(error) => return Ok(ToolGate::ShortCircuit(deny_graph_error(&error))),
             }
         };
@@ -1248,7 +1329,92 @@ impl PolicyMiddleware {
             source_execution_id: Some(pending.execution_id.clone()),
         };
         grant.validate(descriptor)?;
-        self.execution_store.put_grant(grant).await
+        let mut event = AuditEvent::new(
+            AuditEventKind::GrantCreated,
+            &self.audit_identity,
+            context.session_id.clone(),
+            now_ms,
+            "grant",
+            "approval",
+        );
+        event.actor = context.principal.clone();
+        event.execution_id = Some(pending.execution_id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.args_hash = grant.args_hash.clone();
+        event.grant_id = Some(grant.grant_id.clone());
+        event.grant_scope = Some(grant.scope.clone());
+        let mut batch = ExecutionBatch::new();
+        batch.put_grants.push(grant);
+        batch.audit_events.push(event);
+        self.execution_store
+            .commit_batch(batch)
+            .await
+            .map_err(audit_write_failed)
+    }
+
+    async fn consume_pending_with_audit(
+        &self,
+        turn: ApprovalTurn<'_>,
+        call: &ToolCall,
+        pending: &PendingApproval,
+        response: ApprovalResponse,
+    ) -> nano_types::Result<PendingApproval> {
+        let now_ms = self.clock.now_ms();
+        let mut preview = pending.clone();
+        let consumed = crate::execution_store::consume_locked(
+            Some(&mut preview),
+            &response.approval_id,
+            &response.nonce,
+            &response.args_hash,
+            now_ms,
+            response.clone(),
+        )?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::ApprovalConsumed,
+            &self.audit_identity,
+            turn.context.session_id.clone(),
+            now_ms,
+            match response.action {
+                ApprovalAction::Approve => "allow",
+                ApprovalAction::Reject => "deny",
+                ApprovalAction::Edit => "edit",
+                ApprovalAction::AllowSession => "allow",
+            },
+            "approval",
+        );
+        event.actor = turn.context.principal.clone();
+        event.execution_id = Some(pending.execution_id.clone());
+        event.call_id = Some(call.id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.args_hash = Some(pending.args_hash.clone());
+        event.grant_scope = response.grant_scope.clone();
+        let mut batch = ExecutionBatch::new();
+        batch.consume_pending.push(PendingConsume {
+            approval_id: response.approval_id.clone(),
+            nonce: response.nonce.clone(),
+            args_hash: response.args_hash.clone(),
+            now_ms,
+            response,
+        });
+        batch.audit_events.push(event);
+        self.execution_store
+            .commit_batch(batch)
+            .await
+            .map_err(audit_write_failed)?;
+        Ok(consumed)
+    }
+}
+
+fn origin_str(origin: PolicyOrigin) -> &'static str {
+    match origin {
+        PolicyOrigin::HardFloor => "hard_floor",
+        PolicyOrigin::Rule => "rule",
+        PolicyOrigin::DefaultEffect => "default_effect",
+        PolicyOrigin::Grant => "grant",
+        PolicyOrigin::Approval => "approval",
+        PolicyOrigin::Reviewer => "reviewer",
+        PolicyOrigin::Bypass => "bypass",
+        PolicyOrigin::Unattended => "unattended",
     }
 }
 

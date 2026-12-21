@@ -9,7 +9,9 @@ use serde_json::json;
 
 use crate::agent::DeepAgent;
 use crate::approval::{ApprovalResponse, PendingApproval};
+use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity};
 use crate::builtin::Principal;
+use crate::execution_batch::ExecutionBatch;
 use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
 
@@ -234,10 +236,85 @@ impl Session {
                 "the model cannot reconcile an unknown execution".into(),
             ));
         }
-        self.agent
+        let record = self
+            .agent
             .execution_store()
-            .reconcile_execution(request, self.agent.clock().now_ms())
-            .await
+            .reconcile_execution(request.clone(), self.agent.clock().now_ms())
+            .await?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::Reconcile,
+            &AuditIdentity {
+                actor: request.actor.clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                policy_version: crate::audit::DEFAULT_POLICY_VERSION.into(),
+            },
+            self.id.clone(),
+            self.agent.clock().now_ms(),
+            "reconcile",
+            request.actor.id.clone(),
+        );
+        event.execution_id = Some(record.execution_id.clone());
+        event.tool_name = Some(record.tool_name.clone());
+        event.args_hash = Some(record.args_hash.clone());
+        event.execution_state = Some(record.state);
+        event.result_summary = record.result_summary.clone();
+        self.agent.execution_store().append_audit(event).await?;
+        Ok(record)
+    }
+
+    /// Returns the append-only audit ledger for this session.
+    pub async fn audit(&self) -> Result<Vec<AuditEvent>> {
+        self.agent.execution_store().list_audit(&self.id).await
+    }
+
+    /// Exports the audit ledger when export is enabled.
+    pub async fn export_audit(&self, config: &AuditConfig) -> Result<Vec<AuditEvent>> {
+        if !config.export_enabled {
+            return Ok(Vec::new());
+        }
+        let events = self.audit().await?;
+        if let Some(retention_ms) = config.retention_ms {
+            let now = self.agent.clock().now_ms();
+            return Ok(events
+                .into_iter()
+                .filter(|event| now.saturating_sub(event.ts_ms) <= retention_ms)
+                .collect());
+        }
+        Ok(events)
+    }
+
+    /// Revokes a grant and records `grant_revoked`.
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<()> {
+        let grant = self
+            .agent
+            .execution_store()
+            .get_grant(grant_id)
+            .await?
+            .ok_or_else(|| {
+                nano_types::GraphError::GrantInvalid(format!("unknown grant `{grant_id}`"))
+            })?;
+        let now_ms = self.agent.clock().now_ms();
+        let mut event = AuditEvent::new(
+            AuditEventKind::GrantRevoked,
+            &AuditIdentity {
+                actor: self.agent.principal().clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                policy_version: crate::audit::DEFAULT_POLICY_VERSION.into(),
+            },
+            self.id.clone(),
+            now_ms,
+            "grant_revoke",
+            "grant",
+        );
+        event.grant_id = Some(grant.grant_id.clone());
+        event.grant_scope = Some(grant.scope.clone());
+        event.tool_name = Some(grant.tool_name.clone());
+        let mut batch = ExecutionBatch::new();
+        batch.revoke_grants.push((grant_id.to_owned(), now_ms));
+        batch.audit_events.push(event);
+        self.agent.execution_store().commit_batch(batch).await
     }
 
     /// Returns the session definition binding written at send time.
