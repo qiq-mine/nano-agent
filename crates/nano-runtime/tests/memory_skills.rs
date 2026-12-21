@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nano_runtime::{
     Backend, HarnessContext, HarnessState, MemoryMiddleware, Middleware, ModelCallRequest,
-    SkillsMiddleware, StateBackend,
+    SkillsMiddleware, StateBackend, VirtualFile,
 };
 use nano_types::RunnableConfig;
 use serde_json::json;
@@ -50,15 +51,16 @@ async fn memory_middleware_injects_agents_md_and_skips_missing() {
 
 #[tokio::test]
 async fn skills_middleware_discloses_metadata_only() {
-    let backend = Arc::new(StateBackend::new());
-    backend
-        .write(
-            "/skills/demo/SKILL.md",
-            "---\nname: demo\ndescription: demo skill\n---\nSECRET BODY TEXT THAT SHOULD NOT LEAK",
-            false,
-        )
-        .await
-        .expect("write skill");
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/skills/demo/SKILL.md".into(),
+        VirtualFile {
+            content: "---\nname: demo\ndescription: demo skill\n---\nSECRET BODY TEXT THAT SHOULD NOT LEAK".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+    );
+    let backend = Arc::new(StateBackend::from_files(files));
     let middleware = SkillsMiddleware::new(
         Arc::clone(&backend) as Arc<dyn Backend>,
         vec!["/skills".into()],

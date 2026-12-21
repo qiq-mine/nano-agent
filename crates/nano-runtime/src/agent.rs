@@ -1,5 +1,6 @@
 //! Deep agent builder and compiled runtime.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nano_checkpoint::CheckpointSaver;
@@ -16,9 +17,9 @@ use serde_json::json;
 
 use crate::backend::{Backend, SandboxBackend, StateBackend};
 use crate::builtin::{
-    FilesystemMiddleware, PatchToolCallsMiddleware, PolicyEngine, PolicyMiddleware,
-    SubAgentMiddleware, SubAgentSpec, SummarizationConfig, SummarizationMiddleware,
-    TodoListMiddleware,
+    Attendance, FilesystemMiddleware, PatchToolCallsMiddleware, PolicyContext, PolicyEngine,
+    PolicyMiddleware, Principal, SubAgentMiddleware, SubAgentSpec, SummarizationConfig,
+    SummarizationMiddleware, TodoListMiddleware,
 };
 use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
@@ -36,6 +37,10 @@ pub struct DeepAgentBuilder {
     subagents: Vec<SubAgentSpec>,
     stack: MiddlewareStack,
     policy: Option<PolicyEngine>,
+    attendance: Attendance,
+    policy_bypass: bool,
+    principal: Principal,
+    workspace_roots: Vec<String>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
     store: Option<Arc<dyn Store>>,
     max_steps: usize,
@@ -54,6 +59,10 @@ impl DeepAgentBuilder {
             subagents: Vec::new(),
             stack: MiddlewareStack::new(),
             policy: None,
+            attendance: Attendance::Attended,
+            policy_bypass: false,
+            principal: Principal::default(),
+            workspace_roots: Vec::new(),
             checkpointer: None,
             store: None,
             max_steps: 32,
@@ -103,6 +112,30 @@ impl DeepAgentBuilder {
         self
     }
 
+    /// Marks the session as unattended. `ask` becomes `deny`.
+    pub fn unattended(mut self) -> Self {
+        self.attendance = Attendance::Unattended;
+        self
+    }
+
+    /// Enables explicit policy bypass. Hard floors still apply.
+    pub fn policy_bypass(mut self, bypass: bool) -> Self {
+        self.policy_bypass = bypass;
+        self
+    }
+
+    /// Sets the caller principal recorded on policy input.
+    pub fn principal(mut self, principal: Principal) -> Self {
+        self.principal = principal;
+        self
+    }
+
+    /// Sets workspace roots used for path canonicalization.
+    pub fn workspace_roots(mut self, roots: Vec<String>) -> Self {
+        self.workspace_roots = roots;
+        self
+    }
+
     /// Attaches a checkpointer.
     pub fn checkpointer(mut self, saver: Arc<dyn CheckpointSaver>) -> Self {
         self.checkpointer = Some(saver);
@@ -130,13 +163,6 @@ impl DeepAgentBuilder {
     /// Compiles the deep agent.
     pub fn compile(mut self) -> Result<DeepAgent> {
         if self.defaults {
-            if let Some(policy) = self.policy.clone() {
-                let mut middleware = PolicyMiddleware::new(policy);
-                if let Some(store) = &self.store {
-                    middleware = middleware.with_audit_store(Arc::clone(store));
-                }
-                self.stack.push(middleware);
-            }
             self.stack.push(PatchToolCallsMiddleware::new());
             let backend = self
                 .backend
@@ -167,6 +193,31 @@ impl DeepAgentBuilder {
         for tool in self.stack.tools() {
             registry.insert(tool);
         }
+
+        let mut descriptors = BTreeMap::new();
+        let names: Vec<String> = registry.names().map(ToOwned::to_owned).collect();
+        for name in names {
+            if let Some(tool) = registry.get(&name) {
+                descriptors.insert(name, tool.descriptor());
+            }
+        }
+        let mut policy = self.policy.clone().unwrap_or_default();
+        policy = policy.with_attendance(self.attendance);
+        if self.policy_bypass {
+            policy = policy.with_bypass(true);
+        }
+        let mut middleware = PolicyMiddleware::new(policy).with_descriptors(descriptors);
+        middleware = middleware.with_context(PolicyContext {
+            principal: self.principal.clone(),
+            workspace_roots: self.workspace_roots.clone(),
+            attendance: self.attendance,
+            bypass: self.policy_bypass,
+            ..PolicyContext::default()
+        });
+        if let Some(store) = &self.store {
+            middleware = middleware.with_audit_store(Arc::clone(store));
+        }
+        self.stack.push_front(middleware);
 
         let runtime = Arc::new(AgentRuntime {
             model: Arc::clone(&self.model),

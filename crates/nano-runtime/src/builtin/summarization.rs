@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{ChatModel, Message, ModelContext, Tool};
+use nano_prebuilt::{ChatModel, Message, ModelContext, Tool, ToolDescriptor};
 use nano_stream::StreamWriter;
 use nano_types::{GraphError, NodeId, Result};
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
+use crate::builtin::descriptors::descriptor_for;
 use crate::middleware::{HarnessContext, Middleware, ModelCallRequest};
 use crate::state::MessageRecord;
 
@@ -92,6 +93,10 @@ struct CompactTool;
 impl Tool for CompactTool {
     fn name(&self) -> &str {
         "compact_conversation"
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor_for("compact_conversation")
     }
 
     async fn call(&self, _arguments: Value) -> Result<Value> {

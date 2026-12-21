@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "nano-a2ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-checkpoint",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "nano-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-types",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "nano-channels"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nano-types",
  "serde",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "nano-checkpoint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-channels",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "nano-checkpoint-postgres"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "nano-checkpoint-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-checkpoint",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "nano-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-cache",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "nano-graph"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-cache",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "nano-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-a2ui",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "nano-openai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-graph",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "nano-prebuilt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-checkpoint",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "nano-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-checkpoint",
@@ -838,12 +838,13 @@ dependencies = [
  "nano-types",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
 [[package]]
 name = "nano-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-types",
@@ -854,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "nano-store-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "nano-store",
@@ -866,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "nano-stream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nano-types",
  "serde_json",
@@ -875,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "nano-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

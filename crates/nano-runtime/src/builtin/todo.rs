@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{Tool, ToolContext, ToolOutput};
+use nano_prebuilt::{Tool, ToolContext, ToolDescriptor, ToolOutput};
 use nano_types::Result;
 use serde_json::{Value, json};
 
+use crate::builtin::descriptors::descriptor_for;
 use crate::middleware::Middleware;
 use crate::state::{TodoItem, TodoStatus};
 
@@ -67,6 +68,12 @@ impl Tool for WriteTodosTool {
             },
             "required": ["todos"]
         })
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        let mut descriptor = descriptor_for("write_todos");
+        descriptor.parameters = self.parameters();
+        descriptor
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {

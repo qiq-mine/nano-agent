@@ -13,6 +13,7 @@ use super::{
     Backend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit, ReadResult, SandboxBackend,
     WriteResult, apply_edit, glob_match, normalize_virtual_path, slice_lines,
 };
+use crate::hard_floor::{enforce_exec, enforce_resolved_path};
 
 /// Filesystem backend confined to a root directory.
 #[derive(Clone, Debug)]
@@ -43,6 +44,11 @@ impl LocalFsBackend {
     pub fn with_exec_enabled(mut self, enabled: bool) -> Self {
         self.exec_enabled = enabled;
         self
+    }
+
+    /// Returns the canonical workspace root.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Sets the stdout/stderr capture limit.
@@ -225,6 +231,7 @@ impl Backend for LocalFsBackend {
 
     async fn write(&self, path: &str, content: &str, create_only: bool) -> Result<WriteResult> {
         let resolved = self.resolve(path)?;
+        enforce_resolved_path(&resolved)?;
         if create_only && resolved.exists() {
             return Err(GraphError::InvalidGraph(format!(
                 "file `{path}` already exists"
@@ -253,6 +260,7 @@ impl Backend for LocalFsBackend {
         replace_all: bool,
     ) -> Result<EditResult> {
         let resolved = self.resolve(path)?;
+        enforce_resolved_path(&resolved)?;
         let content = tokio::fs::read_to_string(&resolved)
             .await
             .map_err(io_error)?;
@@ -326,6 +334,7 @@ impl SandboxBackend for LocalFsBackend {
                 "command execution is disabled for this backend".into(),
             ));
         }
+        enforce_exec(&req, Some(&self.root))?;
         let cwd = if let Some(cwd) = &req.cwd {
             self.resolve(cwd)?
         } else {

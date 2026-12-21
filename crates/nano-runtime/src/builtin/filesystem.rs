@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{Tool, ToolCall, ToolContext, ToolOutput};
+use nano_prebuilt::{Tool, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
 use crate::backend::{Backend, SandboxBackend};
+use crate::builtin::descriptors::descriptor_for;
 use crate::middleware::{HarnessContext, Middleware};
 
 const DEFAULT_OFFLOAD_THRESHOLD: usize = 20_000;
@@ -142,6 +143,10 @@ impl Tool for FsTool {
         self.name
     }
 
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor_for(self.name)
+    }
+
     async fn call(&self, arguments: Value) -> Result<Value> {
         run_fs(self.name, &self.backend, arguments).await
     }
@@ -155,6 +160,10 @@ struct ExecuteTool {
 impl Tool for ExecuteTool {
     fn name(&self) -> &str {
         "execute"
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor_for("execute")
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {

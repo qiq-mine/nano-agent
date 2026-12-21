@@ -4,7 +4,7 @@ use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{Message, ToolCall, ToolContext};
 use nano_runtime::{
     HarnessContext, HarnessState, Middleware, ModelCallRequest, PatchToolCallsMiddleware,
-    PolicyDecision, PolicyEngine, PolicyMiddleware, PolicyRule, ToolGate,
+    PolicyEngine, PolicyMiddleware, PolicyRule, PolicyRuleDecision, ToolGate,
 };
 use nano_store::{MemoryStore, Store, StoreQuery};
 use nano_types::{Command, Resume, RunnableConfig};
@@ -73,11 +73,14 @@ async fn patch_tool_calls_inserts_paired_error_and_is_idempotent() {
 
 #[tokio::test]
 async fn policy_deny_short_circuits_with_error() {
-    let engine = PolicyEngine::new(PolicyDecision::Allow).with_rule(PolicyRule {
+    let engine = PolicyEngine::new().with_rule(PolicyRule {
         tool: "danger".into(),
+        effect: None,
         path_prefix: None,
+        host: None,
+        argv_prefix: None,
         command_prefix: None,
-        decision: PolicyDecision::Deny {
+        decision: PolicyRuleDecision::Deny {
             reason: "nope".into(),
         },
     });
@@ -116,11 +119,14 @@ async fn policy_deny_short_circuits_with_error() {
 #[tokio::test]
 async fn policy_ask_triggers_interrupt_and_resumes_approve_edit_reject() {
     let saver = Arc::new(MemorySaver::new());
-    let engine = PolicyEngine::new(PolicyDecision::Allow).with_rule(PolicyRule {
+    let engine = PolicyEngine::new().with_rule(PolicyRule {
         tool: "write_file".into(),
+        effect: None,
         path_prefix: None,
+        host: None,
+        argv_prefix: None,
         command_prefix: None,
-        decision: PolicyDecision::Ask {
+        decision: PolicyRuleDecision::Ask {
             reason: "confirm write".into(),
         },
     });
@@ -176,7 +182,7 @@ async fn policy_ask_triggers_interrupt_and_resumes_approve_edit_reject() {
 #[tokio::test]
 async fn policy_writes_audit_record_to_store() {
     let store = Arc::new(MemoryStore::new());
-    let engine = PolicyEngine::new(PolicyDecision::Allow);
+    let engine = PolicyEngine::new();
     let middleware = PolicyMiddleware::new(engine).with_audit_store(Arc::clone(&store) as Arc<_>);
     let compiled = nano_graph::StateGraph::<HarnessState>::new()
         .add_async_node("run", move |ctx, _state| {

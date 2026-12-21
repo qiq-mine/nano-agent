@@ -6,6 +6,8 @@
 pub mod agent;
 pub mod backend;
 pub mod builtin;
+pub mod canonical;
+pub mod hard_floor;
 pub mod memory;
 pub mod middleware;
 pub mod prompt;
@@ -21,10 +23,14 @@ pub use backend::{
 };
 pub use builtin::patch::patch_messages;
 pub use builtin::{
-    FilesystemMiddleware, PatchToolCallsMiddleware, PolicyDecision, PolicyEngine, PolicyMiddleware,
-    PolicyRule, SubAgentMiddleware, SubAgentSpec, SummarizationConfig, SummarizationMiddleware,
+    Attendance, FilesystemMiddleware, GrantMatcher, PatchToolCallsMiddleware, PolicyContext,
+    PolicyDecision, PolicyDefinition, PolicyEngine, PolicyEvaluation, PolicyInput,
+    PolicyMiddleware, PolicyOrigin, PolicyRule, PolicyRuleDecision, Principal, PrincipalKind,
+    SubAgentMiddleware, SubAgentSpec, SummarizationConfig, SummarizationMiddleware,
     TodoListMiddleware,
 };
+pub use canonical::{CanonicalCall, canonicalize_arguments};
+pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
 pub use memory::MemoryMiddleware;
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
