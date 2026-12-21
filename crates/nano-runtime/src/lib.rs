@@ -4,9 +4,15 @@
 #![warn(missing_docs)]
 
 pub mod agent;
+pub mod approval;
 pub mod backend;
 pub mod builtin;
 pub mod canonical;
+pub mod clock;
+pub mod execution_store;
+pub mod execution_store_postgres;
+pub mod execution_store_sqlite;
+pub mod grant;
 pub mod hard_floor;
 pub mod memory;
 pub mod middleware;
@@ -16,6 +22,10 @@ pub mod skills;
 pub mod state;
 
 pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
+pub use approval::{
+    ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS, PendingApproval,
+    PendingStatus,
+};
 pub use backend::{
     Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit,
     LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend, WriteResult,
@@ -30,6 +40,11 @@ pub use builtin::{
     TodoListMiddleware,
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use execution_store::{ExecutionStore, MemoryExecutionStore};
+pub use execution_store_postgres::PostgresExecutionStore;
+pub use execution_store_sqlite::SqliteExecutionStore;
+pub use grant::{DEFAULT_GRANT_TTL_MS, Grant, GrantScope, MAX_GRANT_TTL_MS, grant_matches};
 pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
 pub use memory::MemoryMiddleware;
 pub use middleware::{

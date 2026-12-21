@@ -1,0 +1,306 @@
+//! SQLite execution store for grants and pending approvals.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nano_types::{GraphError, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::approval::{ApprovalResponse, PendingApproval, PendingStatus};
+use crate::execution_store::{ExecutionStore, consume_locked};
+use crate::grant::Grant;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS nano_harness_grants (
+    grant_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_harness_grants_session
+    ON nano_harness_grants (session_id);
+
+CREATE TABLE IF NOT EXISTS nano_harness_pending_interactions (
+    interaction_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_harness_pending_execution
+    ON nano_harness_pending_interactions (session_id, execution_id);
+"#;
+
+/// SQLite-backed [`ExecutionStore`] that can share a checkpoint database file.
+pub struct SqliteExecutionStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteExecutionStore {
+    /// Opens (or creates) a database file and applies the grant schema.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path).map_err(db_error)?;
+        configure(&conn, true)?;
+        conn.execute_batch(SCHEMA).map_err(db_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Creates an in-memory database.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(db_error)?;
+        configure(&conn, false)?;
+        conn.execute_batch(SCHEMA).map_err(db_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| GraphError::Internal("sqlite execution store mutex poisoned".into()))
+    }
+}
+
+#[async_trait]
+impl ExecutionStore for SqliteExecutionStore {
+    async fn put_grant(&self, grant: Grant) -> Result<()> {
+        let conn = self.lock()?;
+        let payload = serde_json::to_string(&grant)?;
+        conn.execute(
+            "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(grant_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                tool_name = excluded.tool_name,
+                payload = excluded.payload",
+            params![grant.grant_id, grant.session_id, grant.tool_name, payload],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn list_grants(&self, session_id: &str) -> Result<Vec<Grant>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT payload FROM nano_harness_grants WHERE session_id = ?1")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        let mut grants = Vec::new();
+        for row in rows {
+            grants.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(grants)
+    }
+
+    async fn get_grant(&self, grant_id: &str) -> Result<Option<Grant>> {
+        let conn = self.lock()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM nano_harness_grants WHERE grant_id = ?1",
+                params![grant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        payload
+            .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn revoke_grant(&self, grant_id: &str, now_ms: u64) -> Result<()> {
+        let mut grant = self
+            .get_grant(grant_id)
+            .await?
+            .ok_or_else(|| GraphError::GrantInvalid(format!("unknown grant `{grant_id}`")))?;
+        grant.revoked_at_ms = Some(now_ms);
+        self.put_grant(grant).await
+    }
+
+    async fn put_pending(&self, pending: PendingApproval) -> Result<()> {
+        let conn = self.lock()?;
+        let payload = serde_json::to_string(&pending)?;
+        conn.execute(
+            "INSERT INTO nano_harness_pending_interactions
+                (interaction_id, session_id, execution_id, status, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(interaction_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                execution_id = excluded.execution_id,
+                status = excluded.status,
+                payload = excluded.payload",
+            params![
+                pending.interaction_id,
+                pending.session_id,
+                pending.execution_id,
+                status_str(pending.status),
+                payload
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn get_pending(&self, approval_id: &str) -> Result<Option<PendingApproval>> {
+        let conn = self.lock()?;
+        load_pending(&conn, approval_id)
+    }
+
+    async fn pending_for_execution(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+    ) -> Result<Option<PendingApproval>> {
+        let conn = self.lock()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM nano_harness_pending_interactions
+                 WHERE session_id = ?1 AND execution_id = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![session_id, execution_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        payload
+            .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn pending_for_args(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        args_hash: &str,
+    ) -> Result<Option<PendingApproval>> {
+        let pending = self.pending_for_execution(session_id, execution_id).await?;
+        if let Some(pending) = pending
+            && pending.args_hash == args_hash
+        {
+            return Ok(Some(pending));
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM nano_harness_pending_interactions
+                 WHERE session_id = ?1 AND execution_id = ?2
+                 ORDER BY rowid DESC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id, execution_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(db_error)?;
+        for row in rows {
+            let pending: PendingApproval = serde_json::from_str(&row.map_err(db_error)?)?;
+            if pending.args_hash == args_hash {
+                return Ok(Some(pending));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn consume_pending(
+        &self,
+        approval_id: &str,
+        nonce: &str,
+        args_hash: &str,
+        now_ms: u64,
+        response: ApprovalResponse,
+    ) -> Result<PendingApproval> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        let mut pending = load_pending(&tx, approval_id)?;
+        let consumed = consume_locked(
+            pending.as_mut(),
+            approval_id,
+            nonce,
+            args_hash,
+            now_ms,
+            response,
+        )?;
+        let payload = serde_json::to_string(&consumed)?;
+        let updated = tx
+            .execute(
+                "UPDATE nano_harness_pending_interactions
+                 SET status = ?1, payload = ?2
+                 WHERE interaction_id = ?3 AND status = 'pending'",
+                params![status_str(consumed.status), payload, approval_id],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            let current = load_pending(&tx, approval_id)?;
+            tx.commit().map_err(db_error)?;
+            return match current.map(|item| item.status) {
+                Some(PendingStatus::Consumed) => {
+                    Err(GraphError::ApprovalAlreadyConsumed(approval_id.into()))
+                }
+                Some(PendingStatus::Expired | PendingStatus::Cancelled) => {
+                    Err(GraphError::ApprovalExpired(approval_id.into()))
+                }
+                _ => Err(GraphError::ApprovalMismatch(format!(
+                    "approval `{approval_id}` could not be consumed"
+                ))),
+            };
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(consumed)
+    }
+
+    async fn expire_pending(&self, approval_id: &str) -> Result<()> {
+        let Some(mut pending) = self.get_pending(approval_id).await? else {
+            return Ok(());
+        };
+        if pending.status == PendingStatus::Pending {
+            pending.status = PendingStatus::Expired;
+            self.put_pending(pending).await?;
+        }
+        Ok(())
+    }
+}
+
+fn load_pending(conn: &Connection, approval_id: &str) -> Result<Option<PendingApproval>> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM nano_harness_pending_interactions WHERE interaction_id = ?1",
+            params![approval_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    payload
+        .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+        .transpose()
+}
+
+fn configure(conn: &Connection, persistent: bool) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(db_error)?;
+    if persistent {
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db_error)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn status_str(status: PendingStatus) -> &'static str {
+    match status {
+        PendingStatus::Pending => "pending",
+        PendingStatus::Consumed => "consumed",
+        PendingStatus::Expired => "expired",
+        PendingStatus::Cancelled => "cancelled",
+    }
+}
+
+fn db_error(error: rusqlite::Error) -> GraphError {
+    GraphError::Internal(format!("sqlite execution store error: {error}"))
+}

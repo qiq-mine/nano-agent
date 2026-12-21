@@ -1,20 +1,30 @@
 //! Policy v2 evaluation, hard floors, and human approval interrupts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use nano_engine::NodeResult;
+use nano_engine::{NodeError, NodeResult};
 use nano_prebuilt::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
 use nano_store::Store;
-use nano_types::ErrorCode;
+use nano_types::{ErrorCode, GraphError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::approval::{
+    ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS, MAX_EDIT_ROUNDS,
+    PendingApproval, PendingStatus, redact_arguments,
+};
 use crate::backend::glob_match_for_policy;
 use crate::builtin::descriptors::descriptor_for;
-use crate::canonical::{CanonicalCall, canonicalize_arguments};
+use crate::canonical::{CanonicalCall, canonicalize_arguments, sha256_hex};
+use crate::clock::{Clock, SystemClock};
+use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
+use crate::grant::{
+    DEFAULT_GRANT_TTL_MS, Grant, GrantScope, clamp_grant_ttl, grant_matches, grant_scope_offer,
+};
 use crate::hard_floor::{
     canonicalize_hard_floor_path, command_hits_hard_floor, path_hits_hard_floor,
 };
@@ -30,7 +40,7 @@ pub enum PolicyOrigin {
     Rule,
     /// Effect-based default.
     DefaultEffect,
-    /// Grant match. Unused until grant persistence lands.
+    /// Grant match.
     Grant,
     /// One-shot approval.
     Approval,
@@ -272,19 +282,34 @@ pub struct PolicyEvaluation {
     pub args_hash: Option<String>,
 }
 
-/// Grant matching hook reserved for the later grant slice.
+/// Grant matching hook used by [`PolicyEngine`].
 pub trait GrantMatcher: Send + Sync {
     /// Returns a matching grant id when a valid grant covers `input`.
     fn matching_grant(&self, input: &PolicyInput) -> Option<String>;
 }
 
 /// Ordered Policy v2 evaluator.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PolicyEngine {
     rules: Vec<PolicyRule>,
     attendance: Attendance,
     bypass: bool,
     grant_matcher: Option<Arc<dyn GrantMatcher>>,
+    grant_ttl_ms: u64,
+    approval_ttl_ms: u64,
+}
+
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            attendance: Attendance::Attended,
+            bypass: false,
+            grant_matcher: None,
+            grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
+            approval_ttl_ms: DEFAULT_APPROVAL_TTL_MS,
+        }
+    }
 }
 
 impl std::fmt::Debug for PolicyEngine {
@@ -293,6 +318,8 @@ impl std::fmt::Debug for PolicyEngine {
             .field("rules", &self.rules)
             .field("attendance", &self.attendance)
             .field("bypass", &self.bypass)
+            .field("grant_ttl_ms", &self.grant_ttl_ms)
+            .field("approval_ttl_ms", &self.approval_ttl_ms)
             .finish()
     }
 }
@@ -327,9 +354,31 @@ impl PolicyEngine {
         self
     }
 
+    /// Sets the default grant TTL. Values above 24 hours are rejected at grant creation.
+    pub fn with_grant_ttl_ms(mut self, grant_ttl_ms: u64) -> Self {
+        self.grant_ttl_ms = grant_ttl_ms;
+        self
+    }
+
+    /// Sets the approval TTL.
+    pub fn with_approval_ttl_ms(mut self, approval_ttl_ms: u64) -> Self {
+        self.approval_ttl_ms = approval_ttl_ms;
+        self
+    }
+
     /// Returns the configured attendance.
     pub const fn attendance(&self) -> Attendance {
         self.attendance
+    }
+
+    /// Returns the default grant TTL.
+    pub const fn grant_ttl_ms(&self) -> u64 {
+        self.grant_ttl_ms
+    }
+
+    /// Returns the approval TTL.
+    pub const fn approval_ttl_ms(&self) -> u64 {
+        self.approval_ttl_ms
     }
 
     /// Evaluates a tool call using the built-in or undeclared descriptor.
@@ -771,20 +820,20 @@ pub struct PolicyMiddleware {
     audit_store: Option<Arc<dyn Store>>,
     descriptors: BTreeMap<String, ToolDescriptor>,
     context: PolicyContext,
-    session_grants_key: String,
-    session_grants: Arc<Mutex<BTreeSet<String>>>,
+    execution_store: Arc<dyn ExecutionStore>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PolicyMiddleware {
-    /// Creates policy middleware.
+    /// Creates policy middleware with an in-memory execution store.
     pub fn new(engine: PolicyEngine) -> Self {
         Self {
             engine,
             audit_store: None,
             descriptors: BTreeMap::new(),
             context: PolicyContext::default(),
-            session_grants_key: "session_grants".into(),
-            session_grants: Arc::new(Mutex::new(BTreeSet::new())),
+            execution_store: Arc::new(MemoryExecutionStore::new()),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -806,10 +855,21 @@ impl PolicyMiddleware {
         self
     }
 
-    /// Overrides the extra-state key used for session grants.
-    pub fn with_session_grants_key(mut self, key: impl Into<String>) -> Self {
-        self.session_grants_key = key.into();
+    /// Persists grants and pending approvals in `store`.
+    pub fn with_execution_store(mut self, store: Arc<dyn ExecutionStore>) -> Self {
+        self.execution_store = store;
         self
+    }
+
+    /// Overrides the clock used for expiry.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Returns the execution store.
+    pub fn execution_store(&self) -> &Arc<dyn ExecutionStore> {
+        &self.execution_store
     }
 
     fn descriptor_for_call(&self, name: &str) -> ToolDescriptor {
@@ -817,6 +877,19 @@ impl PolicyMiddleware {
             .get(name)
             .cloned()
             .unwrap_or_else(|| descriptor_for(name))
+    }
+
+    async fn engine_for_session(&self, session_id: &str) -> NodeResult<PolicyEngine> {
+        let now_ms = self.clock.now_ms();
+        let grants = self
+            .execution_store
+            .list_grants(session_id)
+            .await
+            .map_err(node_error)?;
+        Ok(self
+            .engine
+            .clone()
+            .with_grant_matcher(Arc::new(SnapshotGrantMatcher { grants, now_ms })))
     }
 
     async fn audit(&self, call: &ToolCall, decision: &PolicyDecision, reason: &str) {
@@ -855,8 +928,21 @@ impl Middleware for PolicyMiddleware {
         if context.session_id.is_empty() {
             context.session_id = ctx.node_ctx.config().thread_id.clone().unwrap_or_default();
         }
+        Box::pin(self.evaluate_with_approval(ctx, call, &context, 0)).await
+    }
+}
+
+impl PolicyMiddleware {
+    async fn evaluate_with_approval(
+        &self,
+        ctx: &ToolContext<'_>,
+        call: &mut ToolCall,
+        context: &PolicyContext,
+        edit_rounds: u32,
+    ) -> NodeResult<ToolGate> {
         let descriptor = self.descriptor_for_call(&call.name);
-        let evaluation = self.engine.evaluate_call(call, &descriptor, &context);
+        let engine = self.engine_for_session(&context.session_id).await?;
+        let evaluation = engine.evaluate_call(call, &descriptor, context);
         if let Some(arguments) = &evaluation.canonical_arguments {
             call.arguments = arguments.clone();
         }
@@ -875,69 +961,370 @@ impl Middleware for PolicyMiddleware {
             }
             PolicyDecision::Ask { reason, .. } => {
                 self.audit(call, &evaluation.decision, reason).await;
-                let answer = ctx.node_ctx.interrupt(json!({
-                    "tool_name": call.name,
-                    "arguments": call.arguments,
-                    "reason": reason,
-                    "args_hash": evaluation.args_hash,
-                }))?;
-                self.apply_resume(ctx, call, answer, &descriptor, &context)
+                if context.attendance == Attendance::Unattended
+                    || engine.attendance() == Attendance::Unattended
+                {
+                    return Ok(ToolGate::ShortCircuit(deny_output(
+                        "unattended sessions cannot wait for approval",
+                        Some(ErrorCode::UnattendedAskDenied),
+                        PolicyOrigin::Unattended,
+                    )));
+                }
+                let turn = ApprovalTurn {
+                    ctx,
+                    context,
+                    descriptor: &descriptor,
+                    edit_rounds,
+                };
+                Box::pin(self.request_approval(turn, call, &evaluation, reason)).await
             }
         }
     }
-}
 
-impl PolicyMiddleware {
-    fn apply_resume(
+    async fn request_approval(
         &self,
-        ctx: &ToolContext<'_>,
+        turn: ApprovalTurn<'_>,
         call: &mut ToolCall,
-        answer: Value,
-        descriptor: &ToolDescriptor,
-        context: &PolicyContext,
+        evaluation: &crate::builtin::policy::PolicyEvaluation,
+        reason: &str,
     ) -> NodeResult<ToolGate> {
-        let action = answer
-            .get("action")
-            .and_then(Value::as_str)
-            .or_else(|| answer.as_str())
-            .unwrap_or("reject");
-        match action {
-            "approve" | "allow" => Ok(ToolGate::Proceed),
-            "edit" => {
-                if let Some(arguments) = answer.get("arguments") {
-                    call.arguments = arguments.clone();
-                }
-                // Minimum hook: edited arguments still cannot cross a hard floor.
-                let evaluation = self.engine.evaluate_call(call, descriptor, context);
-                if evaluation.decision.origin() == PolicyOrigin::HardFloor
-                    || evaluation.error_code == Some(ErrorCode::InvalidToolArguments)
-                {
-                    return Ok(ToolGate::ShortCircuit(deny_output(
-                        evaluation.decision.reason(),
-                        evaluation.error_code,
-                        evaluation.decision.origin(),
-                    )));
-                }
-                if let Some(arguments) = evaluation.canonical_arguments {
-                    call.arguments = arguments;
-                }
-                Ok(ToolGate::Proceed)
+        let args_hash = evaluation
+            .args_hash
+            .clone()
+            .ok_or_else(|| NodeError::failed("approval requires a canonical argument hash"))?;
+        let execution_id = execution_id_for(turn.ctx, &turn.context.session_id, call);
+        let pending = self
+            .load_or_create_pending(turn, call, &execution_id, &args_hash, reason)
+            .await?;
+        if pending.status == PendingStatus::Expired
+            || (pending.status == PendingStatus::Pending
+                && self.clock.now_ms() >= pending.expires_at_ms)
+        {
+            self.execution_store
+                .expire_pending(&pending.interaction_id)
+                .await
+                .map_err(node_error)?;
+            return Ok(ToolGate::ShortCircuit(deny_output(
+                "approval expired",
+                Some(ErrorCode::ApprovalExpired),
+                PolicyOrigin::Approval,
+            )));
+        }
+        let interrupt_index = turn.ctx.node_ctx.interrupt_call_index();
+        let answer =
+            turn.ctx
+                .node_ctx
+                .interrupt(serde_json::to_value(&pending.payload).map_err(|error| {
+                    NodeError::failed(format!("failed to encode approval request: {error}"))
+                })?)?;
+        let replay = turn.ctx.node_ctx.resume_values().len() > interrupt_index + 1;
+        Box::pin(self.apply_resume(turn, call, answer, replay)).await
+    }
+
+    async fn load_or_create_pending(
+        &self,
+        turn: ApprovalTurn<'_>,
+        call: &ToolCall,
+        execution_id: &str,
+        args_hash: &str,
+        reason: &str,
+    ) -> NodeResult<PendingApproval> {
+        if let Some(existing) = self
+            .execution_store
+            .pending_for_args(&turn.context.session_id, execution_id, args_hash)
+            .await
+            .map_err(node_error)?
+        {
+            if existing.status == PendingStatus::Pending
+                && self.clock.now_ms() < existing.expires_at_ms
+            {
+                return Ok(existing);
             }
-            "allow_session" => {
-                // Grant persistence is out of scope; treat this as approval of
-                // the current call only. The in-memory name set is retained as
-                // a hook for the later grant slice and is not consulted here.
-                let _ = (ctx, &self.session_grants, &self.session_grants_key);
-                Ok(ToolGate::Proceed)
-            }
-            _ => {
-                let reason = answer
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rejected");
-                Ok(ToolGate::ShortCircuit(ToolOutput::error(reason)))
+            if existing.status == PendingStatus::Consumed {
+                return Ok(existing);
             }
         }
+        let now_ms = self.clock.now_ms();
+        let approval_id = new_id("approval");
+        let nonce = new_id("nonce");
+        let offer = grant_scope_offer(&call.arguments, turn.descriptor);
+        let request = ApprovalRequest {
+            kind: "tool_approval".into(),
+            approval_id: approval_id.clone(),
+            execution_id: execution_id.to_owned(),
+            session_id: turn.context.session_id.clone(),
+            submission_id: turn.context.session_id.clone(),
+            attempt_id: format!("attempt-{}", turn.ctx.node_ctx.attempt()),
+            call_id: call.id.clone(),
+            tool_call_index: 0,
+            tool_name: call.name.clone(),
+            args_hash: args_hash.to_owned(),
+            arguments_preview: redact_arguments(&call.arguments),
+            effects: turn.descriptor.effective_effects(),
+            reason: reason.to_owned(),
+            risk: risk_label(turn.descriptor),
+            grant_scope_offer: if offer.is_empty() { None } else { Some(offer) },
+            expires_at_ms: now_ms.saturating_add(self.engine.approval_ttl_ms()),
+            nonce: nonce.clone(),
+        };
+        let pending = PendingApproval {
+            interaction_id: approval_id,
+            kind: "tool_approval".into(),
+            session_id: turn.context.session_id.clone(),
+            execution_id: execution_id.to_owned(),
+            status: PendingStatus::Pending,
+            payload: request,
+            expires_at_ms: now_ms.saturating_add(self.engine.approval_ttl_ms()),
+            nonce,
+            args_hash: args_hash.to_owned(),
+            edit_rounds: turn.edit_rounds,
+            consumed_response: None,
+        };
+        self.execution_store
+            .put_pending(pending.clone())
+            .await
+            .map_err(node_error)?;
+        Ok(pending)
+    }
+
+    async fn apply_resume(
+        &self,
+        turn: ApprovalTurn<'_>,
+        call: &mut ToolCall,
+        answer: Value,
+        replay: bool,
+    ) -> NodeResult<ToolGate> {
+        let response = match ApprovalResponse::parse(&answer) {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(ToolGate::ShortCircuit(deny_graph_error(&error)));
+            }
+        };
+        let pending = match self
+            .execution_store
+            .get_pending(&response.approval_id)
+            .await
+            .map_err(node_error)?
+        {
+            Some(pending) => pending,
+            None => {
+                return Ok(ToolGate::ShortCircuit(deny_graph_error(
+                    &GraphError::ApprovalMismatch(format!(
+                        "unknown approval `{}`",
+                        response.approval_id
+                    )),
+                )));
+            }
+        };
+        if let Err(error) = response.binds_to(&pending) {
+            return Ok(ToolGate::ShortCircuit(deny_graph_error(&error)));
+        }
+        let consumed = if replay && pending.status == PendingStatus::Consumed {
+            pending
+        } else {
+            match self
+                .execution_store
+                .consume_pending(
+                    &response.approval_id,
+                    &response.nonce,
+                    &response.args_hash,
+                    self.clock.now_ms(),
+                    response.clone(),
+                )
+                .await
+            {
+                Ok(consumed) => consumed,
+                Err(error) => return Ok(ToolGate::ShortCircuit(deny_graph_error(&error))),
+            }
+        };
+        match response.action {
+            ApprovalAction::Approve => Ok(ToolGate::Proceed),
+            ApprovalAction::Reject => {
+                let reason = response.reason.as_deref().unwrap_or("rejected");
+                Ok(ToolGate::ShortCircuit(deny_output(
+                    reason,
+                    Some(ErrorCode::PolicyDenied),
+                    PolicyOrigin::Approval,
+                )))
+            }
+            ApprovalAction::Edit => {
+                Box::pin(self.apply_edit(
+                    turn,
+                    call,
+                    &response,
+                    consumed.edit_rounds.max(turn.edit_rounds),
+                    replay,
+                ))
+                .await
+            }
+            ApprovalAction::AllowSession => {
+                if let Err(error) = self
+                    .persist_session_grant(
+                        call,
+                        turn.descriptor,
+                        turn.context,
+                        &consumed,
+                        &response,
+                    )
+                    .await
+                {
+                    return Ok(ToolGate::ShortCircuit(deny_graph_error(&error)));
+                }
+                Ok(ToolGate::Proceed)
+            }
+        }
+    }
+
+    async fn apply_edit(
+        &self,
+        turn: ApprovalTurn<'_>,
+        call: &mut ToolCall,
+        response: &ApprovalResponse,
+        edit_rounds: u32,
+        replay: bool,
+    ) -> NodeResult<ToolGate> {
+        let next_rounds = if replay {
+            edit_rounds
+        } else {
+            edit_rounds.saturating_add(1)
+        };
+        if next_rounds > MAX_EDIT_ROUNDS {
+            return Ok(ToolGate::ShortCircuit(deny_output(
+                "edit round-trips exceeded",
+                Some(ErrorCode::PolicyDenied),
+                PolicyOrigin::Approval,
+            )));
+        }
+        let Some(arguments) = &response.arguments else {
+            return Ok(ToolGate::ShortCircuit(deny_output(
+                "edit requires replacement arguments",
+                Some(ErrorCode::ApprovalMismatch),
+                PolicyOrigin::Approval,
+            )));
+        };
+        call.arguments = arguments.clone();
+        // Re-run Policy v2, including hard floors. Guardrail middleware lands in P0b;
+        // this re-evaluation is the current guardrail surface after an edit.
+        Box::pin(self.evaluate_with_approval(turn.ctx, call, turn.context, next_rounds)).await
+    }
+
+    async fn persist_session_grant(
+        &self,
+        call: &ToolCall,
+        descriptor: &ToolDescriptor,
+        context: &PolicyContext,
+        pending: &PendingApproval,
+        response: &ApprovalResponse,
+    ) -> nano_types::Result<()> {
+        let offer = pending
+            .payload
+            .grant_scope_offer
+            .clone()
+            .unwrap_or_else(|| grant_scope_offer(&call.arguments, descriptor));
+        let (args_hash, scope) = if let Some(requested) = &response.grant_scope {
+            let requested = requested.clone().canonicalize()?;
+            if !requested.is_within(&offer) {
+                return Err(GraphError::GrantInvalid(
+                    "grant_scope cannot be wider than the offered scope".into(),
+                ));
+            }
+            (None, requested)
+        } else {
+            (Some(pending.args_hash.clone()), GrantScope::default())
+        };
+        let now_ms = self.clock.now_ms();
+        let ttl = clamp_grant_ttl(response.grant_ttl_ms, self.engine.grant_ttl_ms())?;
+        let grant = Grant {
+            grant_id: new_id("grant"),
+            session_id: context.session_id.clone(),
+            tool_name: call.name.clone(),
+            args_hash,
+            scope: scope.canonicalize()?,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl),
+            revoked_at_ms: None,
+            created_by: context.principal.clone(),
+            source_approval_id: Some(pending.interaction_id.clone()),
+            source_execution_id: Some(pending.execution_id.clone()),
+        };
+        grant.validate(descriptor)?;
+        self.execution_store.put_grant(grant).await
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ApprovalTurn<'a> {
+    ctx: &'a ToolContext<'a>,
+    context: &'a PolicyContext,
+    descriptor: &'a ToolDescriptor,
+    edit_rounds: u32,
+}
+
+struct SnapshotGrantMatcher {
+    grants: Vec<Grant>,
+    now_ms: u64,
+}
+
+impl GrantMatcher for SnapshotGrantMatcher {
+    fn matching_grant(&self, input: &PolicyInput) -> Option<String> {
+        self.grants.iter().find_map(|grant| {
+            grant_matches(
+                grant,
+                &input.session_id,
+                &input.tool_name,
+                &input.args_hash,
+                &input.canonical_arguments,
+                &input.descriptor,
+                self.now_ms,
+            )
+            .then(|| grant.grant_id.clone())
+        })
+    }
+}
+
+fn execution_id_for(ctx: &ToolContext<'_>, session_id: &str, call: &ToolCall) -> String {
+    sha256_hex(
+        format!(
+            "{session_id}|{}|{}|{}",
+            ctx.node_ctx.task_id(),
+            call.id,
+            call.name
+        )
+        .as_bytes(),
+    )
+}
+
+fn new_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{prefix}-{}",
+        sha256_hex(format!("{prefix}:{n}:{}", crate::backend::now_ms_public()).as_bytes())
+    )
+}
+
+fn risk_label(descriptor: &ToolDescriptor) -> String {
+    descriptor
+        .effective_effects()
+        .iter()
+        .map(|effect| effect.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn node_error(error: GraphError) -> NodeError {
+    NodeError::failed(error.to_string())
+}
+
+fn deny_graph_error(error: &GraphError) -> ToolOutput {
+    ToolOutput {
+        content: json!({
+            "error": error.to_string(),
+            "error_code": error.error_code().as_str(),
+        }),
+        artifacts: Vec::new(),
+        state_updates: Default::default(),
+        is_error: true,
     }
 }
 
@@ -945,6 +1332,7 @@ fn deny_output(reason: &str, error_code: Option<ErrorCode>, origin: PolicyOrigin
     let code = error_code.unwrap_or(match origin {
         PolicyOrigin::HardFloor => ErrorCode::HardFloorDenied,
         PolicyOrigin::Unattended => ErrorCode::UnattendedAskDenied,
+        PolicyOrigin::Approval => ErrorCode::PolicyDenied,
         _ => ErrorCode::PolicyDenied,
     });
     ToolOutput {

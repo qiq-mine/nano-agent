@@ -137,10 +137,16 @@ async fn deep_agent_end_to_end_workflow() {
         .await
         .expect("run");
     assert!(paused.get("__interrupt__").is_some());
+    let payload = &paused["__interrupt__"][0]["value"];
     let finished = agent
         .graph()
         .invoke(
-            Command::resume(Resume::single(json!({ "action": "approve" }))),
+            Command::resume(Resume::single(json!({
+                "approval_id": payload["approval_id"],
+                "nonce": payload["nonce"],
+                "args_hash": payload["args_hash"],
+                "action": "approve",
+            }))),
             &config,
         )
         .await

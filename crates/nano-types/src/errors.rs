@@ -54,6 +54,16 @@ pub enum ErrorCode {
     InvalidToolArguments,
     /// An `ask` decision was denied because the session is unattended.
     UnattendedAskDenied,
+    /// An attended `ask` required approval that was not supplied.
+    ApprovalRequired,
+    /// An approval expired before it was consumed.
+    ApprovalExpired,
+    /// An approval response did not match the pending request.
+    ApprovalMismatch,
+    /// An approval was already consumed.
+    ApprovalAlreadyConsumed,
+    /// A grant was missing bindings, used the wrong session, or had an illegal scope.
+    GrantInvalid,
     /// A referenced task could not be found.
     TaskNotFound,
     /// A graph interrupt was raised while running a nested graph.
@@ -86,6 +96,11 @@ impl ErrorCode {
             Self::HardFloorDenied => "HARD_FLOOR_DENIED",
             Self::InvalidToolArguments => "INVALID_TOOL_ARGUMENTS",
             Self::UnattendedAskDenied => "UNATTENDED_ASK_DENIED",
+            Self::ApprovalRequired => "APPROVAL_REQUIRED",
+            Self::ApprovalExpired => "APPROVAL_EXPIRED",
+            Self::ApprovalMismatch => "APPROVAL_MISMATCH",
+            Self::ApprovalAlreadyConsumed => "APPROVAL_ALREADY_CONSUMED",
+            Self::GrantInvalid => "GRANT_INVALID",
             Self::TaskNotFound => "TASK_NOT_FOUND",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
             Self::ParentCommand => "PARENT_COMMAND",
@@ -128,6 +143,11 @@ impl FromStr for ErrorCode {
             "HARD_FLOOR_DENIED" => Self::HardFloorDenied,
             "INVALID_TOOL_ARGUMENTS" => Self::InvalidToolArguments,
             "UNATTENDED_ASK_DENIED" => Self::UnattendedAskDenied,
+            "APPROVAL_REQUIRED" => Self::ApprovalRequired,
+            "APPROVAL_EXPIRED" => Self::ApprovalExpired,
+            "APPROVAL_MISMATCH" => Self::ApprovalMismatch,
+            "APPROVAL_ALREADY_CONSUMED" => Self::ApprovalAlreadyConsumed,
+            "GRANT_INVALID" => Self::GrantInvalid,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
             "PARENT_COMMAND" => Self::ParentCommand,
@@ -239,6 +259,21 @@ pub enum GraphError {
     /// An `ask` decision was denied because the session is unattended.
     #[error("unattended ask denied: {0}")]
     UnattendedAskDenied(String),
+    /// An attended `ask` required approval that was not supplied.
+    #[error("approval required: {0}")]
+    ApprovalRequired(String),
+    /// An approval expired before it was consumed.
+    #[error("approval expired: {0}")]
+    ApprovalExpired(String),
+    /// An approval response did not match the pending request.
+    #[error("approval mismatch: {0}")]
+    ApprovalMismatch(String),
+    /// An approval was already consumed.
+    #[error("approval already consumed: {0}")]
+    ApprovalAlreadyConsumed(String),
+    /// A grant was missing bindings, used the wrong session, or had an illegal scope.
+    #[error("grant invalid: {0}")]
+    GrantInvalid(String),
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
@@ -275,6 +310,11 @@ impl GraphError {
             Self::HardFloorDenied(_) => ErrorCode::HardFloorDenied,
             Self::InvalidToolArguments(_) => ErrorCode::InvalidToolArguments,
             Self::UnattendedAskDenied(_) => ErrorCode::UnattendedAskDenied,
+            Self::ApprovalRequired(_) => ErrorCode::ApprovalRequired,
+            Self::ApprovalExpired(_) => ErrorCode::ApprovalExpired,
+            Self::ApprovalMismatch(_) => ErrorCode::ApprovalMismatch,
+            Self::ApprovalAlreadyConsumed(_) => ErrorCode::ApprovalAlreadyConsumed,
+            Self::GrantInvalid(_) => ErrorCode::GrantInvalid,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
             Self::Interrupt => ErrorCode::GraphInterrupt,
             Self::ParentCommand => ErrorCode::ParentCommand,
@@ -321,6 +361,11 @@ mod tests {
             GraphError::HardFloorDenied("protected path".into()),
             GraphError::InvalidToolArguments("path contains NUL".into()),
             GraphError::UnattendedAskDenied("write requires approval".into()),
+            GraphError::ApprovalRequired("write requires approval".into()),
+            GraphError::ApprovalExpired("approval-1".into()),
+            GraphError::ApprovalMismatch("nonce".into()),
+            GraphError::ApprovalAlreadyConsumed("approval-1".into()),
+            GraphError::GrantInvalid("missing args_hash and scope".into()),
             GraphError::TaskNotFound("task-1".into()),
             GraphError::Interrupt,
             GraphError::ParentCommand,
@@ -378,6 +423,14 @@ mod tests {
             ErrorCode::UnattendedAskDenied.as_str(),
             "UNATTENDED_ASK_DENIED"
         );
+        assert_eq!(ErrorCode::ApprovalRequired.as_str(), "APPROVAL_REQUIRED");
+        assert_eq!(ErrorCode::ApprovalExpired.as_str(), "APPROVAL_EXPIRED");
+        assert_eq!(ErrorCode::ApprovalMismatch.as_str(), "APPROVAL_MISMATCH");
+        assert_eq!(
+            ErrorCode::ApprovalAlreadyConsumed.as_str(),
+            "APPROVAL_ALREADY_CONSUMED"
+        );
+        assert_eq!(ErrorCode::GrantInvalid.as_str(), "GRANT_INVALID");
         assert_eq!(
             "NOT_A_CODE".parse::<ErrorCode>(),
             Err(UnknownErrorCode("NOT_A_CODE".into()))
