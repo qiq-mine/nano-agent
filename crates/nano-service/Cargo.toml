@@ -16,6 +16,7 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+nano-a2ui.workspace = true
 nano-runtime.workspace = true
 nano-stream.workspace = true
 nano-types.workspace = true

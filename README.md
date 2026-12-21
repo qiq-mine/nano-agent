@@ -23,7 +23,7 @@ S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超
 - **RuntimeProfile 与 Environment**：profile 声明镜像、挂载、网络、secret 与资源限制，本身不是执行环境。Environment 是按 profile provision 出来的实例。未 provision 或未隔离的环境不能当作 sandbox。
 - **Guardrails 与来源**：内容来源收束为闭集。来自 tool / memory / subagent 的不可信内容不能驱动非只读工具免审执行。会话流使用 `StreamEnvelope`，区分 provisional 与 committed。
 - **定义兼容**：session 恢复校验 `definition_hash`。不兼容时返回 `SESSION_EXECUTION_MISMATCH`，除非调用方走 `Session::migrate`。
-- **A2UI 与 eval**：A2UI 展示审批参数、diff、风险与 grant 范围，授权仍由 runtime 执行。Intake 20 题与规则在 [`fixtures/intake/`](fixtures/intake/)，由 Rust runtime 重跑。
+- **A2UI 与 eval**：A2UI 展示审批参数、diff、风险与 grant 范围，授权仍由 runtime 执行。Intake 20 题与规则在 [`fixtures/intake/`](fixtures/intake/)，由 Rust runtime 重跑。Protocol Inspector 可连接真实 service API 读取 audit/trace/eval/pending，渲染 runtime 下发的 A2UI approval/question 卡片并逐步关联 journal/audit/trace/eval；无 API 时明确标注 DEMO 回退。
 
 Docker / Podman 隔离执行在独立 crate `nano-sandbox-docker`。默认不注入 secret，网络拒绝或 allowlist。`nano-engine` 与 `nano-graph` 不依赖该 crate。门面 `nano-agent` 也不默认拉入 adapter；需要隔离执行时单独依赖 `nano-sandbox-docker`。
 

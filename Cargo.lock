@@ -935,6 +935,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nano-a2ui",
  "nano-checkpoint",
  "nano-prebuilt",
  "nano-runtime",

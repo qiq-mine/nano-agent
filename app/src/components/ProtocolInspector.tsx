@@ -11,10 +11,14 @@ import {
   Play,
   PlusCircle,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import type { Action } from '../a2ui/types';
+import { pendingActionToRequest } from '../a2ui/pending';
+import { RuntimePendingCards } from './RuntimePendingCards';
 import { EVAL_CASES, type EvalCase, type Verdict } from '../intake/cases';
 import {
   formatElements4,
@@ -23,12 +27,20 @@ import {
   type IntakeSession,
 } from '../intake/engine';
 import {
+  cancelRuntimeInteraction,
+  correlateTraceStep,
+  defaultRuntimePrincipalId,
   defaultRuntimeSessionId,
   defaultServiceBaseUrl,
+  evidenceModeLabel,
+  findTraceEventForAuditEvent,
   flattenTraceTree,
   loadRuntimeEvidence,
+  respondRuntimeInteraction,
   triggerRuntimeEval,
   type EvidenceLoadResult,
+  type RuntimePendingInteraction,
+  type RuntimePrincipal,
   type RuntimeTraceEvent,
 } from '../intake/evidence';
 
@@ -39,7 +51,14 @@ interface ProtocolInspectorProps {
   onJumpToCase: (evalCase: EvalCase) => void;
 }
 
-type InspectorTab = 'wire' | 'audit' | 'trace' | 'eval' | 'benchmark' | 'export';
+type InspectorTab =
+  | 'wire'
+  | 'audit'
+  | 'trace'
+  | 'eval'
+  | 'pending'
+  | 'benchmark'
+  | 'export';
 
 export function ProtocolInspector({
   session,
@@ -61,6 +80,9 @@ export function ProtocolInspector({
   const [runtimeSessionId, setRuntimeSessionId] = useState<string>(() =>
     defaultRuntimeSessionId(),
   );
+  const [runtimePrincipalId, setRuntimePrincipalId] = useState<string>(() =>
+    defaultRuntimePrincipalId(),
+  );
   const [evidenceState, setEvidenceState] = useState<EvidenceLoadResult>(() => ({
     mode: 'demo',
     baseUrl: defaultServiceBaseUrl() || 'http://127.0.0.1:8787',
@@ -73,12 +95,33 @@ export function ProtocolInspector({
   const [runtimeEvalRewrite, setRuntimeEvalRewrite] = useState<boolean>(true);
   const [runtimeEvalBusy, setRuntimeEvalBusy] = useState<boolean>(false);
   const [runtimeEvalError, setRuntimeEvalError] = useState<string | null>(null);
+  const [pendingBusy, setPendingBusy] = useState<boolean>(false);
+  const [pendingError, setPendingError] = useState<string | null>(null);
+  const [pendingFeedback, setPendingFeedback] = useState<string | null>(null);
 
+  const runtimePrincipal = useMemo<RuntimePrincipal>(
+    () => ({ id: runtimePrincipalId.trim(), kind: 'user' }),
+    [runtimePrincipalId],
+  );
   const liveState = evidenceState.mode === 'live' ? evidenceState : null;
   const evidence = liveState?.evidence ?? null;
   const flatTrace = useMemo(
     () => (evidence ? flattenTraceTree(evidence.trace.tree) : []),
     [evidence],
+  );
+  const selectedTraceEvent = useMemo(
+    () =>
+      evidence?.trace.events.find(
+        (event) => event.event_id === selectedTraceEventId,
+      ) ?? null,
+    [evidence, selectedTraceEventId],
+  );
+  const selectedCorrelation = useMemo(
+    () =>
+      selectedTraceEvent && evidence
+        ? correlateTraceStep(selectedTraceEvent, evidence)
+        : null,
+    [selectedTraceEvent, evidence],
   );
   const runtimeEvalRows = evidence
     ? evidence.evalRuns.reduce((total, run) => total + run.rows.length, 0)
@@ -87,10 +130,78 @@ export function ProtocolInspector({
   const handleLoadEvidence = async () => {
     setLoadingEvidence(true);
     setRuntimeEvalError(null);
-    const result = await loadRuntimeEvidence(serviceUrl, runtimeSessionId);
+    setPendingError(null);
+    setPendingFeedback(null);
+    const result = await loadRuntimeEvidence(
+      serviceUrl,
+      runtimeSessionId,
+      fetch,
+      runtimePrincipal,
+    );
     setEvidenceState(result);
     setSelectedTraceEventId(null);
     setLoadingEvidence(false);
+  };
+
+  const refreshEvidence = async (message: string) => {
+    const result = await loadRuntimeEvidence(
+      serviceUrl,
+      runtimeSessionId,
+      fetch,
+      runtimePrincipal,
+    );
+    if (result.mode === 'live') {
+      setEvidenceState(result);
+      setPendingFeedback(message);
+    } else {
+      setPendingError(result.reason);
+    }
+  };
+
+  const handlePendingAction = async (
+    pending: RuntimePendingInteraction,
+    action: Action,
+  ) => {
+    setPendingBusy(true);
+    setPendingError(null);
+    setPendingFeedback(null);
+    try {
+      const request = pendingActionToRequest(pending, action);
+      await respondRuntimeInteraction(
+        serviceUrl,
+        runtimeSessionId,
+        request,
+        fetch,
+        runtimePrincipal,
+      );
+      await refreshEvidence(
+        `已提交 ${pending.kind} 动作 ${action.name}，runtime pending 已刷新。`,
+      );
+    } catch (error) {
+      setPendingError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPendingBusy(false);
+    }
+  };
+
+  const handlePendingCancel = async (pending: RuntimePendingInteraction) => {
+    setPendingBusy(true);
+    setPendingError(null);
+    setPendingFeedback(null);
+    try {
+      await cancelRuntimeInteraction(
+        serviceUrl,
+        runtimeSessionId,
+        pending.interaction_id,
+        fetch,
+        runtimePrincipal,
+      );
+      await refreshEvidence(`已取消 pending ${pending.interaction_id}，runtime 证据已刷新。`);
+    } catch (error) {
+      setPendingError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPendingBusy(false);
+    }
   };
 
   const handleTriggerRuntimeEval = async () => {
@@ -106,8 +217,15 @@ export function ProtocolInspector({
         runtimeSessionId,
         evalRunId,
         runtimeEvalRewrite,
+        fetch,
+        runtimePrincipal,
       );
-      const result = await loadRuntimeEvidence(serviceUrl, runtimeSessionId);
+      const result = await loadRuntimeEvidence(
+        serviceUrl,
+        runtimeSessionId,
+        fetch,
+        runtimePrincipal,
+      );
       if (result.mode === 'live') {
         setEvidenceState(result);
         setEvalRunId(`eval-${Date.now()}`);
@@ -196,6 +314,12 @@ export function ProtocolInspector({
       count: liveState ? runtimeEvalRows : undefined,
     },
     {
+      id: 'pending',
+      label: 'Pending / A2UI',
+      icon: ShieldCheck,
+      count: liveState ? evidence?.pending.length ?? 0 : undefined,
+    },
+    {
       id: 'benchmark',
       label: '20 题回归',
       icon: ListChecks,
@@ -216,8 +340,9 @@ export function ProtocolInspector({
           <h2 className="display-md mt-1">协议透视、审计留痕与 20 题回归验证</h2>
         </div>
         <p className="max-w-md text-[14px] text-[#6c6a64]">
-          连接真实 runtime service API 逐步读取 session 的 audit / trace / eval；未连接时保留本地
-          demo 并明确标注 DEMO，不伪装成真实 runtime 数据。
+          连接真实 runtime service API 逐步读取 session 的 audit / trace / eval / pending，并用
+          runtime 下发的 A2UI 渲染审批与 question 卡片；未连接时保留本地 demo 并明确标注 DEMO，
+          不伪装成真实 runtime 数据。
         </p>
       </div>
 
@@ -261,10 +386,10 @@ export function ProtocolInspector({
             />
             <span>
               {liveState
-                ? `LIVE runtime · session=${liveState.sessionId}`
+                ? evidenceModeLabel(evidenceState)
                 : session
                   ? `DEMO · thread=${session.threadId}（本地模拟）`
-                  : 'DEMO · idle'}
+                  : evidenceModeLabel(evidenceState)}
             </span>
           </div>
         </div>
@@ -294,6 +419,17 @@ export function ProtocolInspector({
                 className="h-9 w-full rounded-lg border border-white/15 bg-[#1f1e1b] px-3 font-mono-code text-[12px] text-[#faf9f5] placeholder:text-[#6c6a64] focus:border-[#cc785c] focus:outline-none"
               />
             </label>
+            <label className="flex min-w-[160px] flex-1 flex-col gap-1">
+              <span className="font-mono-code text-[11px] uppercase tracking-[1.2px] text-[#a09d96]">
+                Runtime principal（应用已验证）
+              </span>
+              <input
+                value={runtimePrincipalId}
+                onChange={(event) => setRuntimePrincipalId(event.target.value)}
+                placeholder="alice"
+                className="h-9 w-full rounded-lg border border-white/15 bg-[#1f1e1b] px-3 font-mono-code text-[12px] text-[#faf9f5] placeholder:text-[#6c6a64] focus:border-[#cc785c] focus:outline-none"
+              />
+            </label>
             <button
               type="button"
               onClick={handleLoadEvidence}
@@ -301,14 +437,14 @@ export function ProtocolInspector({
               className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg bg-[#cc785c] px-4 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               {liveState ? <RefreshCw size={14} /> : <Terminal size={14} />}
-              {loadingEvidence ? '读取中…' : '读取真实 Audit / Trace / Eval'}
+              {loadingEvidence ? '读取中…' : '读取真实 Audit / Trace / Eval / Pending'}
             </button>
           </div>
           {liveState ? (
             <p className="font-mono-code text-[12px] text-[#5db8a6]">
               LIVE · 已从 {liveState.baseUrl} 读取 session={liveState.sessionId} 的真实 runtime 数据
               （audit {evidence?.audit.length ?? 0} 条 · trace {evidence?.trace.events.length ?? 0} 条 ·
-              eval {runtimeEvalRows} 行）。
+              eval {runtimeEvalRows} 行 · pending {evidence?.pending.length ?? 0} 条）。
             </p>
           ) : (
             <p className="flex items-start gap-2 font-mono-code text-[12px] text-[#f6bfa9]">
@@ -404,9 +540,31 @@ export function ProtocolInspector({
                               <span className="text-[#8e8b82]">tool={event.tool_name}</span>
                             ) : null}
                           </div>
-                          <span className="text-[#8e8b82]">
-                            {formatTimestamp(event.ts_ms)}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[#8e8b82]">
+                              {formatTimestamp(event.ts_ms)}
+                            </span>
+                            {evidence
+                              ? (() => {
+                                  const linkedTrace = findTraceEventForAuditEvent(
+                                    event,
+                                    evidence.trace,
+                                  );
+                                  return linkedTrace ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedTraceEventId(linkedTrace.event_id);
+                                        setTab('trace');
+                                      }}
+                                      className="cursor-pointer rounded bg-[#252320] px-2 py-0.5 text-[11px] text-[#f6bfa9] hover:text-white"
+                                    >
+                                      关联 trace
+                                    </button>
+                                  ) : null;
+                                })()
+                              : null}
+                          </div>
                         </div>
                         <p className="text-[14px] text-[#faf9f5]">
                           {event.decision_origin ?? 'runtime'}
@@ -485,6 +643,83 @@ export function ProtocolInspector({
               {liveState ? (
                 flatTrace.length > 0 ? (
                   <div className="space-y-3">
+                    {selectedCorrelation ? (
+                      <div className="rounded-xl border border-[#cc785c]/40 bg-[#252320]/60 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono-code text-[12px]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-[#cc785c] px-2 py-0.5 text-white">
+                              逐步关联
+                            </span>
+                            <span className="text-[#faf9f5]">
+                              {selectedCorrelation.event.kind} · {selectedCorrelation.event.name}
+                            </span>
+                            <span className="text-[#8e8b82]">
+                              event={selectedCorrelation.event.event_id}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTraceEventId(null)}
+                            className="cursor-pointer rounded bg-white/10 px-2 py-0.5 text-[11px] text-[#a09d96]"
+                          >
+                            清除选择
+                          </button>
+                        </div>
+                        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                          <div className="rounded-lg bg-[#181715] p-3">
+                            <p className="font-mono-code text-[11px] text-[#a09d96]">
+                              Journal / Audit（{selectedCorrelation.auditEvents.length} 条） · execution=
+                              {selectedCorrelation.journal.executionId ?? '—'} · turn=
+                              {selectedCorrelation.journal.submissionId ?? '—'}
+                            </p>
+                            {selectedCorrelation.journal.states.length > 0 ? (
+                              <p className="mt-1 font-mono-code text-[11px] text-[#5db8a6]">
+                                states={selectedCorrelation.journal.states.join(' → ')}
+                                {selectedCorrelation.journal.errorCodes.length > 0
+                                  ? ` · errors=${selectedCorrelation.journal.errorCodes.join(',')}`
+                                  : ''}
+                              </p>
+                            ) : null}
+                            <div className="mt-2 space-y-1.5 font-mono-code text-[11px] text-[#a09d96]">
+                              {selectedCorrelation.auditEvents.length > 0 ? (
+                                selectedCorrelation.auditEvents.map((audit) => (
+                                  <div key={audit.event_id} className="text-[#faf9f5]">
+                                    {audit.kind} · {audit.decision ?? audit.decision_origin ?? 'event'}
+                                    {audit.tool_name ? ` · tool=${audit.tool_name}` : ''}
+                                    {audit.execution_state ? ` · state=${audit.execution_state}` : ''}
+                                    {audit.error_code ? ` · error=${audit.error_code}` : ''}
+                                  </div>
+                                ))
+                              ) : (
+                                <div>当前步骤没有匹配的 audit 事件。</div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#181715] p-3">
+                            <p className="font-mono-code text-[11px] text-[#a09d96]">
+                              Eval 行（{selectedCorrelation.evalRows.length} 条）
+                            </p>
+                            <div className="mt-2 space-y-1.5 font-mono-code text-[11px] text-[#a09d96]">
+                              {selectedCorrelation.evalRows.length > 0 ? (
+                                selectedCorrelation.evalRows.map((row) => (
+                                  <div key={`${row.run_id}:${row.case_id}`} className="text-[#faf9f5]">
+                                    {row.case_id} · run={row.run_id} · turn={row.turn_id} ·{' '}
+                                    {row.passed ? 'PASS' : 'FAIL'} · events=
+                                    {row.runtime_event_ids.join(',')}
+                                  </div>
+                                ))
+                              ) : (
+                                <div>当前步骤没有匹配的 eval 行。</div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="font-mono-code text-[12px] text-[#8e8b82]">
+                        点击下方任一 trace 事件的“关联分析”，查看该执行步骤对应的 journal/audit 与 eval 行。
+                      </p>
+                    )}
                     {flatTrace.map((node) => {
                       const event = node.event;
                       const selected = selectedTraceEventId === event.event_id;
@@ -507,9 +742,18 @@ export function ProtocolInspector({
                               <span className="text-[#faf9f5]">{event.name}</span>
                               <span className="text-[#8e8b82]">{event.event_id}</span>
                             </div>
-                            <span className="text-[#8e8b82]">
-                              {formatTimestamp(event.ts_ms)}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[#8e8b82]">
+                                {formatTimestamp(event.ts_ms)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedTraceEventId(event.event_id)}
+                                className="cursor-pointer rounded bg-[#252320] px-2 py-0.5 text-[11px] text-[#f6bfa9] hover:text-white"
+                              >
+                                {selected ? '已关联' : '关联分析'}
+                              </button>
+                            </div>
                           </div>
                           <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono-code text-[11px] text-[#a09d96]">
                             {event.submission_id ? (
@@ -683,6 +927,42 @@ export function ProtocolInspector({
                   <br />
                   // 连接真实 service API 后，GET /sessions/:id/eval 会返回关联 turn_id 与
                   // runtime_event_ids 的 20 题结果。
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {tab === 'pending' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono-code text-[13px] text-[#a09d96]">
+                  {liveState
+                    ? `LIVE runtime pending interactions · session=${liveState.sessionId} · GET /pending + 动作提交 /respond /cancel`
+                    : 'DEMO 模式：不生成也不展示伪造的 runtime pending 数据'}
+                </span>
+                {liveState && evidence ? (
+                  <span className="font-mono-code text-[12px] text-[#8b8b82]">
+                    pending={evidence.pending.length} · 来源 GET /sessions/:id/pending
+                  </span>
+                ) : null}
+              </div>
+              {liveState && evidence ? (
+                <RuntimePendingCards
+                  pending={evidence.pending}
+                  busy={pendingBusy}
+                  error={pendingError}
+                  feedback={pendingFeedback}
+                  onAction={handlePendingAction}
+                  onCancel={handlePendingCancel}
+                />
+              ) : (
+                <div className="dark-chrome-code p-5 font-mono-code text-[13px] leading-relaxed text-[#a09d96]">
+                  // DEMO 回退：当前显示本地 intake 模拟流程，左侧 A2UI 卡片来自浏览器 demo engine；
+                  // 这里不伪造 service API pending。
+                  <br />
+                  // 输入 service URL、真实 session ID 与已验证 principal 后点击读取，
+                  // 将从 GET /sessions/:id/pending 读取 runtime approval/question 并用 runtime 下发的
+                  // A2UI surface 渲染卡片；风险、参数、diff、grant scope 与来源标识均来自 runtime。
                 </div>
               )}
             </div>
