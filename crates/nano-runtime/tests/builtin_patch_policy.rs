@@ -3,10 +3,10 @@ use std::sync::Arc;
 use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{Message, ToolCall, ToolContext};
 use nano_runtime::{
-    HarnessContext, HarnessState, Middleware, ModelCallRequest, PatchToolCallsMiddleware,
-    PolicyEngine, PolicyMiddleware, PolicyRule, PolicyRuleDecision, ToolGate,
+    AuditEventKind, ExecutionStore, HarnessContext, HarnessState, MemoryExecutionStore, Middleware,
+    ModelCallRequest, PatchToolCallsMiddleware, PolicyEngine, PolicyMiddleware, PolicyRule,
+    PolicyRuleDecision, ToolGate,
 };
-use nano_store::{MemoryStore, Store, StoreQuery};
 use nano_types::{Command, Resume, RunnableConfig};
 use serde_json::json;
 
@@ -188,10 +188,11 @@ async fn policy_ask_triggers_interrupt_and_resumes_approve_edit_reject() {
 }
 
 #[tokio::test]
-async fn policy_writes_audit_record_to_store() {
-    let store = Arc::new(MemoryStore::new());
+async fn policy_writes_audit_record_to_execution_store() {
+    let store = Arc::new(MemoryExecutionStore::new());
     let engine = PolicyEngine::new();
-    let middleware = PolicyMiddleware::new(engine).with_audit_store(Arc::clone(&store) as Arc<_>);
+    let middleware =
+        PolicyMiddleware::new(engine).with_execution_store(Arc::clone(&store) as Arc<_>);
     let compiled = nano_graph::StateGraph::<HarnessState>::new()
         .add_async_node("run", move |ctx, _state| {
             let ctx = ctx.clone();
@@ -217,10 +218,8 @@ async fn policy_writes_audit_record_to_store() {
         .invoke(json!({}), &RunnableConfig::new())
         .await
         .expect("invoke");
-    let items = store
-        .search(&["policy".into(), "audit".into()], StoreQuery::new())
-        .await
-        .expect("audit");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].value["tool"], json!("ls"));
+    let events = store.list_audit("").await.expect("audit");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::PolicyDecision);
+    assert_eq!(events[0].tool_name.as_deref(), Some("ls"));
 }

@@ -1,4 +1,4 @@
-//! Execution-store trait and in-memory implementation for grants, approvals, and journal.
+//! Execution-store trait and in-memory implementation for grants, approvals, journal, and audit.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -7,16 +7,18 @@ use async_trait::async_trait;
 use nano_types::{GraphError, Result};
 
 use crate::approval::{PendingApproval, PendingStatus};
+use crate::audit::{AuditEvent, generate_hmac_key};
+use crate::execution_batch::{ExecutionBatch, ExecutionTransition, PendingConsume};
 use crate::grant::Grant;
 use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
 
-/// Persistence for grants, pending approvals, journal, and session bindings.
+/// Persistence for grants, pending approvals, journal, audit, and session bindings.
 ///
 /// SQLite and Postgres implementations store these tables in the same database
-/// as checkpoints. Audit tables are added by a later slice.
+/// as checkpoints and can commit them in one transaction.
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
     /// Inserts or replaces a grant after validation by the caller.
@@ -108,6 +110,18 @@ pub trait ExecutionStore: Send + Sync {
 
     /// Returns the session definition binding, if any.
     async fn get_session_binding(&self, session_id: &str) -> Result<Option<SessionBinding>>;
+
+    /// Appends one audit event. Existing rows are never updated.
+    async fn append_audit(&self, event: AuditEvent) -> Result<AuditEvent>;
+
+    /// Returns audit events for `session_id` in sequence order.
+    async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>>;
+
+    /// Returns the store-level HMAC key used for low-entropy secret summaries.
+    async fn hmac_key(&self) -> Result<Vec<u8>>;
+
+    /// Commits journal, pending, grant, audit, and checkpoint writes together.
+    async fn commit_batch(&self, batch: ExecutionBatch) -> Result<()>;
 }
 
 /// In-memory execution store used when no persistent store is configured.
@@ -116,12 +130,15 @@ pub struct MemoryExecutionStore {
     inner: Arc<Mutex<MemoryState>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MemoryState {
     grants: BTreeMap<String, Grant>,
     pending: BTreeMap<String, PendingApproval>,
     executions: BTreeMap<String, ToolExecution>,
     bindings: BTreeMap<String, SessionBinding>,
+    audit: BTreeMap<String, Vec<AuditEvent>>,
+    hmac_key: Option<Vec<u8>>,
+    checkpoints: BTreeMap<(String, String, String), crate::execution_batch::CheckpointWrite>,
 }
 
 impl MemoryExecutionStore {
@@ -364,6 +381,31 @@ impl ExecutionStore for MemoryExecutionStore {
         let state = self.lock()?;
         Ok(state.bindings.get(session_id).cloned())
     }
+
+    async fn append_audit(&self, event: AuditEvent) -> Result<AuditEvent> {
+        let mut state = self.lock()?;
+        append_audit_locked(&mut state, event)
+    }
+
+    async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>> {
+        let state = self.lock()?;
+        Ok(state.audit.get(session_id).cloned().unwrap_or_default())
+    }
+
+    async fn hmac_key(&self) -> Result<Vec<u8>> {
+        let mut state = self.lock()?;
+        Ok(ensure_hmac_key(&mut state))
+    }
+
+    async fn commit_batch(&self, batch: ExecutionBatch) -> Result<()> {
+        let mut state = self.lock()?;
+        let snapshot = state.clone();
+        if let Err(error) = apply_memory_batch(&mut state, batch) {
+            *state = snapshot;
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 impl MemoryExecutionStore {
@@ -372,6 +414,115 @@ impl MemoryExecutionStore {
             .lock()
             .map_err(|_| GraphError::Internal("execution store mutex poisoned".into()))
     }
+
+    /// Returns checkpoint rows written through [`ExecutionStore::commit_batch`].
+    pub fn checkpoint_ids(&self) -> Result<Vec<String>> {
+        let state = self.lock()?;
+        Ok(state
+            .checkpoints
+            .keys()
+            .map(|(_, _, checkpoint_id)| checkpoint_id.clone())
+            .collect())
+    }
+}
+
+fn ensure_hmac_key(state: &mut MemoryState) -> Vec<u8> {
+    if let Some(key) = &state.hmac_key {
+        return key.clone();
+    }
+    let key = generate_hmac_key();
+    state.hmac_key = Some(key.clone());
+    key
+}
+
+fn append_audit_locked(state: &mut MemoryState, mut event: AuditEvent) -> Result<AuditEvent> {
+    let events = state.audit.entry(event.session_id.clone()).or_default();
+    let seq = events.last().map(|item| item.seq + 1).unwrap_or(1);
+    event.seq = seq;
+    event.prev_event_hash = events.last().map(AuditEvent::content_hash).transpose()?;
+    events.push(event.clone());
+    Ok(event)
+}
+
+fn apply_memory_batch(state: &mut MemoryState, batch: ExecutionBatch) -> Result<()> {
+    for record in batch.insert_executions {
+        if state.executions.contains_key(&record.execution_id) {
+            return Err(GraphError::Internal(format!(
+                "execution `{}` already exists",
+                record.execution_id
+            )));
+        }
+        state.executions.insert(record.execution_id.clone(), record);
+    }
+    for pending in batch.put_pending {
+        state
+            .pending
+            .insert(pending.interaction_id.clone(), pending);
+    }
+    for consume in batch.consume_pending {
+        consume_pending_locked(state, consume)?;
+    }
+    for grant in batch.put_grants {
+        state.grants.insert(grant.grant_id.clone(), grant);
+    }
+    for (grant_id, now_ms) in batch.revoke_grants {
+        let grant = state
+            .grants
+            .get_mut(&grant_id)
+            .ok_or_else(|| GraphError::GrantInvalid(format!("unknown grant `{grant_id}`")))?;
+        grant.revoked_at_ms = Some(now_ms);
+    }
+    for transition in batch.transition_executions {
+        apply_transition_locked(state, transition)?;
+    }
+    for event in batch.audit_events {
+        append_audit_locked(state, event)?;
+    }
+    if let Some(checkpoint) = batch.checkpoint {
+        state.checkpoints.insert(
+            (
+                checkpoint.thread_id.clone(),
+                checkpoint.checkpoint_ns.clone(),
+                checkpoint.checkpoint_id.clone(),
+            ),
+            checkpoint,
+        );
+    }
+    Ok(())
+}
+
+fn consume_pending_locked(state: &mut MemoryState, consume: PendingConsume) -> Result<()> {
+    consume_locked(
+        state.pending.get_mut(&consume.approval_id),
+        &consume.approval_id,
+        &consume.nonce,
+        &consume.args_hash,
+        consume.now_ms,
+        consume.response,
+    )?;
+    Ok(())
+}
+
+fn apply_transition_locked(state: &mut MemoryState, transition: ExecutionTransition) -> Result<()> {
+    let current = state
+        .executions
+        .get(&transition.execution_id)
+        .ok_or_else(|| {
+            GraphError::Internal(format!("unknown execution `{}`", transition.execution_id))
+        })?;
+    if current.state != transition.from {
+        return Err(GraphError::Internal(format!(
+            "execution `{}` is {}, expected {}",
+            transition.execution_id,
+            current.state.as_str(),
+            transition.from.as_str()
+        )));
+    }
+    ensure_transition(transition.from, transition.record.state)?;
+    state
+        .executions
+        .insert(transition.execution_id, transition.record);
+    Ok(())
 }
 
 pub(crate) fn consume_locked(

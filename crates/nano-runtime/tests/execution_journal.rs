@@ -440,6 +440,33 @@ impl ExecutionStore for FailStartStore {
     ) -> nano_types::Result<Option<nano_runtime::SessionBinding>> {
         self.inner.get_session_binding(session_id).await
     }
+    async fn append_audit(
+        &self,
+        event: nano_runtime::AuditEvent,
+    ) -> nano_types::Result<nano_runtime::AuditEvent> {
+        self.inner.append_audit(event).await
+    }
+    async fn list_audit(
+        &self,
+        session_id: &str,
+    ) -> nano_types::Result<Vec<nano_runtime::AuditEvent>> {
+        self.inner.list_audit(session_id).await
+    }
+    async fn hmac_key(&self) -> nano_types::Result<Vec<u8>> {
+        self.inner.hmac_key().await
+    }
+    async fn commit_batch(&self, batch: nano_runtime::ExecutionBatch) -> nano_types::Result<()> {
+        if batch
+            .transition_executions
+            .iter()
+            .any(|transition| transition.record.state == ToolExecutionState::Started)
+        {
+            return Err(nano_types::GraphError::Internal(
+                "injected intent write failure".into(),
+            ));
+        }
+        self.inner.commit_batch(batch).await
+    }
 }
 
 #[tokio::test]

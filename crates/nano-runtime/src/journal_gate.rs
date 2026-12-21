@@ -8,6 +8,7 @@ use nano_prebuilt::{ToolCall, ToolJournal, ToolJournalLookup, ToolOutput};
 use nano_types::{ErrorCode, GraphError, Result};
 use serde_json::{Value, json};
 
+use crate::audit::{AuditEvent, AuditEventKind, AuditIdentity, audit_write_failed};
 use crate::canonical::canonicalize_arguments;
 use crate::clock::Clock;
 use crate::execution_store::ExecutionStore;
@@ -324,7 +325,24 @@ impl ToolJournal for StoreToolJournal {
             self.clock.as_ref(),
             &identity.execution_id(),
         )
-        .await?;
+        .await
+        .map_err(audit_write_failed)?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::ExecutionStarted,
+            &AuditIdentity::default(),
+            identity.session_id.clone(),
+            self.clock.now_ms(),
+            "allow",
+            "tool_node",
+        );
+        event.execution_id = Some(identity.execution_id());
+        event.call_id = Some(call.id.clone());
+        event.tool_name = Some(call.name.clone());
+        event.execution_state = Some(ToolExecutionState::Started);
+        self.store
+            .append_audit(event)
+            .await
+            .map_err(audit_write_failed)?;
         Ok(())
     }
 
@@ -336,14 +354,55 @@ impl ToolJournal for StoreToolJournal {
         output: &ToolOutput,
     ) -> Result<()> {
         let identity = identity_for_call(ctx, call, tool_call_index);
-        mark_finished(
+        match mark_finished(
             self.store.as_ref(),
             self.clock.as_ref(),
             &identity.execution_id(),
             output,
         )
-        .await?;
-        Ok(())
+        .await
+        {
+            Ok(_) => {
+                let mut event = AuditEvent::new(
+                    AuditEventKind::ExecutionFinished,
+                    &AuditIdentity::default(),
+                    identity.session_id.clone(),
+                    self.clock.now_ms(),
+                    if output.is_error {
+                        "failed"
+                    } else {
+                        "committed"
+                    },
+                    "tool_node",
+                );
+                event.execution_id = Some(identity.execution_id());
+                event.call_id = Some(call.id.clone());
+                event.tool_name = Some(call.name.clone());
+                if self.store.append_audit(event).await.is_err() {
+                    let _ = mark_unknown(
+                        self.store.as_ref(),
+                        self.clock.as_ref(),
+                        &identity.execution_id(),
+                    )
+                    .await;
+                    return Err(nano_types::GraphError::UnknownOutcome(
+                        identity.execution_id(),
+                    ));
+                }
+                Ok(())
+            }
+            Err(_) => {
+                let _ = mark_unknown(
+                    self.store.as_ref(),
+                    self.clock.as_ref(),
+                    &identity.execution_id(),
+                )
+                .await;
+                Err(nano_types::GraphError::UnknownOutcome(
+                    identity.execution_id(),
+                ))
+            }
+        }
     }
 
     async fn mark_unknown(
