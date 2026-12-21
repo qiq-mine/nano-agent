@@ -137,6 +137,7 @@ pub struct PendingApproval {
 impl ApprovalResponse {
     /// Parses a resume value. Bare `"approve"` / `"edit"` strings are rejected.
     pub fn parse(value: &Value) -> Result<Self> {
+        let value = unwrap_resume_value(value);
         if value.as_str().is_some() || value.get("approval_id").is_none() {
             return Err(GraphError::ApprovalMismatch(
                 "resume must include approval_id, nonce, and args_hash".into(),
@@ -165,6 +166,18 @@ impl ApprovalResponse {
         }
         Ok(())
     }
+}
+
+fn unwrap_resume_value(value: &Value) -> &Value {
+    if value.get("approval_id").is_some() {
+        return value;
+    }
+    if let Some(context) = value.get("context")
+        && context.get("approval_id").is_some()
+    {
+        return context;
+    }
+    value
 }
 
 /// Redacts likely secret fields from an argument preview.

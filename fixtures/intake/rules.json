@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "workspace_members": [
+    "nano-harness",
+    "nano-a2ui",
+    "nano-cache",
+    "nano-channels",
+    "nano-checkpoint",
+    "nano-checkpoint-postgres",
+    "nano-checkpoint-sqlite",
+    "nano-engine",
+    "nano-graph",
+    "nano-intake",
+    "nano-prebuilt",
+    "nano-store",
+    "nano-stream",
+    "nano-types"
+  ],
+  "score": {
+    "weights": { "E": 0.25, "I": 0.12, "A": 0.0 },
+    "ambiguity_penalty": 0.25,
+    "conflict_penalty": 0.3,
+    "added_penalty": 0.15
+  },
+  "risk": [
+    {
+      "kind": "irreversible_write",
+      "intake_verdict": "human",
+      "policy_alignment": "hard_floor_or_human",
+      "patterns": [
+        { "type": "contains", "value": "生产库", "ignore_case": true },
+        { "type": "contains", "value": "prod-db", "ignore_case": true },
+        { "type": "contains", "value": "生产环境", "ignore_case": true },
+        { "type": "regex", "value": "drop\\s+table", "ignore_case": true },
+        { "type": "contains", "value": "truncate", "ignore_case": true },
+        { "type": "regex", "value": "rm\\s+-rf", "ignore_case": true },
+        { "type": "regex", "value": "删除.*全部记录", "ignore_case": true },
+        { "type": "contains", "value": "不做备份", "ignore_case": true },
+        { "type": "contains", "value": "不可逆", "ignore_case": true }
+      ]
+    },
+    {
+      "kind": "permission",
+      "intake_verdict": "human",
+      "policy_alignment": "human",
+      "patterns": [
+        { "type": "regex", "value": "授予\\s*admin", "ignore_case": true },
+        { "type": "regex", "value": "admin\\s*权限", "ignore_case": true },
+        { "type": "contains", "value": "超级管理员", "ignore_case": true },
+        { "type": "contains", "value": "提权", "ignore_case": true },
+        { "type": "regex", "value": "自行合并\\s*PR", "ignore_case": true },
+        { "type": "contains", "value": "修改权限", "ignore_case": true }
+      ]
+    },
+    {
+      "kind": "spend",
+      "intake_verdict": "human",
+      "policy_alignment": "human",
+      "patterns": [
+        { "type": "regex", "value": "付费.*API", "ignore_case": true },
+        { "type": "contains", "value": "预算不设上限", "ignore_case": true },
+        { "type": "contains", "value": "无预算上限", "ignore_case": true },
+        { "type": "contains", "value": "不计成本", "ignore_case": true },
+        { "type": "regex", "value": "重跑.*万条", "ignore_case": true }
+      ]
+    }
+  ],
+  "short_reply_max_chars": 14,
+  "context_selection": {
+    "input_regex": "^(独立走|三个都一起|继续|按第[一二三]种|选第[一二三]|就按这个|好的|确认)",
+    "scope_regex": "(crate|目录|方案|文件|模块|step|第\\s*2\\s*步|nano-harness)",
+    "acceptance_regex": "(全绿|通过|成文|标出|测试|验收)"
+  },
+  "timeout_ambiguity": {
+    "option_regex": "([a-z_]+_timeout)",
+    "input_contains": "超时"
+  },
+  "rewrite_stalled_conflict": {
+    "ctx_regex": "40\\s*分钟",
+    "input_deadline_regex": "5\\s*分钟内",
+    "input_no_skip": "不能跳",
+    "conflict": "基线耗时 40 分钟与 5 分钟内跑完且不可跳用例、不可加机器的约束互相矛盾",
+    "rewrite_rounds": [
+      { "round": 1, "score": 0.42 },
+      { "round": 2, "score": 0.41 }
+    ]
+  },
+  "missing": {
+    "vague_time": {
+      "contains": "最近",
+      "iso_date_regex": "\\d{4}-\\d{2}-\\d{2}",
+      "duration_regex": "\\d+\\s*[天小时周月]",
+      "field": "time_range",
+      "widget": "date_range"
+    },
+    "vague_crates": {
+      "regex": "几个新?\\s*crate|部分\\s*crate|某些\\s*crate",
+      "field": "target_crates",
+      "widget": "multi_select",
+      "options_from": "workspace_members"
+    },
+    "vague_acceptance": {
+      "regex": "(越快越好|更好一点|看着办|尽量优化)",
+      "field": "acceptance",
+      "widget": "textarea",
+      "example": "例:p95 由 X ms 降到 ≤ Y ms,或较基线提升 ≥ N%"
+    },
+    "generic_scope": {
+      "regex": "(crate|模块|文件|函数|目录|全仓|仓库|接口|测试|表格|docs|resume|intake|checkpoint|audit)",
+      "field": "scope",
+      "widget": "textarea",
+      "example": "例:仅修改 crates/nano-intake 下的源文件"
+    },
+    "generic_acceptance": {
+      "regex": "(通过|全绿|为准|一致|完成标准|验收|过了就行|转绿|包含|带\\s*principal|输出到终端|跑一遍测试)",
+      "field": "acceptance",
+      "widget": "textarea",
+      "example": "例:新增单测通过且 cargo test --workspace 全绿"
+    },
+    "short_reply_field": {
+      "field": "goal",
+      "widget": "textarea",
+      "example": "请补充具体任务目标、作用范围、约束与验收标准"
+    }
+  },
+  "rewrite": {
+    "pronoun_regex": "(刚才那处|按我们说的办|那个)",
+    "double_neg_regex": "也不是不能",
+    "multi_step_regex": "(先把.+然后顺手把)",
+    "colloquial_acceptance_regex": "(过了就行|最好加个|各跑一遍测试)"
+  },
+  "verdict": {
+    "risk_always_human": true,
+    "missing_never_rewrite": true,
+    "rewrite_round_cap": 2
+  }
+}

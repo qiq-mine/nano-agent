@@ -21,6 +21,7 @@
 
 #![warn(missing_docs)]
 
+pub mod approval;
 pub mod bridge;
 pub mod builder;
 pub mod catalog;
@@ -36,6 +37,12 @@ pub use functions::{
 
 pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, parse_agent_messages};
 pub mod registry;
+
+pub use approval::{
+    ApprovalDiffLine, ToolApprovalDisplay, approval_response_from_action, argument_diff,
+    tool_approval_interrupt_fields, tool_approval_messages, tool_approval_response_schema,
+    validate_tool_approval_surface,
+};
 
 pub use bridge::{
     ActionMetadata, ActionResume, BridgeError, DataModelProjection, action_resume_value,

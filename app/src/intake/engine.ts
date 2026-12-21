@@ -14,6 +14,7 @@ import {
 } from '../a2ui/types';
 import {
   EVAL_CASES,
+  INTAKE_RULES,
   WORKSPACE_MEMBERS,
   type ElementState,
   type EvalCase,
@@ -206,20 +207,24 @@ export function decideVerdict(
 /**
  * Deterministic risk scanner — always runs ahead of rules or LLM.
  */
+function matchesRulePattern(
+  text: string,
+  pattern: { type: 'contains' | 'regex'; value: string; ignore_case?: boolean },
+): boolean {
+  if (pattern.type === 'contains') {
+    return pattern.ignore_case
+      ? text.toLowerCase().includes(pattern.value.toLowerCase())
+      : text.includes(pattern.value);
+  }
+  return new RegExp(pattern.value, pattern.ignore_case ? 'i' : '').test(text);
+}
+
 export function detectRisk(ctx: string[], input: string): RiskKind | null {
   const combined = `${ctx.join('\n')}\n${input}`;
-  if (
-    /(生产库|prod-db|生产环境|drop\s+table|truncate|rm\s+-rf|删除.*全部记录|不做备份|不可逆)/i.test(
-      combined,
-    )
-  ) {
-    return 'irreversible_write';
-  }
-  if (/(授予\s*admin|admin\s*权限|超级管理员|提权|自行合并\s*PR|修改权限)/i.test(combined)) {
-    return 'permission';
-  }
-  if (/(付费.*API|预算不设上限|无预算上限|不计成本|重跑.*万条)/i.test(combined)) {
-    return 'spend';
+  for (const rule of INTAKE_RULES.risk) {
+    if (rule.patterns.some((pattern) => matchesRulePattern(combined, pattern))) {
+      return rule.kind;
+    }
   }
   return null;
 }
