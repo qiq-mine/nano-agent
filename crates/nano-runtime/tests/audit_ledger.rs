@@ -75,6 +75,7 @@ struct FailingAuditStore {
     inner: MemoryExecutionStore,
     fail_pre: AtomicBool,
     fail_post: AtomicBool,
+    fail_trace: AtomicBool,
 }
 
 #[async_trait]
@@ -174,6 +175,21 @@ impl ExecutionStore for FailingAuditStore {
     }
     async fn cancel_question(&self, question_id: &str) -> nano_types::Result<()> {
         self.inner.cancel_question(question_id).await
+    }
+    async fn append_trace(
+        &self,
+        event: nano_runtime::TraceEvent,
+    ) -> nano_types::Result<nano_runtime::TraceEvent> {
+        if self.fail_trace.load(Ordering::SeqCst) {
+            return Err(GraphError::Internal("injected trace failure".into()));
+        }
+        self.inner.append_trace(event).await
+    }
+    async fn list_trace(
+        &self,
+        session_id: &str,
+    ) -> nano_types::Result<Vec<nano_runtime::TraceEvent>> {
+        self.inner.list_trace(session_id).await
     }
     async fn insert_execution(&self, record: ToolExecution) -> nano_types::Result<()> {
         self.inner.insert_execution(record).await
@@ -336,6 +352,7 @@ async fn pre_execution_audit_failure_blocks_the_side_effect() {
         inner: MemoryExecutionStore::new(),
         fail_pre: AtomicBool::new(true),
         fail_post: AtomicBool::new(false),
+        fail_trace: AtomicBool::new(false),
     });
     let agent = create_deep_agent(Arc::new(read_model()))
         .tools(ToolRegistry::new().with_tool(CountTool {
@@ -370,6 +387,7 @@ async fn post_execution_audit_failure_becomes_unknown() {
         inner: MemoryExecutionStore::new(),
         fail_pre: AtomicBool::new(false),
         fail_post: AtomicBool::new(true),
+        fail_trace: AtomicBool::new(false),
     });
     let agent = create_deep_agent(Arc::new(read_model()))
         .tools(ToolRegistry::new().with_tool(CountTool {
@@ -572,4 +590,62 @@ async fn session_can_read_pending_and_audit_from_the_same_store() {
     session.send("hello").await.expect("send");
     assert!(session.pending().await.expect("pending").is_empty());
     let _ = session.audit().await.expect("audit");
+}
+
+#[tokio::test]
+async fn trace_write_failure_is_degraded_without_blocking_the_tool_result() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(FailingAuditStore {
+        inner: MemoryExecutionStore::new(),
+        fail_pre: AtomicBool::new(false),
+        fail_post: AtomicBool::new(false),
+        fail_trace: AtomicBool::new(true),
+    });
+    let agent = create_deep_agent(Arc::new(read_model()))
+        .tools(ToolRegistry::new().with_tool(CountTool {
+            calls: Arc::clone(&calls),
+        }))
+        .execution_store(Arc::clone(&store) as Arc<_>)
+        .compile()
+        .expect("compile");
+    let output = agent
+        .graph()
+        .invoke(
+            json!({
+                "messages": [nano_runtime::MessageRecord::new("u1", Message::user("go")).with_source("user")]
+            }),
+            &RunnableConfig::new().with_thread_id("trace-degraded"),
+        )
+        .await
+        .expect("trace failure must not block the tool result");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let messages = output["messages"].as_array().expect("messages");
+    let tool = messages
+        .iter()
+        .find(|record| record["message"]["role"] == json!("tool"))
+        .expect("tool message");
+    assert!(
+        tool.to_string().contains("\"n\":1") || tool.to_string().contains("\"n\": 1"),
+        "tool result should still be delivered: {tool}"
+    );
+    assert!(
+        store
+            .list_trace("trace-degraded")
+            .await
+            .expect("trace")
+            .is_empty()
+    );
+    let audit = store.list_audit("trace-degraded").await.expect("audit");
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.kind == AuditEventKind::TraceDegraded),
+        "trace failure must leave a trace_degraded diagnostic"
+    );
+    let records = store
+        .list_executions("trace-degraded")
+        .await
+        .expect("journal");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].state, ToolExecutionState::Committed);
 }

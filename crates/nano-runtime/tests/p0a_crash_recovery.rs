@@ -939,6 +939,18 @@ impl ExecutionStore for FailingAuditStore {
     async fn cancel_question(&self, question_id: &str) -> nano_types::Result<()> {
         self.inner.cancel_question(question_id).await
     }
+    async fn append_trace(
+        &self,
+        event: nano_runtime::TraceEvent,
+    ) -> nano_types::Result<nano_runtime::TraceEvent> {
+        self.inner.append_trace(event).await
+    }
+    async fn list_trace(
+        &self,
+        session_id: &str,
+    ) -> nano_types::Result<Vec<nano_runtime::TraceEvent>> {
+        self.inner.list_trace(session_id).await
+    }
     async fn insert_execution(&self, record: ToolExecution) -> nano_types::Result<()> {
         self.inner.insert_execution(record).await
     }

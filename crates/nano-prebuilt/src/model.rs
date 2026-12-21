@@ -39,6 +39,59 @@ impl ModelUsage {
     }
 }
 
+/// Whether a provider reported token usage for an attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderUsageState {
+    /// The provider omitted usage, so token counts are unknown.
+    #[default]
+    Unknown,
+    /// The provider reported usage, including an explicit zero count.
+    Known,
+}
+
+/// One provider attempt's diagnostics. Credentials must never be included.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDiagnostics {
+    /// Provider label, such as `openai-compatible`, `anthropic`, or `local`.
+    #[serde(default)]
+    pub provider: String,
+    /// Model identifier.
+    #[serde(default)]
+    pub model: String,
+    /// Provider request / trace identifier when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// One-based attempt number.
+    #[serde(default = "default_attempt")]
+    pub attempt: u32,
+    /// HTTP status code when an HTTP provider was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    /// Whether the failure is considered safe to retry.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Attempt latency in milliseconds.
+    #[serde(default)]
+    pub latency_ms: u64,
+    /// Provider finish reason when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// Whether usage was reported for this attempt.
+    #[serde(default)]
+    pub usage_state: ProviderUsageState,
+    /// Stable error code for a failed attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Redacted error message for a failed attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+fn default_attempt() -> u32 {
+    1
+}
+
 /// Full model response, including optional usage and provider metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelOutput {
@@ -56,6 +109,9 @@ pub struct ModelOutput {
     /// Provider completion identifier when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Redacted diagnostics for the provider attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_diagnostics: Option<ProviderDiagnostics>,
 }
 
 impl ModelOutput {
@@ -67,6 +123,7 @@ impl ModelOutput {
             finish_reason: None,
             model: None,
             id: None,
+            provider_diagnostics: None,
         }
     }
 }

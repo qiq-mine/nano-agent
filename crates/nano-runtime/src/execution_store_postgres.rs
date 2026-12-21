@@ -17,6 +17,7 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::trace::TraceEvent;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS nano_agent_grants (
@@ -77,6 +78,16 @@ CREATE TABLE IF NOT EXISTS nano_agent_audit_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS nano_agent_trace_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    submission_id TEXT,
+    ts_ms BIGINT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_agent_trace_events_session
+    ON nano_agent_trace_events (session_id, ts_ms);
 
 CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
@@ -627,6 +638,46 @@ impl ExecutionStore for PostgresExecutionStore {
             .query(
                 "SELECT payload FROM nano_agent_audit_events
                  WHERE session_id = $1 ORDER BY seq ASC",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn append_trace(&self, event: TraceEvent) -> Result<TraceEvent> {
+        let payload = serde_json::to_string(&event)?;
+        let ts_ms = event.ts_ms as i64;
+        let client = self.client.lock().await;
+        client
+            .execute(
+                "INSERT INTO nano_agent_trace_events
+                    (event_id, session_id, submission_id, ts_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &event.event_id,
+                    &event.session_id,
+                    &event.submission_id,
+                    &ts_ms,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(event)
+    }
+
+    async fn list_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_trace_events
+                 WHERE session_id = $1 ORDER BY ts_ms ASC, event_id ASC",
                 &[&session_id],
             )
             .await

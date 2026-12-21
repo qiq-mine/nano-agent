@@ -78,6 +78,8 @@ pub enum AuditEventKind {
     AuditDegraded,
     /// Session rebound to a new definition hash through an explicit migration.
     DefinitionMigrated,
+    /// A trace append failed; the trace was degraded without blocking execution.
+    TraceDegraded,
 }
 
 impl AuditEventKind {
@@ -98,6 +100,7 @@ impl AuditEventKind {
             Self::HardFloorDenied => "hard_floor_denied",
             Self::AuditDegraded => "audit_degraded",
             Self::DefinitionMigrated => "definition_migrated",
+            Self::TraceDegraded => "trace_degraded",
         }
     }
 }

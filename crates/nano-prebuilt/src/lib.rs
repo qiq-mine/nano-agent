@@ -20,7 +20,10 @@ pub use descriptor::{
 };
 pub use journal::{ToolJournal, ToolJournalLookup};
 pub use message::{ChatState, Message, ToolCall};
-pub use model::{ChatModel, FnModel, ModelContext, ModelNode, ModelOutput, ModelUsage};
+pub use model::{
+    ChatModel, FnModel, ModelContext, ModelNode, ModelOutput, ModelUsage, ProviderDiagnostics,
+    ProviderUsageState,
+};
 pub use tool::{
     FnTool, Tool, ToolArtifact, ToolContext, ToolDefinition, ToolNode, ToolOutput, ToolRegistry,
 };

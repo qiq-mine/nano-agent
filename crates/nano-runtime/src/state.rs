@@ -139,6 +139,10 @@ pub struct UsageTotals {
     pub model_calls: u64,
     /// Number of tool calls.
     pub tool_calls: u64,
+    /// Whether at least one model reported usage. When `false`, token counters
+    /// are unknown (not an explicit zero). Legacy snapshots default to `false`.
+    #[serde(default)]
+    pub usage_reported: bool,
 }
 
 impl UsageTotals {
@@ -151,6 +155,7 @@ impl UsageTotals {
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
         self.model_calls = self.model_calls.saturating_add(other.model_calls);
         self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
+        self.usage_reported = self.usage_reported || other.usage_reported;
     }
 }
 

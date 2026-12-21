@@ -10,7 +10,7 @@ use nano_runtime::{
     Backend, EditResult, Environment, EnvironmentProvisioner, ExecOutput, ExecRequest,
     ExecutionStore, FileInfo, GrepHit, IsolationBoundary, LocalFsBackend, MemoryExecutionStore,
     PolicyEngine, PolicyRule, PolicyRuleDecision, ReadResult, RuntimeProfile, SandboxBackend,
-    SessionManager, ToolExecutionState, WriteResult, create_deep_agent,
+    SessionManager, ToolExecutionState, TraceEventKind, WriteResult, create_deep_agent,
 };
 use nano_types::Result;
 use serde_json::json;
@@ -197,6 +197,12 @@ async fn host_exec_journal_and_audit_record_host_exec() {
         execution_location_in(finished.result_summary.as_ref().expect("audit summary")),
         Some("host_exec")
     );
+    let trace = store.list_trace("trace-host").await.expect("trace");
+    let trace_execute = trace
+        .iter()
+        .find(|event| event.kind == TraceEventKind::Tool && event.name == "execute")
+        .expect("execute trace");
+    assert_eq!(trace_execute.attributes["execution_location"], "host_exec");
 }
 
 #[tokio::test]
@@ -250,4 +256,10 @@ async fn sandbox_journal_and_audit_record_sandbox() {
         execution_location_in(finished.result_summary.as_ref().expect("audit summary")),
         Some("sandbox")
     );
+    let trace = store.list_trace("trace-sandbox").await.expect("trace");
+    let trace_execute = trace
+        .iter()
+        .find(|event| event.kind == TraceEventKind::Tool && event.name == "execute")
+        .expect("execute trace");
+    assert_eq!(trace_execute.attributes["execution_location"], "sandbox");
 }

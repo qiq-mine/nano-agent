@@ -17,6 +17,7 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::trace::TraceEvent;
 
 /// Persistence for grants, pending approvals, journal, audit, and session bindings.
 ///
@@ -162,6 +163,26 @@ pub trait ExecutionStore: Send + Sync {
     /// Returns audit events for `session_id` in sequence order.
     async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>>;
 
+    /// Appends one trace event. Existing rows are never updated.
+    async fn append_trace(&self, event: TraceEvent) -> Result<TraceEvent>;
+
+    /// Returns trace events for `session_id` in recording order.
+    async fn list_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>>;
+
+    /// Returns trace events for one submission within `session_id`.
+    async fn list_trace_for_submission(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Result<Vec<TraceEvent>> {
+        Ok(self
+            .list_trace(session_id)
+            .await?
+            .into_iter()
+            .filter(|event| event.submission_id.as_deref() == Some(submission_id))
+            .collect())
+    }
+
     /// Returns the store-level HMAC key used for low-entropy secret summaries.
     async fn hmac_key(&self) -> Result<Vec<u8>>;
 
@@ -183,6 +204,7 @@ struct MemoryState {
     executions: BTreeMap<String, ToolExecution>,
     bindings: BTreeMap<String, SessionBinding>,
     audit: BTreeMap<String, Vec<AuditEvent>>,
+    traces: BTreeMap<String, Vec<TraceEvent>>,
     hmac_key: Option<Vec<u8>>,
     checkpoints: BTreeMap<(String, String, String), crate::execution_batch::CheckpointWrite>,
 }
@@ -488,6 +510,32 @@ impl ExecutionStore for MemoryExecutionStore {
     async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>> {
         let state = self.lock()?;
         Ok(state.audit.get(session_id).cloned().unwrap_or_default())
+    }
+
+    async fn append_trace(&self, event: TraceEvent) -> Result<TraceEvent> {
+        let mut state = self.lock()?;
+        if state
+            .traces
+            .values()
+            .flatten()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return Err(GraphError::Internal(format!(
+                "trace event `{}` already exists",
+                event.event_id
+            )));
+        }
+        state
+            .traces
+            .entry(event.session_id.clone())
+            .or_default()
+            .push(event.clone());
+        Ok(event)
+    }
+
+    async fn list_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>> {
+        let state = self.lock()?;
+        Ok(state.traces.get(session_id).cloned().unwrap_or_default())
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

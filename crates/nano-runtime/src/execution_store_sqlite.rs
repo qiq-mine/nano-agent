@@ -20,6 +20,7 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::trace::TraceEvent;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS nano_agent_grants (
@@ -90,6 +91,27 @@ CREATE TRIGGER IF NOT EXISTS nano_agent_audit_events_no_delete
 BEFORE DELETE ON nano_agent_audit_events
 BEGIN
     SELECT RAISE(ABORT, 'audit ledger is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS nano_agent_trace_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    submission_id TEXT,
+    ts_ms INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_agent_trace_events_session
+    ON nano_agent_trace_events (session_id, ts_ms);
+
+CREATE TRIGGER IF NOT EXISTS nano_agent_trace_events_no_update
+BEFORE UPDATE ON nano_agent_trace_events
+BEGIN
+    SELECT RAISE(ABORT, 'trace events are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS nano_agent_trace_events_no_delete
+BEFORE DELETE ON nano_agent_trace_events
+BEGIN
+    SELECT RAISE(ABORT, 'trace events are append-only');
 END;
 
 CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
@@ -617,6 +639,43 @@ impl ExecutionStore for SqliteExecutionStore {
     async fn list_audit(&self, session_id: &str) -> Result<Vec<AuditEvent>> {
         let conn = self.lock()?;
         list_audit_sqlite(&conn, session_id)
+    }
+
+    async fn append_trace(&self, event: TraceEvent) -> Result<TraceEvent> {
+        let conn = self.lock()?;
+        let payload = serde_json::to_string(&event)?;
+        conn.execute(
+            "INSERT INTO nano_agent_trace_events
+                (event_id, session_id, submission_id, ts_ms, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                event.event_id,
+                event.session_id,
+                event.submission_id,
+                event.ts_ms as i64,
+                payload
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(event)
+    }
+
+    async fn list_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM nano_agent_trace_events
+                 WHERE session_id = ?1 ORDER BY ts_ms ASC, event_id ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(events)
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

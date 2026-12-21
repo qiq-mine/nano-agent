@@ -71,6 +71,7 @@ fn harness_state_schema_roundtrip() {
             total_tokens: 5,
             model_calls: 1,
             tool_calls: 1,
+            usage_reported: true,
         },
         compactions: vec![CompactionRecord {
             archive_path: "/conversation_history/t/0001.md".into(),
