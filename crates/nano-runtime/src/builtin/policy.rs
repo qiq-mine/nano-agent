@@ -32,6 +32,7 @@ use crate::hard_floor::{
     canonicalize_hard_floor_path, command_hits_hard_floor, path_hits_hard_floor,
 };
 use crate::middleware::{Middleware, ToolGate};
+use crate::reviewer::{DEFAULT_REVIEWER_TIMEOUT_MS, Reviewer, ReviewerCircuit, apply_reviewer};
 
 /// Why a [`PolicyDecision`] was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +48,7 @@ pub enum PolicyOrigin {
     Grant,
     /// One-shot approval.
     Approval,
-    /// LLM reviewer. Disabled in this slice.
+    /// LLM reviewer.
     Reviewer,
     /// Explicit bypass.
     Bypass,
@@ -300,6 +301,10 @@ pub struct PolicyEngine {
     grant_matcher: Option<Arc<dyn GrantMatcher>>,
     grant_ttl_ms: u64,
     approval_ttl_ms: u64,
+    reviewer: Option<Arc<dyn Reviewer>>,
+    reviewer_enabled: bool,
+    reviewer_timeout_ms: u64,
+    reviewer_circuit: ReviewerCircuit,
 }
 
 impl Default for PolicyEngine {
@@ -311,6 +316,10 @@ impl Default for PolicyEngine {
             grant_matcher: None,
             grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
             approval_ttl_ms: DEFAULT_APPROVAL_TTL_MS,
+            reviewer: None,
+            reviewer_enabled: false,
+            reviewer_timeout_ms: DEFAULT_REVIEWER_TIMEOUT_MS,
+            reviewer_circuit: ReviewerCircuit::new(),
         }
     }
 }
@@ -323,6 +332,8 @@ impl std::fmt::Debug for PolicyEngine {
             .field("bypass", &self.bypass)
             .field("grant_ttl_ms", &self.grant_ttl_ms)
             .field("approval_ttl_ms", &self.approval_ttl_ms)
+            .field("reviewer_enabled", &self.reviewer_enabled)
+            .field("reviewer_timeout_ms", &self.reviewer_timeout_ms)
             .finish()
     }
 }
@@ -369,6 +380,37 @@ impl PolicyEngine {
         self
     }
 
+    /// Attaches a reviewer implementation. The reviewer stays off until
+    /// [`Self::enable_reviewer`] is called.
+    pub fn with_reviewer(mut self, reviewer: Arc<dyn Reviewer>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
+    /// Explicitly enables the reviewer. Default is off; a disabled reviewer is
+    /// never called.
+    pub fn enable_reviewer(mut self) -> Self {
+        self.reviewer_enabled = true;
+        self
+    }
+
+    /// Sets whether the reviewer is enabled.
+    pub fn with_reviewer_enabled(mut self, enabled: bool) -> Self {
+        self.reviewer_enabled = enabled;
+        self
+    }
+
+    /// Sets the reviewer timeout. Values below 1 ms are treated as 1 ms.
+    pub fn with_reviewer_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.reviewer_timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    /// Returns whether the reviewer is enabled.
+    pub const fn reviewer_enabled(&self) -> bool {
+        self.reviewer_enabled
+    }
+
     /// Stable policy version recorded on audit events.
     pub fn version(&self) -> String {
         let payload = serde_json::json!({
@@ -377,6 +419,8 @@ impl PolicyEngine {
             "bypass": self.bypass,
             "grant_ttl_ms": self.grant_ttl_ms,
             "approval_ttl_ms": self.approval_ttl_ms,
+            "reviewer_enabled": self.reviewer_enabled,
+            "reviewer_timeout_ms": self.reviewer_timeout_ms,
         });
         format!(
             "policy-v2-{}",
@@ -406,31 +450,42 @@ impl PolicyEngine {
     }
 
     /// Evaluates `call` with `descriptor` and `ctx`.
+    ///
+    /// This synchronous path does not invoke the reviewer. Runtime middleware
+    /// uses [`Self::evaluate_call_async`].
     pub fn evaluate_call(
         &self,
         call: &ToolCall,
         descriptor: &ToolDescriptor,
         ctx: &PolicyContext,
     ) -> PolicyEvaluation {
-        match canonicalize_arguments(&call.arguments, descriptor) {
-            Ok(canonical) => self.evaluate_canonical(call, descriptor, ctx, canonical),
-            Err(error) => {
-                if hard_floor_hit_raw(call, descriptor, ctx) {
-                    return deny_eval(
-                        PolicyOrigin::HardFloor,
-                        "hard floor cannot be bypassed",
-                        ErrorCode::HardFloorDenied,
-                        None,
-                    );
-                }
-                deny_eval(
-                    PolicyOrigin::Rule,
-                    error.to_string(),
-                    ErrorCode::InvalidToolArguments,
-                    None,
+        let (evaluation, input) = self.evaluate_without_reviewer(call, descriptor, ctx);
+        self.apply_bypass(evaluation, input.as_ref())
+    }
+
+    /// Evaluates `call` and, when enabled, consults the reviewer.
+    pub async fn evaluate_call_async(
+        &self,
+        call: &ToolCall,
+        descriptor: &ToolDescriptor,
+        ctx: &PolicyContext,
+    ) -> PolicyEvaluation {
+        let (evaluation, input) = self.evaluate_without_reviewer(call, descriptor, ctx);
+        let evaluation = match &input {
+            Some(input) => {
+                apply_reviewer(
+                    evaluation,
+                    input,
+                    self.reviewer_enabled,
+                    self.reviewer.as_ref(),
+                    self.reviewer_timeout_ms,
+                    &self.reviewer_circuit,
                 )
+                .await
             }
-        }
+            None => evaluation,
+        };
+        self.apply_bypass(evaluation, input.as_ref())
     }
 
     /// Evaluates a fully built [`PolicyInput`].
@@ -454,17 +509,93 @@ impl PolicyEngine {
             args_hash: input.args_hash.clone(),
             bytes: Vec::new(),
         };
+        let evaluation = self.evaluate_canonical(&call, &input.descriptor, &ctx, canonical);
+        self.apply_bypass(evaluation, Some(input))
+    }
+
+    /// Evaluates a fully built [`PolicyInput`] and consults the reviewer when enabled.
+    pub async fn evaluate_input_async(&self, input: &PolicyInput) -> PolicyEvaluation {
+        let evaluation = self.evaluate_input_without_bypass(input);
+        let evaluation = apply_reviewer(
+            evaluation,
+            input,
+            self.reviewer_enabled,
+            self.reviewer.as_ref(),
+            self.reviewer_timeout_ms,
+            &self.reviewer_circuit,
+        )
+        .await;
+        self.apply_bypass(evaluation, Some(input))
+    }
+
+    fn evaluate_input_without_bypass(&self, input: &PolicyInput) -> PolicyEvaluation {
+        let call = ToolCall::new(
+            "policy",
+            input.tool_name.clone(),
+            input.canonical_arguments.clone(),
+        );
+        let ctx = PolicyContext {
+            principal: input.principal.clone(),
+            definition: input.definition.clone(),
+            session_id: input.session_id.clone(),
+            workspace_roots: input.workspace_roots.clone(),
+            attendance: input.attendance,
+            bypass: input.bypass,
+            content_sources: input.content_sources.clone(),
+        };
+        let canonical = CanonicalCall {
+            arguments: input.canonical_arguments.clone(),
+            args_hash: input.args_hash.clone(),
+            bytes: Vec::new(),
+        };
         self.evaluate_canonical(&call, &input.descriptor, &ctx, canonical)
     }
 
-    fn evaluate_canonical(
+    fn evaluate_without_reviewer(
         &self,
         call: &ToolCall,
         descriptor: &ToolDescriptor,
         ctx: &PolicyContext,
-        canonical: CanonicalCall,
-    ) -> PolicyEvaluation {
-        let input = PolicyInput {
+    ) -> (PolicyEvaluation, Option<PolicyInput>) {
+        match canonicalize_arguments(&call.arguments, descriptor) {
+            Ok(canonical) => {
+                let input = self.policy_input(call, descriptor, ctx, &canonical);
+                let evaluation = self.evaluate_canonical(call, descriptor, ctx, canonical);
+                (evaluation, Some(input))
+            }
+            Err(error) => {
+                if hard_floor_hit_raw(call, descriptor, ctx) {
+                    return (
+                        deny_eval(
+                            PolicyOrigin::HardFloor,
+                            "hard floor cannot be bypassed",
+                            ErrorCode::HardFloorDenied,
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                (
+                    deny_eval(
+                        PolicyOrigin::Rule,
+                        error.to_string(),
+                        ErrorCode::InvalidToolArguments,
+                        None,
+                    ),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn policy_input(
+        &self,
+        call: &ToolCall,
+        descriptor: &ToolDescriptor,
+        ctx: &PolicyContext,
+        canonical: &CanonicalCall,
+    ) -> PolicyInput {
+        PolicyInput {
             principal: ctx.principal.clone(),
             definition: ctx.definition.clone(),
             session_id: ctx.session_id.clone(),
@@ -480,7 +611,17 @@ impl PolicyEngine {
             args_hash: canonical.args_hash.clone(),
             content_sources: ctx.content_sources.clone(),
             bypass: ctx.bypass || self.bypass,
-        };
+        }
+    }
+
+    fn evaluate_canonical(
+        &self,
+        call: &ToolCall,
+        descriptor: &ToolDescriptor,
+        ctx: &PolicyContext,
+        canonical: CanonicalCall,
+    ) -> PolicyEvaluation {
+        let input = self.policy_input(call, descriptor, ctx, &canonical);
 
         if let Some(reason) = hard_floor_reason(&input) {
             return deny_eval(
@@ -550,20 +691,31 @@ impl PolicyEngine {
             };
             error_code = Some(ErrorCode::UnattendedAskDenied);
         }
-        // Reviewer is intentionally skipped: P0 keeps it off by default.
-        if input.bypass && !decision.is_allow() && decision.origin() != PolicyOrigin::HardFloor {
-            decision = PolicyDecision::Allow {
-                origin: PolicyOrigin::Bypass,
-                reason: "explicit bypass".into(),
-            };
-            error_code = None;
-        }
         PolicyEvaluation {
             decision,
             error_code,
             canonical_arguments: Some(canonical.arguments.clone()),
             args_hash: Some(canonical.args_hash.clone()),
         }
+    }
+
+    fn apply_bypass(
+        &self,
+        mut evaluation: PolicyEvaluation,
+        input: Option<&PolicyInput>,
+    ) -> PolicyEvaluation {
+        let bypass = input.is_some_and(|item| item.bypass) || self.bypass;
+        if bypass
+            && !evaluation.decision.is_allow()
+            && evaluation.decision.origin() != PolicyOrigin::HardFloor
+        {
+            evaluation.decision = PolicyDecision::Allow {
+                origin: PolicyOrigin::Bypass,
+                reason: "explicit bypass".into(),
+            };
+            evaluation.error_code = None;
+        }
+        evaluation
     }
 }
 
@@ -998,7 +1150,7 @@ impl PolicyMiddleware {
     ) -> NodeResult<ToolGate> {
         let descriptor = self.descriptor_for_call(&call.name);
         let engine = self.engine_for_session(&context.session_id).await?;
-        let evaluation = engine.evaluate_call(call, &descriptor, context);
+        let evaluation = engine.evaluate_call_async(call, &descriptor, context).await;
         if let Some(arguments) = &evaluation.canonical_arguments {
             call.arguments = arguments.clone();
         }
