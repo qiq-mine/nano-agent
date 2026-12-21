@@ -1,6 +1,6 @@
 [package]
 name = "nano-checkpoint-postgres"
-description = "Postgres checkpoint saver for nano-harness."
+description = "Postgres checkpoint saver for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

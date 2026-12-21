@@ -16,33 +16,33 @@ use crate::schema::{SCHEMA_VERSION, migrate, pg_error, pool_error};
 
 const GET_BY_ID_SQL: &str = "SELECT checkpoint_id, parent_checkpoint_id, type_tag, checkpoint, \
      metadata_type_tag, metadata \
-     FROM nano_harness_checkpoints \
+     FROM nano_agent_checkpoints \
      WHERE thread_id = $1 AND checkpoint_ns = $2 AND checkpoint_id = $3";
 
 const GET_LATEST_SQL: &str = "SELECT checkpoint_id, parent_checkpoint_id, type_tag, checkpoint, \
      metadata_type_tag, metadata \
-     FROM nano_harness_checkpoints \
+     FROM nano_agent_checkpoints \
      WHERE thread_id = $1 AND checkpoint_ns = $2 \
      ORDER BY checkpoint_id DESC LIMIT 1";
 
 const LIST_SQL: &str = "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, \
      type_tag, checkpoint, metadata_type_tag, metadata \
-     FROM nano_harness_checkpoints \
+     FROM nano_agent_checkpoints \
      WHERE ($1::text IS NULL OR thread_id = $1) \
        AND ($2::text IS NULL OR checkpoint_ns = $2) \
        AND ($3::text IS NULL OR checkpoint_id = $3) \
        AND ($4::text IS NULL OR checkpoint_id < $4) \
      ORDER BY thread_id ASC, checkpoint_ns ASC, checkpoint_id DESC";
 
-const BLOB_SELECT_SQL: &str = "SELECT type_tag, value FROM nano_harness_checkpoint_blobs \
+const BLOB_SELECT_SQL: &str = "SELECT type_tag, value FROM nano_agent_checkpoint_blobs \
      WHERE thread_id = $1 AND checkpoint_ns = $2 AND channel = $3 AND version = $4";
 
 const WRITES_SELECT_SQL: &str = "SELECT task_id, channel, type_tag, value \
-     FROM nano_harness_checkpoint_writes \
+     FROM nano_agent_checkpoint_writes \
      WHERE thread_id = $1 AND checkpoint_ns = $2 AND checkpoint_id = $3 \
      ORDER BY task_id ASC, idx ASC";
 
-const CHECKPOINT_UPSERT_SQL: &str = "INSERT INTO nano_harness_checkpoints \
+const CHECKPOINT_UPSERT_SQL: &str = "INSERT INTO nano_agent_checkpoints \
         (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type_tag, checkpoint, \
          metadata_type_tag, metadata, created_at) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW()) \
@@ -53,14 +53,14 @@ const CHECKPOINT_UPSERT_SQL: &str = "INSERT INTO nano_harness_checkpoints \
         metadata_type_tag = EXCLUDED.metadata_type_tag, \
         metadata = EXCLUDED.metadata";
 
-const BLOB_UPSERT_SQL: &str = "INSERT INTO nano_harness_checkpoint_blobs \
+const BLOB_UPSERT_SQL: &str = "INSERT INTO nano_agent_checkpoint_blobs \
         (thread_id, checkpoint_ns, channel, version, type_tag, value) \
      VALUES ($1, $2, $3, $4, $5, $6) \
      ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO UPDATE SET \
         type_tag = EXCLUDED.type_tag, \
         value = EXCLUDED.value";
 
-const WRITE_INSERT_SQL: &str = "INSERT INTO nano_harness_checkpoint_writes \
+const WRITE_INSERT_SQL: &str = "INSERT INTO nano_agent_checkpoint_writes \
         (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type_tag, value) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
      ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING";
@@ -130,7 +130,7 @@ impl<S> PostgresSaver<S> {
         let client = self.pool.get().await.map_err(pool_error)?;
         let row = client
             .query_one(
-                "SELECT COALESCE(MAX(version), 0) FROM nano_harness_checkpoint_migrations",
+                "SELECT COALESCE(MAX(version), 0) FROM nano_agent_checkpoint_migrations",
                 &[],
             )
             .await

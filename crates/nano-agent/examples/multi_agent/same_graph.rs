@@ -1,8 +1,8 @@
 //! Planner, worker, and reviewer as nodes on one state graph.
 
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{GraphState, StateGraph, StateSchema};
-use nano_harness::types::{END, RunnableConfig, START};
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{GraphState, StateGraph, StateSchema};
+use nano_agent::types::{END, RunnableConfig, START};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -28,7 +28,7 @@ impl GraphState for TeamState {
 }
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let compiled = StateGraph::<TeamState>::new()
         .add_node("planner", |_ctx, state| {
             Ok(

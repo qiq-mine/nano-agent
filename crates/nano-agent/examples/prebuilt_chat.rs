@@ -3,14 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_harness::prebuilt::{
-    ChatLoop, ChatState, FnModel, FnTool, Message, ToolCall, ToolRegistry,
-};
-use nano_harness::types::RunnableConfig;
+use nano_agent::prebuilt::{ChatLoop, ChatState, FnModel, FnTool, Message, ToolCall, ToolRegistry};
+use nano_agent::types::RunnableConfig;
 use serde_json::{Value, json};
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let model_calls = Arc::new(AtomicUsize::new(0));
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let model_counter = Arc::clone(&model_calls);

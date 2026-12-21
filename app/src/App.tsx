@@ -12,7 +12,7 @@ function readRoute(): string {
 }
 
 export function App() {
-  const [principal, setPrincipal] = useState('reviewer@nano-harness');
+  const [principal, setPrincipal] = useState('reviewer@nano-agent');
   const [route, setRoute] = useState<string>(() => readRoute());
 
   useEffect(() => {

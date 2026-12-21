@@ -1,6 +1,6 @@
 [package]
 name = "nano-checkpoint-sqlite"
-description = "SQLite checkpoint saver for nano-harness."
+description = "SQLite checkpoint saver for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "nano-store-sqlite"
-description = "SQLite implementation of the nano-harness Store trait."
+description = "SQLite implementation of the nano-agent Store trait."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -83,7 +83,7 @@ async fn sqlite_saver_persists_across_reopen_and_exposes_schema() {
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master
-                 WHERE type = 'table' AND name LIKE 'nano_harness_checkpoint%'
+                 WHERE type = 'table' AND name LIKE 'nano_agent_checkpoint%'
                  ORDER BY name",
             )
             .expect("prepare table query");
@@ -95,15 +95,24 @@ async fn sqlite_saver_persists_across_reopen_and_exposes_schema() {
         assert_eq!(
             tables,
             vec![
-                "nano_harness_checkpoint_blobs".to_owned(),
-                "nano_harness_checkpoint_migrations".to_owned(),
-                "nano_harness_checkpoint_writes".to_owned(),
-                "nano_harness_checkpoints".to_owned(),
+                "nano_agent_checkpoint_blobs".to_owned(),
+                "nano_agent_checkpoint_migrations".to_owned(),
+                "nano_agent_checkpoint_writes".to_owned(),
+                "nano_agent_checkpoints".to_owned(),
             ]
         );
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name LIKE 'nano_harness_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count leftover nano_harness tables");
+        assert_eq!(leftover, 0);
         let migrations: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM nano_harness_checkpoint_migrations",
+                "SELECT COUNT(*) FROM nano_agent_checkpoint_migrations",
                 [],
                 |row| row.get(0),
             )

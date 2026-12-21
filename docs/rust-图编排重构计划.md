@@ -11,7 +11,7 @@
 
 对照库是一套「有状态、可暂停、可恢复」的图编排运行时：先用 DSL 把节点和边拼成图，再编译成可反复调用的执行器。执行时按「超步」推进——每一步先准备本轮任务，并行跑节点，再把写出合并回状态，必要时把状态落盘。
 
-本计划的目标是：按对照源码的模块边界，用 Rust 重写同一套能力，落在 nano-harness 里。优先复现行为与接口形状，不为了「更 Rust」先做大改。
+本计划的目标是：按对照源码的模块边界，用 Rust 重写同一套能力，落在 nano-agent 里。优先复现行为与接口形状，不为了「更 Rust」先做大改。
 
 **成功标准（整体）：**
 
@@ -56,7 +56,7 @@
 Cargo workspace 按下面的职责拆分。sqlite、postgres、prebuilt 三个 crate 已经在仓库里，不再是后期计划。
 
 ```text
-nano-harness/
+nano-agent/
   crates/
     nano-types/       # 错误、公共类型、策略结构体
     nano-channels/    # 通道 trait 与内置实现
@@ -66,7 +66,7 @@ nano-harness/
     nano-stream/      # 流模式与片段类型
     nano-store/       # 跨会话存储 trait + 内存实现
     nano-cache/       # 节点缓存 trait + 内存实现
-    nano-harness/             # 对外门面：re-export + 文档示例
+    nano-agent/             # 对外门面：re-export + 文档示例
   docs/
     rust-图编排重构计划.md   # 本文
 ```

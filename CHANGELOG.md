@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 0.2.0：产品命名对齐 nano-agent。门面 crate 由 `nano-harness` 改为 `nano-agent`；`Cargo.toml` 的 `repository` 改为 `https://github.com/qiq-mine/nano-agent`；checkpoint 与 execution store 表前缀由 `nano_harness_*` 改为 `nano_agent_*`；测试环境变量由 `NANO_HARNESS_*` 改为 `NANO_AGENT_*`。公开错误类型仍为 `GraphError` / `ErrorCode`，经门面 `nano_agent::types` 导出。GitHub 仓库名保持 `qiq-mine/nano-agent`。
 - 0.2.0：Policy v2。未配置 policy 时按工具 effect 做 allow/ask/deny；未声明 effects 默认 ask，unattended 下 deny。Hard floor 不能被 allowlist 或 bypass 绕过。参数按 RFC 8785 规范化并计算 `args_hash`。
 - 0.2.0：跨重启 Grant 与一次性审批。Grant 绑定 session、工具、`args_hash` 与/或范围，可撤销、会过期，不能只按工具名放行，也不能绕过 deny 或 hard floor。审批必须带回 `approval_id`、`nonce`、`args_hash`，并以 CAS 一次性消费；`edit` 后重跑 policy。
 - 0.2.0：ToolExecution journal。内部 `execution_id` 绑定 session、submission、attempt、tool_call_index 与 call_id。`committed` 回读结果；`started` / `unknown` 禁止自动重放，可查询并 reconcile。journal 与 checkpoint 同库。
@@ -18,8 +19,8 @@
 - `interrupt_before` 暂停时只把节点放在 `next`，不再返回合成 `__interrupt__` 载荷。继续执行用空输入 `invoke`。
 - 预置 `AgentTool` 和 `invoke_once`：把子 `ChatLoop` 做成 Tool，或在节点里调用子图并在 interrupt 时失败。
 - 新增多 Agent 示例：同图节点、Agent 作为 Tool、节点内 invoke、子图 Worker。
-- 新增 `nano-openai` crate（门面 `nano_harness::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。
-- 新增 `nano-a2ui` crate（门面 `nano_harness::a2ui`）：A2UI v1.0 线协议类型、basic catalog 与能力协商、Surface 构建器、注册表（重放去重与中断配对）、流与 interrupt 桥接、模型目录提示注入与输出校验、v1.0 函数调用分发与待响应关联。
+- 新增 `nano-openai` crate（门面 `nano_agent::openai`）：OpenAI 兼容 chat / embeddings / models 客户端。
+- 新增 `nano-a2ui` crate（门面 `nano_agent::a2ui`）：A2UI v1.0 线协议类型、basic catalog 与能力协商、Surface 构建器、注册表（重放去重与中断配对）、流与 interrupt 桥接、模型目录提示注入与输出校验、v1.0 函数调用分发与待响应关联。
 - 流模式新增 `StreamMode::A2ui` 与 `StreamPart::A2ui`；`StreamModes` 位图扩为 `u16`。
 
 ## 0.1.0 - 2026-12-18

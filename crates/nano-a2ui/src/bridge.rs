@@ -1,4 +1,4 @@
-//! Bridge between nano-harness streaming/interrupts and A2UI messages.
+//! Bridge between nano-agent streaming/interrupts and A2UI messages.
 //!
 //! Outbound, agent messages ride the existing `custom` stream (or the
 //! native `a2ui` stream when enabled): a node calls [`send`] / [`ask_ui`],

@@ -183,7 +183,7 @@ impl<S: Serializer> SqliteSaver<S> {
             let version_i64 = version_to_i64(*version)?;
             let blob: Option<(Option<String>, Option<Vec<u8>>)> = conn
                 .query_row(
-                    "SELECT type_tag, value FROM nano_harness_checkpoint_blobs
+                    "SELECT type_tag, value FROM nano_agent_checkpoint_blobs
                      WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND channel = ?3 AND version = ?4",
                     params![thread_id, checkpoint_ns, channel, version_i64],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -198,7 +198,7 @@ impl<S: Serializer> SqliteSaver<S> {
 
         let mut stmt = conn
             .prepare(
-                "SELECT task_id, channel, type_tag, value FROM nano_harness_checkpoint_writes
+                "SELECT task_id, channel, type_tag, value FROM nano_agent_checkpoint_writes
                  WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND checkpoint_id = ?3
                  ORDER BY task_id ASC, idx ASC",
             )
@@ -270,7 +270,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
                 .query_row(
                     "SELECT checkpoint_id, parent_checkpoint_id, type_tag, checkpoint,
                             metadata_type_tag, metadata
-                     FROM nano_harness_checkpoints
+                     FROM nano_agent_checkpoints
                      WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND checkpoint_id = ?3",
                     params![thread_id, checkpoint_ns, checkpoint_id],
                     read_stored_checkpoint,
@@ -281,7 +281,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
                 .query_row(
                     "SELECT checkpoint_id, parent_checkpoint_id, type_tag, checkpoint,
                             metadata_type_tag, metadata
-                     FROM nano_harness_checkpoints
+                     FROM nano_agent_checkpoints
                      WHERE thread_id = ?1 AND checkpoint_ns = ?2
                      ORDER BY checkpoint_id DESC LIMIT 1",
                     params![thread_id, checkpoint_ns],
@@ -317,7 +317,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
         let mut sql = String::from(
             "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
                     type_tag, checkpoint, metadata_type_tag, metadata
-             FROM nano_harness_checkpoints WHERE 1 = 1",
+             FROM nano_agent_checkpoints WHERE 1 = 1",
         );
         let mut query_params: Vec<SqlValue> = Vec::new();
         if let Some(thread_id) = thread_filter {
@@ -419,7 +419,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         tx.execute(
-            "INSERT INTO nano_harness_checkpoints
+            "INSERT INTO nano_agent_checkpoints
                 (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
                  type_tag, checkpoint, metadata_type_tag, metadata, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -448,7 +448,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
                 None => (None, None),
             };
             tx.execute(
-                "INSERT INTO nano_harness_checkpoint_blobs
+                "INSERT INTO nano_agent_checkpoint_blobs
                     (thread_id, checkpoint_ns, channel, version, type_tag, value)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(thread_id, checkpoint_ns, channel, version) DO UPDATE SET
@@ -512,7 +512,7 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
                 GraphError::InvalidUpdate("pending write index exceeds sqlite range".into())
             })?;
             tx.execute(
-                "INSERT OR IGNORE INTO nano_harness_checkpoint_writes
+                "INSERT OR IGNORE INTO nano_agent_checkpoint_writes
                     (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type_tag, value)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![

@@ -16,57 +16,57 @@ use crate::journal::{
 };
 
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS nano_harness_grants (
+CREATE TABLE IF NOT EXISTS nano_agent_grants (
     grant_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_grants_session
-    ON nano_harness_grants (session_id);
+CREATE INDEX IF NOT EXISTS nano_agent_grants_session
+    ON nano_agent_grants (session_id);
 
-CREATE TABLE IF NOT EXISTS nano_harness_pending_interactions (
+CREATE TABLE IF NOT EXISTS nano_agent_pending_interactions (
     interaction_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     execution_id TEXT NOT NULL,
     status TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_pending_execution
-    ON nano_harness_pending_interactions (session_id, execution_id);
+CREATE INDEX IF NOT EXISTS nano_agent_pending_execution
+    ON nano_agent_pending_interactions (session_id, execution_id);
 
-CREATE TABLE IF NOT EXISTS nano_harness_tool_executions (
+CREATE TABLE IF NOT EXISTS nano_agent_tool_executions (
     execution_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     state TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_tool_executions_session
-    ON nano_harness_tool_executions (session_id, state);
+CREATE INDEX IF NOT EXISTS nano_agent_tool_executions_session
+    ON nano_agent_tool_executions (session_id, state);
 
-CREATE TABLE IF NOT EXISTS nano_harness_session_bindings (
+CREATE TABLE IF NOT EXISTS nano_agent_session_bindings (
     session_id TEXT PRIMARY KEY,
     definition_id TEXT NOT NULL,
     definition_hash TEXT NOT NULL,
     payload TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS nano_harness_audit_events (
+CREATE TABLE IF NOT EXISTS nano_agent_audit_events (
     event_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     seq BIGINT NOT NULL,
     payload TEXT NOT NULL,
     UNIQUE (session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS nano_harness_audit_events_session
-    ON nano_harness_audit_events (session_id, seq);
+CREATE INDEX IF NOT EXISTS nano_agent_audit_events_session
+    ON nano_agent_audit_events (session_id, seq);
 
-CREATE TABLE IF NOT EXISTS nano_harness_audit_meta (
+CREATE TABLE IF NOT EXISTS nano_agent_audit_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
+CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
@@ -108,7 +108,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         client
             .execute(
-                "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+                "INSERT INTO nano_agent_grants (grant_id, session_id, tool_name, payload)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (grant_id) DO UPDATE SET
                     session_id = EXCLUDED.session_id,
@@ -130,7 +130,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT payload FROM nano_harness_grants WHERE session_id = $1",
+                "SELECT payload FROM nano_agent_grants WHERE session_id = $1",
                 &[&session_id],
             )
             .await
@@ -147,7 +147,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let row = client
             .query_opt(
-                "SELECT payload FROM nano_harness_grants WHERE grant_id = $1",
+                "SELECT payload FROM nano_agent_grants WHERE grant_id = $1",
                 &[&grant_id],
             )
             .await
@@ -174,7 +174,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         client
             .execute(
-                "INSERT INTO nano_harness_pending_interactions
+                "INSERT INTO nano_agent_pending_interactions
                     (interaction_id, session_id, execution_id, status, payload)
                  VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (interaction_id) DO UPDATE SET
@@ -208,7 +208,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let row = client
             .query_opt(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = $1 AND execution_id = $2
                  ORDER BY interaction_id DESC
                  LIMIT 1",
@@ -232,7 +232,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = $1 AND execution_id = $2
                  ORDER BY interaction_id DESC",
                 &[&session_id, &execution_id],
@@ -261,7 +261,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let tx = client.transaction().await.map_err(pg_error)?;
         let row = tx
             .query_opt(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE interaction_id = $1 FOR UPDATE",
                 &[&approval_id],
             )
@@ -284,7 +284,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let payload = serde_json::to_string(&consumed)?;
         let updated = tx
             .execute(
-                "UPDATE nano_harness_pending_interactions
+                "UPDATE nano_agent_pending_interactions
                  SET status = $1, payload = $2
                  WHERE interaction_id = $3 AND status = 'pending'",
                 &[&status_str(consumed.status), &payload, &approval_id],
@@ -325,7 +325,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = $1 AND status = 'pending'",
                 &[&session_id],
             )
@@ -345,7 +345,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         client
             .execute(
-                "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+                "INSERT INTO nano_agent_tool_executions (execution_id, session_id, state, payload)
                  VALUES ($1, $2, $3, $4)",
                 &[&record.execution_id, &record.session_id, &state, &payload],
             )
@@ -363,7 +363,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT payload FROM nano_harness_tool_executions WHERE session_id = $1",
+                "SELECT payload FROM nano_agent_tool_executions WHERE session_id = $1",
                 &[&session_id],
             )
             .await
@@ -390,7 +390,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let tx = client.transaction().await.map_err(pg_error)?;
         let updated = tx
             .execute(
-                "UPDATE nano_harness_tool_executions
+                "UPDATE nano_agent_tool_executions
                  SET state = $1, payload = $2
                  WHERE execution_id = $3 AND state = $4",
                 &[&state, &payload, &execution_id, &from_state],
@@ -463,7 +463,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         client
             .execute(
-                "INSERT INTO nano_harness_session_bindings
+                "INSERT INTO nano_agent_session_bindings
                     (session_id, definition_id, definition_hash, payload)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (session_id) DO UPDATE SET
@@ -486,7 +486,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let row = client
             .query_opt(
-                "SELECT payload FROM nano_harness_session_bindings WHERE session_id = $1",
+                "SELECT payload FROM nano_agent_session_bindings WHERE session_id = $1",
                 &[&session_id],
             )
             .await
@@ -510,7 +510,7 @@ impl ExecutionStore for PostgresExecutionStore {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT payload FROM nano_harness_audit_events
+                "SELECT payload FROM nano_agent_audit_events
                  WHERE session_id = $1 ORDER BY seq ASC",
                 &[&session_id],
             )
@@ -541,7 +541,7 @@ impl ExecutionStore for PostgresExecutionStore {
 async fn load_execution(client: &Client, execution_id: &str) -> Result<Option<ToolExecution>> {
     let row = client
         .query_opt(
-            "SELECT payload FROM nano_harness_tool_executions WHERE execution_id = $1",
+            "SELECT payload FROM nano_agent_tool_executions WHERE execution_id = $1",
             &[&execution_id],
         )
         .await
@@ -556,7 +556,7 @@ async fn load_execution(client: &Client, execution_id: &str) -> Result<Option<To
 async fn load_pending(client: &Client, approval_id: &str) -> Result<Option<PendingApproval>> {
     let row = client
         .query_opt(
-            "SELECT payload FROM nano_harness_pending_interactions WHERE interaction_id = $1",
+            "SELECT payload FROM nano_agent_pending_interactions WHERE interaction_id = $1",
             &[&approval_id],
         )
         .await
@@ -584,7 +584,7 @@ fn pg_error(error: tokio_postgres::Error) -> GraphError {
 async fn hmac_key_pg(client: &Client) -> Result<Vec<u8>> {
     let existing = client
         .query_opt(
-            "SELECT value FROM nano_harness_audit_meta WHERE key = 'hmac_key'",
+            "SELECT value FROM nano_agent_audit_meta WHERE key = 'hmac_key'",
             &[],
         )
         .await
@@ -596,7 +596,7 @@ async fn hmac_key_pg(client: &Client) -> Result<Vec<u8>> {
     let key = generate_hmac_key();
     client
         .execute(
-            "INSERT INTO nano_harness_audit_meta (key, value) VALUES ('hmac_key', $1)
+            "INSERT INTO nano_agent_audit_meta (key, value) VALUES ('hmac_key', $1)
              ON CONFLICT (key) DO NOTHING",
             &[&encode_hex_key(&key)],
         )
@@ -608,7 +608,7 @@ async fn hmac_key_pg(client: &Client) -> Result<Vec<u8>> {
 async fn hmac_key_pg_reload(client: &Client) -> Result<Vec<u8>> {
     let row = client
         .query_one(
-            "SELECT value FROM nano_harness_audit_meta WHERE key = 'hmac_key'",
+            "SELECT value FROM nano_agent_audit_meta WHERE key = 'hmac_key'",
             &[],
         )
         .await
@@ -644,7 +644,7 @@ async fn append_audit_pg(
 ) -> Result<AuditEvent> {
     let last = tx
         .query_opt(
-            "SELECT seq, payload FROM nano_harness_audit_events
+            "SELECT seq, payload FROM nano_agent_audit_events
              WHERE session_id = $1 ORDER BY seq DESC LIMIT 1",
             &[&event.session_id],
         )
@@ -665,7 +665,7 @@ async fn append_audit_pg(
         .transpose()?;
     let payload = serde_json::to_string(&event)?;
     tx.execute(
-        "INSERT INTO nano_harness_audit_events (event_id, session_id, seq, payload)
+        "INSERT INTO nano_agent_audit_events (event_id, session_id, seq, payload)
          VALUES ($1, $2, $3, $4)",
         &[&event.event_id, &event.session_id, &seq, &payload],
     )
@@ -679,7 +679,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
         let payload = serde_json::to_string(&record)?;
         let state = record.state.as_str();
         tx.execute(
-            "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+            "INSERT INTO nano_agent_tool_executions (execution_id, session_id, state, payload)
              VALUES ($1, $2, $3, $4)",
             &[&record.execution_id, &record.session_id, &state, &payload],
         )
@@ -690,7 +690,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
         let payload = serde_json::to_string(&pending)?;
         let status = status_str(pending.status);
         tx.execute(
-            "INSERT INTO nano_harness_pending_interactions
+            "INSERT INTO nano_agent_pending_interactions
                 (interaction_id, session_id, execution_id, status, payload)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (interaction_id) DO UPDATE SET
@@ -712,7 +712,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
     for consume in batch.consume_pending {
         let row = tx
             .query_opt(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE interaction_id = $1 FOR UPDATE",
                 &[&consume.approval_id],
             )
@@ -736,7 +736,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
         let status = status_str(consumed.status);
         let updated = tx
             .execute(
-                "UPDATE nano_harness_pending_interactions
+                "UPDATE nano_agent_pending_interactions
                  SET status = $1, payload = $2
                  WHERE interaction_id = $3 AND status = 'pending'",
                 &[&status, &payload, &consume.approval_id],
@@ -750,7 +750,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
     for grant in batch.put_grants {
         let payload = serde_json::to_string(&grant)?;
         tx.execute(
-            "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+            "INSERT INTO nano_agent_grants (grant_id, session_id, tool_name, payload)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (grant_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id,
@@ -769,7 +769,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
     for (grant_id, now_ms) in batch.revoke_grants {
         let row = tx
             .query_opt(
-                "SELECT payload FROM nano_harness_grants WHERE grant_id = $1",
+                "SELECT payload FROM nano_agent_grants WHERE grant_id = $1",
                 &[&grant_id],
             )
             .await
@@ -781,7 +781,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
         grant.revoked_at_ms = Some(now_ms);
         let payload = serde_json::to_string(&grant)?;
         tx.execute(
-            "UPDATE nano_harness_grants SET payload = $1 WHERE grant_id = $2",
+            "UPDATE nano_agent_grants SET payload = $1 WHERE grant_id = $2",
             &[&payload, &grant_id],
         )
         .await
@@ -794,7 +794,7 @@ async fn apply_pg_batch(tx: &tokio_postgres::Transaction<'_>, batch: ExecutionBa
         let from_state = transition.from.as_str();
         let updated = tx
             .execute(
-                "UPDATE nano_harness_tool_executions
+                "UPDATE nano_agent_tool_executions
                  SET state = $1, payload = $2
                  WHERE execution_id = $3 AND state = $4",
                 &[&state, &payload, &transition.execution_id, &from_state],
@@ -822,7 +822,7 @@ async fn insert_checkpoint_pg(
     checkpoint: &CheckpointWrite,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO nano_harness_checkpoints (
+        "INSERT INTO nano_agent_checkpoints (
             thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
             type_tag, checkpoint, metadata_type_tag, metadata, created_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())",

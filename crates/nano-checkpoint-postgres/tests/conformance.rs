@@ -17,7 +17,7 @@ fn unique_prefix(label: &str) -> String {
 }
 
 async fn connect_or_skip() -> Option<(String, PostgresSaver)> {
-    let explicit = std::env::var("NANO_HARNESS_TEST_POSTGRES_URL").ok();
+    let explicit = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok();
     let url = explicit.clone().unwrap_or_else(|| DEFAULT_URL.to_owned());
     match PostgresSaver::connect(&url).await {
         Ok(saver) => Some((url, saver)),
@@ -78,7 +78,7 @@ async fn postgres_saver_migrates_and_exposes_schema() {
         .query(
             "SELECT table_name FROM information_schema.tables
              WHERE table_schema = current_schema()
-               AND table_name LIKE 'nano_harness_checkpoint%'
+               AND table_name LIKE 'nano_agent_checkpoint%'
              ORDER BY table_name",
             &[],
         )
@@ -91,18 +91,28 @@ async fn postgres_saver_migrates_and_exposes_schema() {
     assert_eq!(
         tables,
         vec![
-            "nano_harness_checkpoint_blobs".to_owned(),
-            "nano_harness_checkpoint_migrations".to_owned(),
-            "nano_harness_checkpoint_writes".to_owned(),
-            "nano_harness_checkpoints".to_owned(),
+            "nano_agent_checkpoint_blobs".to_owned(),
+            "nano_agent_checkpoint_migrations".to_owned(),
+            "nano_agent_checkpoint_writes".to_owned(),
+            "nano_agent_checkpoints".to_owned(),
         ]
     );
+    let leftover = client
+        .query(
+            "SELECT table_name FROM information_schema.tables
+             WHERE table_schema = current_schema()
+               AND table_name LIKE 'nano_harness_%'",
+            &[],
+        )
+        .await
+        .expect("query leftover nano_harness tables");
+    assert!(leftover.is_empty());
 
     let columns = client
         .query(
             "SELECT column_name FROM information_schema.columns
              WHERE table_schema = current_schema()
-               AND table_name = 'nano_harness_checkpoints'
+               AND table_name = 'nano_agent_checkpoints'
              ORDER BY ordinal_position",
             &[],
         )
@@ -128,10 +138,7 @@ async fn postgres_saver_migrates_and_exposes_schema() {
     );
 
     let migrations = client
-        .query_one(
-            "SELECT COUNT(*) FROM nano_harness_checkpoint_migrations",
-            &[],
-        )
+        .query_one("SELECT COUNT(*) FROM nano_agent_checkpoint_migrations", &[])
         .await
         .expect("count migrations");
     let count: i64 = migrations.get(0);

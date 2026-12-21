@@ -65,8 +65,8 @@ pub const BASIC_FUNCTIONS: &[&str] = &[
     "not",
 ];
 
-/// Catalog id of nano-harness's extended A2UI catalog (basic plus `Diff`).
-pub const EXTENDED_CATALOG_ID: &str = "https://nano-harness.dev/a2ui/catalogs/extended/v1";
+/// Catalog id of nano-agent's extended A2UI catalog (basic plus `Diff`).
+pub const EXTENDED_CATALOG_ID: &str = "https://nano-agent.dev/a2ui/catalogs/extended/v1";
 
 /// Component names added by [`Catalog::extended`] beyond [`BASIC_COMPONENTS`].
 pub const EXTENDED_COMPONENTS: &[&str] = &["Diff"];
@@ -802,7 +802,7 @@ impl Catalog {
 
     /// The basic catalog plus the declarative `Diff` component.
     ///
-    /// `Diff` is a nano-harness extension component for rewrite/added/from_ctx
+    /// `Diff` is a nano-agent extension component for rewrite/added/from_ctx
     /// highlighting (`lines: [{ text, kind }]` with `kind` one of
     /// `unchanged`, `added`, `removed`, `from_ctx`). Renderers advertise
     /// support through [`RendererCapabilities`] using [`EXTENDED_CATALOG_ID`];

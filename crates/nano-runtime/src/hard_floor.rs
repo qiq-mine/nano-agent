@@ -204,6 +204,8 @@ mod tests {
         assert!(path_hits_hard_floor("/repo/.git/hooks/pre-commit"));
         assert!(path_hits_hard_floor("/repo/.github/workflows/ci.yml"));
         assert!(path_hits_hard_floor("/workspace/mcp.json"));
+        assert!(path_hits_hard_floor("/home/me/.nano-agent/state.sqlite"));
+        assert!(path_hits_hard_floor("/home/me/.nano-harness/state.sqlite"));
         assert!(!path_hits_hard_floor("/workspace/src/main.rs"));
     }
 }

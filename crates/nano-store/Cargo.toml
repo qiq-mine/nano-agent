@@ -1,6 +1,6 @@
 [package]
 name = "nano-store"
-description = "Cross-thread store trait and in-memory backend for nano-harness."
+description = "Cross-thread store trait and in-memory backend for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

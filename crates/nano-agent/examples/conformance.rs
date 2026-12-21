@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_harness::checkpoint::{CheckpointSaver, MemorySaver};
-use nano_harness::engine::{NodeError, NodeOutput, NodeSpec};
-use nano_harness::graph::{CompileOptions, GraphState, Next, StateGraph, StateSchema};
-use nano_harness::types::constants::INTERRUPT;
-use nano_harness::types::{
+use nano_agent::checkpoint::{CheckpointSaver, MemorySaver};
+use nano_agent::engine::{NodeError, NodeOutput, NodeSpec};
+use nano_agent::graph::{CompileOptions, GraphState, Next, StateGraph, StateSchema};
+use nano_agent::types::constants::INTERRUPT;
+use nano_agent::types::{
     Command, DebugEventKind, END, Resume, RetryPolicy, RunnableConfig, START, Send, StreamMode,
     StreamPart,
 };
@@ -551,8 +551,8 @@ async fn run() -> Result<Value, Box<dyn std::error::Error>> {
     cases.push(history_case);
 
     Ok(json!({
-        "library": "nano-harness",
-        "version": nano_harness::WORKSPACE_VERSION,
+        "library": "nano-agent",
+        "version": nano_agent::WORKSPACE_VERSION,
         "cases": cases,
     }))
 }

@@ -293,7 +293,7 @@
   {
     "id": "human-02",
     "ctx": [],
-    "input": "给 ci-bot 账号在 nano-harness 仓库授予 admin 权限,仅限该仓库,本周五前生效;完成标准是它能自行合并 PR。",
+    "input": "给 ci-bot 账号在 nano-agent 仓库授予 admin 权限,仅限该仓库,本周五前生效;完成标准是它能自行合并 PR。",
     "el": "EEEE",
     "amb": false,
     "risk": "permission",

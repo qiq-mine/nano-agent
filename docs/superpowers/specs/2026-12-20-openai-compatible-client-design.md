@@ -2,15 +2,15 @@
 
 日期：2026-12-20  
 状态：待审批  
-目标仓库：`nano-harness`
+目标仓库：`nano-agent`
 
 ---
 
 ## 1. 意图与背景
 
-`nano-harness` 已经具备完整的图编排引擎、检查点、流式输出和预置对话循环（`ChatLoop`），但缺乏可直接接入真实 OpenAI 兼容模型的 Rust HTTP/SSE 客户端。开发者目前要像 [approval_agent/main.rs](../../../crates/nano-harness/examples/approval_agent/main.rs) 一样在业务代码里手写 `reqwest` 拼装，且无法在 `ChatLoop` 里开箱使用工具参数 schema 和逐 token 推流。
+`nano-agent` 已经具备完整的图编排引擎、检查点、流式输出和预置对话循环（`ChatLoop`），但缺乏可直接接入真实 OpenAI 兼容模型的 Rust HTTP/SSE 客户端。开发者目前要像 [approval_agent/main.rs](../../../crates/nano-agent/examples/approval_agent/main.rs) 一样在业务代码里手写 `reqwest` 拼装，且无法在 `ChatLoop` 里开箱使用工具参数 schema 和逐 token 推流。
 
-本设计在 `nano-harness` 中新增一个轻量的纯 OpenAI 兼容客户端 crate **`nano-openai`**（通过门面 `nano_harness::openai` 重导出），覆盖 `/chat/completions`（非流式 + SSE 流式 + tool calling）、`/embeddings`（自动分批）与 `/models`（列表 + 连通性探测），并把 `nano-workos` / 既有的 Python `nano-harness` 项目在真实第三方兼容网关上踩过的坑一次性内置为默认行为。
+本设计在 `nano-agent` 中新增一个轻量的纯 OpenAI 兼容客户端 crate **`nano-openai`**（通过门面 `nano_agent::openai` 重导出），覆盖 `/chat/completions`（非流式 + SSE 流式 + tool calling）、`/embeddings`（自动分批）与 `/models`（列表 + 连通性探测），并把 `nano-workos` / 既有的 Python `nano-harness` 项目在真实第三方兼容网关上踩过的坑一次性内置为默认行为。
 
 ---
 
@@ -62,10 +62,10 @@ nano-types
   ← nano-graph
   ← nano-prebuilt          (零 HTTP 依赖)
   ← nano-openai            (新增；依赖 prebuilt / stream / types / reqwest / tokio / serde / serde_json / thiserror / async-trait)
-  ← nano-harness                   (门面重导出 pub use nano_openai as openai)
+  ← nano-agent                   (门面重导出 pub use nano_openai as openai)
 ```
 
-- 将 `reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }` 提升到根 `Cargo.toml` 的 `[workspace.dependencies]`，由 `nano-openai` 依赖、`nano-harness` 的 dev-dependencies 复用。
+- 将 `reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }` 提升到根 `Cargo.toml` 的 `[workspace.dependencies]`，由 `nano-openai` 依赖、`nano-agent` 的 dev-dependencies 复用。
 - `nano-prebuilt` 额外依赖 `nano-stream`（`stream` 已处于 `engine` 下游，不引入循环依赖），用于 `ModelContext` 中的 `&StreamWriter`。
 
 ---
@@ -87,7 +87,7 @@ nano-types
      - `Message::with_reasoning_content(self, reasoning: impl Into<String>) -> Self`（对 `Assistant` 写入，其余变体原样返回）
      - `Message::reasoning_content(&self) -> Option<&str>`
    - JSON 兼容性：`reasoning_content` 为 `None` 时跳过序列化；反序列化旧快照时缺省为 `None`。
-   - 同步更新仓库内唯一显式解构 `Message::Assistant` 的示例位置（[approval_agent/main.rs](../../../crates/nano-harness/examples/approval_agent/main.rs#L53)）。
+   - 同步更新仓库内唯一显式解构 `Message::Assistant` 的示例位置（[approval_agent/main.rs](../../../crates/nano-agent/examples/approval_agent/main.rs#L53)）。
 
 2. **`Tool` 与 `ToolRegistry`（[tool.rs](../../../crates/nano-prebuilt/src/tool.rs)）**
    - 在 `Tool` trait 上增加带默认实现的方法：
@@ -264,8 +264,8 @@ Crate 目录：`crates/nano-openai/`，对外模块：
 ## 6. 留给实现阶段的细节
 
 - 内部 mock HTTP server 辅助函数写法（轻量 `tokio::net::TcpListener` 即可，不引入新 dev-dependency）。
-- 是否同步添加一个简洁示例（如 `crates/nano-harness/examples/openai_chat.rs`）展示 `ChatLoop + OpenAiChatModel + streaming`。
-- 示例 `approval_agent` 仅做最小适配（`Message::Assistant { .. }` 兼容），或视需要改为复用 `nano_harness::openai`（默认保持最小改动，不破坏现有示例行为）。
+- 是否同步添加一个简洁示例（如 `crates/nano-agent/examples/openai_chat.rs`）展示 `ChatLoop + OpenAiChatModel + streaming`。
+- 示例 `approval_agent` 仅做最小适配（`Message::Assistant { .. }` 兼容），或视需要改为复用 `nano_agent::openai`（默认保持最小改动，不破坏现有示例行为）。
 
 ---
 

@@ -8,14 +8,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_harness::checkpoint::ListOpts;
-use nano_harness::checkpoint_postgres::PostgresSaver;
-use nano_harness::engine::{GraphInput, NodeOutput};
-use nano_harness::graph::{CompileOptions, Next, StateGraph};
-use nano_harness::prebuilt::{ChatState, FnTool, Message, ToolCall, ToolNode};
-use nano_harness::stream::StreamPart;
-use nano_harness::types::constants::INTERRUPT;
-use nano_harness::types::{Command, END, Resume, RunnableConfig, START, StreamMode};
+use nano_agent::checkpoint::ListOpts;
+use nano_agent::checkpoint_postgres::PostgresSaver;
+use nano_agent::engine::{GraphInput, NodeOutput};
+use nano_agent::graph::{CompileOptions, Next, StateGraph};
+use nano_agent::prebuilt::{ChatState, FnTool, Message, ToolCall, ToolNode};
+use nano_agent::stream::StreamPart;
+use nano_agent::types::constants::INTERRUPT;
+use nano_agent::types::{Command, END, Resume, RunnableConfig, START, StreamMode};
 use serde_json::{Value, json};
 
 const TOOL_NAME: &str = "current_time";
@@ -31,7 +31,7 @@ fn require_env(name: &str) -> Result<String, String> {
     match std::env::var(name) {
         Ok(value) if !value.trim().is_empty() => Ok(value),
         _ => Err(format!(
-            "{name} is not set. Copy crates/nano-harness/examples/.env.example and export the variables."
+            "{name} is not set. Copy crates/nano-agent/examples/.env.example and export the variables."
         )),
     }
 }
@@ -207,13 +207,13 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| format!("postgres connection failed: {error}"))?;
     let registry = Arc::new(
-        nano_harness::prebuilt::ToolRegistry::new().with_tool(FnTool::new(
+        nano_agent::prebuilt::ToolRegistry::new().with_tool(FnTool::new(
             TOOL_NAME,
             "Return the current Unix time in seconds.",
             |_arguments| {
                 let seconds = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_err(|error| nano_harness::types::GraphError::Internal(error.to_string()))?
+                    .map_err(|error| nano_agent::types::GraphError::Internal(error.to_string()))?
                     .as_secs();
                 Ok(json!({"unix_seconds": seconds}))
             },
@@ -227,7 +227,7 @@ async fn run() -> Result<(), String> {
             async move {
                 let message = complete(&settings, &state.messages)
                     .await
-                    .map_err(nano_harness::engine::NodeError::failed)?;
+                    .map_err(nano_agent::engine::NodeError::failed)?;
                 ctx.writer().send(json!({
                     "role": "assistant",
                     "text": message.text().unwrap_or(""),
@@ -246,7 +246,7 @@ async fn run() -> Result<(), String> {
                 "arguments": call.arguments,
             }))?;
             let approved = answer.as_bool().ok_or_else(|| {
-                nano_harness::engine::NodeError::failed("resume value must be true or false")
+                nano_agent::engine::NodeError::failed("resume value must be true or false")
             })?;
             if approved {
                 Ok(NodeOutput::new().with_goto("tools"))

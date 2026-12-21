@@ -1,9 +1,9 @@
 //! Streams updates, values, and custom events from a small state graph.
 
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
-use nano_harness::stream::{StreamMode, StreamPart};
-use nano_harness::types::RunnableConfig;
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
+use nano_agent::stream::{StreamMode, StreamPart};
+use nano_agent::types::RunnableConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -20,7 +20,7 @@ impl GraphState for CounterState {
 }
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let compiled = StateGraph::<CounterState>::new()
         .add_node("double", |_ctx, state| {
             Ok(NodeOutput::update("value", json!(state.value * 2)))

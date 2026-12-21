@@ -1,5 +1,5 @@
 [package]
-name = "nano-harness"
+name = "nano-agent"
 description = "Stateful graph orchestration: super-steps, interrupts, and checkpoints."
 readme = "../../README.md"
 version.workspace = true

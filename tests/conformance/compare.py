@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare reference and nano-harness conformance reports."""
+"""Compare reference and nano-agent conformance reports."""
 
 import json
 import sys

@@ -1,6 +1,6 @@
 [package]
 name = "nano-engine"
-description = "Super-step execution engine for nano-harness graphs."
+description = "Super-step execution engine for nano-agent graphs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

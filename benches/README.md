@@ -1,9 +1,9 @@
 # 基准
 
-`run.py` 先跑 `cargo run -p nano-harness --example bench --release`，再跑 `reference_bench.py`，把两边的原始样本写到 `results/`。
+`run.py` 先跑 `cargo run -p nano-agent --example bench --release`，再跑 `reference_bench.py`，把两边的原始样本写到 `results/`。
 
 ```bash
-export NANO_HARNESS_BENCH_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
+export NANO_AGENT_BENCH_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
 export BENCH_PYTHON=/path/to/venv/bin/python
 python benches/run.py
 ```

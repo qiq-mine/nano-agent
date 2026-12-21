@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_harness::checkpoint::CheckpointSaver;
-use nano_harness::checkpoint_sqlite::SqliteSaver;
-use nano_harness::graph::Entrypoint;
-use nano_harness::types::RunnableConfig;
+use nano_agent::checkpoint::CheckpointSaver;
+use nano_agent::checkpoint_sqlite::SqliteSaver;
+use nano_agent::graph::Entrypoint;
+use nano_agent::types::RunnableConfig;
 use serde_json::json;
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

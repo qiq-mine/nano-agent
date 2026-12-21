@@ -247,7 +247,7 @@ async fn sqlite_journal_shares_checkpoint_database_and_survives_reopen() {
     {
         let conn = rusqlite::Connection::open(&path).expect("checkpoint db");
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
+            "CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
                 thread_id TEXT NOT NULL,
                 checkpoint_ns TEXT NOT NULL,
                 checkpoint_id TEXT NOT NULL,
@@ -308,17 +308,18 @@ async fn sqlite_journal_shares_checkpoint_database_and_survives_reopen() {
         .expect("query")
         .map(|row| row.expect("name"))
         .collect();
-    assert!(tables.iter().any(|name| name == "nano_harness_checkpoints"));
+    assert!(tables.iter().any(|name| name == "nano_agent_checkpoints"));
     assert!(
         tables
             .iter()
-            .any(|name| name == "nano_harness_tool_executions")
+            .any(|name| name == "nano_agent_tool_executions")
     );
     assert!(
         tables
             .iter()
-            .any(|name| name == "nano_harness_session_bindings")
+            .any(|name| name == "nano_agent_session_bindings")
     );
+    assert!(tables.iter().all(|name| !name.starts_with("nano_harness_")));
 }
 
 struct FailStartStore {

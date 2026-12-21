@@ -456,7 +456,7 @@ async fn sqlite_batch_rolls_back_journal_pending_audit_and_checkpoint() {
     let conn = rusqlite::Connection::open(&path).expect("inspect");
     let checkpoint_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM nano_harness_checkpoints WHERE checkpoint_id = 'ckpt-1'",
+            "SELECT COUNT(*) FROM nano_agent_checkpoints WHERE checkpoint_id = 'ckpt-1'",
             [],
             |row| row.get(0),
         )
@@ -469,16 +469,13 @@ async fn sqlite_batch_rolls_back_journal_pending_audit_and_checkpoint() {
         .expect("query")
         .map(|row| row.expect("name"))
         .collect();
+    assert!(tables.iter().any(|name| name == "nano_agent_audit_events"));
     assert!(
         tables
             .iter()
-            .any(|name| name == "nano_harness_audit_events")
+            .any(|name| name == "nano_agent_pending_interactions")
     );
-    assert!(
-        tables
-            .iter()
-            .any(|name| name == "nano_harness_pending_interactions")
-    );
+    assert!(tables.iter().all(|name| !name.starts_with("nano_harness_")));
 }
 
 #[tokio::test]
@@ -508,7 +505,7 @@ async fn sqlite_audit_survives_reopen_and_stays_append_only() {
     assert_eq!(events[0].seq, 1);
     let conn = rusqlite::Connection::open(&path).expect("inspect");
     let update = conn.execute(
-        "UPDATE nano_harness_audit_events SET payload = '{}' WHERE seq = 1",
+        "UPDATE nano_agent_audit_events SET payload = '{}' WHERE seq = 1",
         [],
     );
     assert!(update.is_err(), "ledger updates must be rejected");

@@ -1,13 +1,13 @@
 //! Parent chat loop calling a worker chat loop through AgentTool.
 
-use nano_harness::prebuilt::{
+use nano_agent::prebuilt::{
     AgentTool, ChatLoop, ChatState, FnModel, Message, ToolCall, ToolRegistry,
 };
-use nano_harness::types::RunnableConfig;
+use nano_agent::types::RunnableConfig;
 use serde_json::json;
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let worker = ChatLoop::new(
         FnModel::new(|messages: &[Message]| {
             let task = messages

@@ -128,9 +128,9 @@ def interrupt_samples(graph) -> tuple[list[float], list[float], list[float]]:
 
 
 def main() -> None:
-    url = os.environ.get("NANO_HARNESS_BENCH_POSTGRES_URL")
+    url = os.environ.get("NANO_AGENT_BENCH_POSTGRES_URL")
     if not url:
-        raise SystemExit("NANO_HARNESS_BENCH_POSTGRES_URL is required")
+        raise SystemExit("NANO_AGENT_BENCH_POSTGRES_URL is required")
     throughput = invoke_samples(chain(CHAIN_NODES))
     schedule = invoke_samples(one_node())
     memory_puts = time_puts(InMemorySaver(), "memory")

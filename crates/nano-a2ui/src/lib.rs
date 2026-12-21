@@ -1,9 +1,9 @@
-//! A2UI protocol types and bridge for nano-harness.
+//! A2UI protocol types and bridge for nano-agent.
 //!
 //! This crate is the agent-side half of [A2UI](https://a2ui.org): it defines
 //! the v1.0 wire messages exchanged with a client renderer and, in later
 //! modules, validates them against a catalog, builds surfaces, tracks them
-//! across graph runs, and bridges them into nano-harness streaming and
+//! across graph runs, and bridges them into nano-agent streaming and
 //! interrupts. The renderer itself (web/mobile widgets) lives on the client.
 //!
 //! ```

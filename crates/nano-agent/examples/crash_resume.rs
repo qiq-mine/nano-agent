@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use nano_harness::checkpoint_postgres::PostgresSaver;
-use nano_harness::engine::{GraphInput, NodeOutput};
-use nano_harness::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
-use nano_harness::types::constants::INTERRUPT;
-use nano_harness::types::{Command, END, Resume, RunnableConfig, START};
+use nano_agent::checkpoint_postgres::PostgresSaver;
+use nano_agent::engine::{GraphInput, NodeOutput};
+use nano_agent::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
+use nano_agent::types::constants::INTERRUPT;
+use nano_agent::types::{Command, END, Resume, RunnableConfig, START};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -67,8 +67,8 @@ fn args() -> Args {
             }
         }
     }
-    let url = std::env::var("NANO_HARNESS_TEST_POSTGRES_URL")
-        .or_else(|_| std::env::var("NANO_HARNESS_CRASH_POSTGRES_URL"))
+    let url = std::env::var("NANO_AGENT_TEST_POSTGRES_URL")
+        .or_else(|_| std::env::var("NANO_AGENT_CRASH_POSTGRES_URL"))
         .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into());
     Args {
         effects: effects.unwrap_or_else(|| PathBuf::from("effects.log")),
@@ -99,10 +99,7 @@ fn record(path: &std::path::Path, name: &str) {
 fn step(
     name: &'static str,
     path: PathBuf,
-) -> impl Fn(
-    &nano_harness::engine::NodeContext,
-    RunState,
-) -> nano_harness::engine::NodeResult<NodeOutput>
+) -> impl Fn(&nano_agent::engine::NodeContext, RunState) -> nano_agent::engine::NodeResult<NodeOutput>
 + Send
 + Sync
 + 'static {
