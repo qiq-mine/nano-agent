@@ -836,10 +836,12 @@ dependencies = [
  "nano-store",
  "nano-stream",
  "nano-types",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

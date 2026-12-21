@@ -21,6 +21,8 @@ use crate::builtin::{
     PolicyMiddleware, Principal, SubAgentMiddleware, SubAgentSpec, SummarizationConfig,
     SummarizationMiddleware, TodoListMiddleware,
 };
+use crate::clock::{Clock, SystemClock};
+use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
 use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
@@ -43,6 +45,8 @@ pub struct DeepAgentBuilder {
     workspace_roots: Vec<String>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
     store: Option<Arc<dyn Store>>,
+    execution_store: Option<Arc<dyn ExecutionStore>>,
+    clock: Option<Arc<dyn Clock>>,
     max_steps: usize,
     defaults: bool,
 }
@@ -65,6 +69,8 @@ impl DeepAgentBuilder {
             workspace_roots: Vec::new(),
             checkpointer: None,
             store: None,
+            execution_store: None,
+            clock: None,
             max_steps: 32,
             defaults: false,
         }
@@ -148,6 +154,18 @@ impl DeepAgentBuilder {
         self
     }
 
+    /// Attaches the execution store used for grants and approvals.
+    pub fn execution_store(mut self, store: Arc<dyn ExecutionStore>) -> Self {
+        self.execution_store = Some(store);
+        self
+    }
+
+    /// Overrides the clock used for grant and approval expiry.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Sets the recursion limit.
     pub fn max_steps(mut self, limit: usize) -> Self {
         self.max_steps = limit;
@@ -206,7 +224,18 @@ impl DeepAgentBuilder {
         if self.policy_bypass {
             policy = policy.with_bypass(true);
         }
-        let mut middleware = PolicyMiddleware::new(policy).with_descriptors(descriptors);
+        let execution_store = self
+            .execution_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(MemoryExecutionStore::new()) as Arc<dyn ExecutionStore>);
+        let clock = self
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
+        let mut middleware = PolicyMiddleware::new(policy)
+            .with_descriptors(descriptors)
+            .with_execution_store(execution_store)
+            .with_clock(clock);
         middleware = middleware.with_context(PolicyContext {
             principal: self.principal.clone(),
             workspace_roots: self.workspace_roots.clone(),

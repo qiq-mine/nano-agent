@@ -169,9 +169,15 @@ async fn policy_ask_triggers_interrupt_and_resumes_approve_edit_reject() {
         .await
         .expect("pause");
     assert!(paused.get("__interrupt__").is_some());
+    let payload = &paused["__interrupt__"][0]["value"];
     let resumed = compiled
         .invoke(
-            Command::resume(Resume::single(json!({ "action": "approve" }))),
+            Command::resume(Resume::single(json!({
+                "approval_id": payload["approval_id"],
+                "nonce": payload["nonce"],
+                "args_hash": payload["args_hash"],
+                "action": "approve",
+            }))),
             &RunnableConfig::new().with_thread_id("ask-approve"),
         )
         .await
