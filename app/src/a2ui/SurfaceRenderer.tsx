@@ -61,22 +61,22 @@ function DiffBlock({ title, lines }: { title?: string; lines: DiffLine[] }) {
     <div className="dark-chrome-surface overflow-hidden border border-white/10">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
         <div className="flex items-center gap-2.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-[#cc785c]" />
-          <span className="font-mono-code text-[13px] font-medium text-[#faf9f5]">
+          <span className="h-2.5 w-2.5 rounded-full bg-[#6e6c64]" />
+          <span className="font-mono-code text-[13px] font-medium text-[#f2f0ea]">
             {title ?? 'Diff'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono-code text-[#a09d96]">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#5db8a6]" />
+            <span className="h-2 w-2 rounded-full bg-[#5b8dd6]" />
             from_ctx 上下文展开
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#cc785c]" />
+            <span className="h-2 w-2 rounded-full bg-[#1f8a65]" />
             added 待确认补充
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#c64545]" />
+            <span className="h-2 w-2 rounded-full bg-[#cf2d56]" />
             removed 原文/卡点
           </span>
         </div>
@@ -89,27 +89,27 @@ function DiffBlock({ title, lines }: { title?: string; lines: DiffLine[] }) {
             { row: string; gutter: string; badge?: { label: string; cls: string } }
           > = {
             unchanged: {
-              row: 'text-[#faf9f5]',
+              row: 'text-[#f2f0ea]',
               gutter: ' ',
             },
             removed: {
-              row: 'bg-[#c64545]/18 text-[#f4b6b6]',
+              row: 'bg-[#cf2d56]/20 text-[#f4a9bc]',
               gutter: '-',
             },
             added: {
-              row: 'bg-[#cc785c]/22 text-[#fbd2c2]',
+              row: 'bg-[#1f8a65]/25 text-[#8fd8b8]',
               gutter: '+',
               badge: {
                 label: 'ADDED',
-                cls: 'bg-[#cc785c] text-white',
+                cls: 'bg-[#1f8a65] text-white',
               },
             },
             from_ctx: {
-              row: 'bg-[#5db8a6]/18 text-[#9ce5d6]',
+              row: 'bg-[#5b8dd6]/18 text-[#a9c3ef]',
               gutter: '↳',
               badge: {
                 label: 'FROM_CTX',
-                cls: 'bg-[#5db8a6]/25 text-[#9ce5d6] border border-[#5db8a6]/40',
+                cls: 'bg-[#5b8dd6]/25 text-[#a9c3ef] border border-[#5b8dd6]/40',
               },
             },
           };
@@ -119,7 +119,7 @@ function DiffBlock({ title, lines }: { title?: string; lines: DiffLine[] }) {
               key={`${index}-${line.kind}`}
               className={`flex items-start gap-3 px-4 py-1.5 ${cfg.row}`}
             >
-              <span className="w-5 shrink-0 select-none text-right text-[#8e8b82]">
+              <span className="w-5 shrink-0 select-none text-right text-[#6e6c64]">
                 {index + 1}
               </span>
               <span className="w-3 shrink-0 select-none font-semibold">{cfg.gutter}</span>
@@ -174,7 +174,7 @@ export function SurfaceRenderer({
 
   if (whitelistError) {
     return (
-      <div className="rounded-xl border border-[#c64545]/40 bg-[#c64545]/10 p-6 text-[#c64545]">
+      <div className="rounded-xl border border-[var(--color-error)]/40 bg-[var(--color-error)]/10 p-6 text-[var(--color-error)]">
         <div className="flex items-center gap-2 font-medium">
           <AlertCircle size={18} />
           <span>A2UI 组件白名单校验失败</span>
@@ -244,7 +244,7 @@ export function SurfaceRenderer({
         return (
           <div
             key={comp.id}
-            className="rounded-xl border border-[#e6dfd8] bg-[#faf9f5] p-6"
+            className="rounded-xl border border-[var(--color-hairline)] bg-[var(--color-surface-card)] p-6"
           >
             {renderNode(childId)}
           </div>
@@ -252,7 +252,7 @@ export function SurfaceRenderer({
       }
 
       case 'Divider':
-        return <Separator key={comp.id} className="my-1 bg-[#e6dfd8]" />;
+        return <Separator key={comp.id} className="my-1 bg-[var(--color-hairline)]" />;
 
       case 'Text': {
         const text = readStringValue(comp.text, dataModel);
@@ -261,7 +261,7 @@ export function SurfaceRenderer({
           return (
             <h3
               key={comp.id}
-              className="font-display text-[26px] leading-[1.2] tracking-[-0.015em] text-[#141413]"
+              className="text-[26px] font-semibold leading-[1.2] tracking-[-0.015em] text-[var(--color-ink)]"
             >
               {text}
             </h3>
@@ -269,13 +269,13 @@ export function SurfaceRenderer({
         }
         if (variant === 'caption') {
           return (
-            <p key={comp.id} className="text-[13px] font-medium text-[#6c6a64]">
+            <p key={comp.id} className="text-[13px] font-medium text-[var(--color-muted)]">
               {text}
             </p>
           );
         }
         return (
-          <p key={comp.id} className="text-[15px] leading-relaxed text-[#3d3d3a]">
+          <p key={comp.id} className="text-[15px] leading-relaxed text-[var(--color-body)]">
             {text}
           </p>
         );
@@ -300,18 +300,18 @@ export function SurfaceRenderer({
             className="flex flex-col gap-2"
           >
             {label ? (
-              <Label className="text-[14px] font-medium text-[#252523]">{label}</Label>
+              <Label className="text-[14px] font-medium text-[var(--color-ink)]">{label}</Label>
             ) : null}
             {variant === 'longText' ? (
               <TextArea
                 rows={3}
                 placeholder={placeholder}
-                className="editorial-input w-full resize-y px-3.5 py-2.5 text-[15px] text-[#141413] placeholder:text-[#8e8b82]"
+                className="editorial-input w-full resize-y px-3.5 py-2.5 text-[15px] text-[var(--color-ink)] placeholder:text-[var(--color-muted-soft)]"
               />
             ) : (
               <Input
                 placeholder={placeholder}
-                className="editorial-input h-10 w-full px-3.5 text-[15px] text-[#141413] placeholder:text-[#8e8b82]"
+                className="editorial-input h-10 w-full px-3.5 text-[15px] text-[var(--color-ink)] placeholder:text-[var(--color-muted-soft)]"
               />
             )}
           </TextField>
@@ -334,9 +334,9 @@ export function SurfaceRenderer({
             {label ? (
               <label
                 htmlFor={comp.id}
-                className="flex items-center gap-1.5 text-[14px] font-medium text-[#252523]"
+                className="flex items-center gap-1.5 text-[14px] font-medium text-[var(--color-ink)]"
               >
-                <Calendar size={14} className="text-[#cc785c]" />
+                <Calendar size={14} className="text-[var(--color-muted)]" />
                 <span>{label}</span>
               </label>
             ) : null}
@@ -347,7 +347,7 @@ export function SurfaceRenderer({
               onChange={(e) => {
                 if (binding) updatePath(binding, e.target.value);
               }}
-              className="editorial-input h-10 w-full px-3.5 font-mono-code text-[14px] text-[#141413]"
+              className="editorial-input h-10 w-full px-3.5 font-mono-code text-[14px] text-[var(--color-ink)]"
             />
           </div>
         );
@@ -365,8 +365,8 @@ export function SurfaceRenderer({
           return (
             <div key={comp.id} className="flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[14px] font-medium text-[#252523]">{label}</span>
-                <span className="font-mono-code text-[12px] text-[#6c6a64]">
+                <span className="text-[14px] font-medium text-[var(--color-ink)]">{label}</span>
+                <span className="font-mono-code text-[12px] text-[var(--color-muted)]">
                   已选 {selected.length} / {options.length}
                 </span>
               </div>
@@ -387,11 +387,11 @@ export function SurfaceRenderer({
                       value={opt.value}
                       className={`flex cursor-pointer items-center gap-3 rounded-lg border px-3.5 py-2.5 transition-colors ${
                         isChecked
-                          ? 'border-[#cc785c] bg-[#cc785c]/8 text-[#141413]'
-                          : 'border-[#e6dfd8] bg-[#faf9f5] text-[#3d3d3a]'
+                          ? 'border-[var(--color-ink)] bg-[var(--color-surface-strong)] text-[var(--color-ink)]'
+                          : 'border-[var(--color-hairline)] bg-[var(--color-surface-card)] text-[var(--color-body)]'
                       }`}
                     >
-                      <Checkbox.Control className="flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[#c8bfb4] bg-[#faf9f5] data-[selected=true]:border-[#cc785c] data-[selected=true]:bg-[#cc785c] data-[selected=true]:text-white">
+                      <Checkbox.Control className="flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[var(--color-hairline-strong)] bg-[var(--color-surface-card)] data-[selected=true]:border-[var(--color-ink)] data-[selected=true]:bg-[var(--color-ink)] data-[selected=true]:text-white">
                         <Checkbox.Indicator>
                           {({ isSelected }) => (isSelected ? <Check size={12} /> : null)}
                         </Checkbox.Indicator>
@@ -410,7 +410,7 @@ export function SurfaceRenderer({
         const currentSingle = selected[0] ?? '';
         return (
           <div key={comp.id} className="flex flex-col gap-2.5">
-            <span className="text-[14px] font-medium text-[#252523]">{label}</span>
+            <span className="text-[14px] font-medium text-[var(--color-ink)]">{label}</span>
             <RadioGroup
               value={currentSingle}
               onChange={(val) => {
@@ -428,12 +428,12 @@ export function SurfaceRenderer({
                     value={opt.value}
                     className={`flex cursor-pointer items-center gap-3 rounded-lg border px-4 py-3 transition-colors ${
                       isSelected
-                        ? 'border-[#cc785c] bg-[#cc785c]/8 text-[#141413]'
-                        : 'border-[#e6dfd8] bg-[#faf9f5] text-[#3d3d3a]'
+                        ? 'border-[var(--color-ink)] bg-[var(--color-surface-strong)] text-[var(--color-ink)]'
+                        : 'border-[var(--color-hairline)] bg-[var(--color-surface-card)] text-[var(--color-body)]'
                     }`}
                   >
-                    <Radio.Control className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-[#c8bfb4] bg-[#faf9f5] data-[selected=true]:border-[#cc785c]">
-                      <Radio.Indicator className="h-2 w-2 rounded-full bg-[#cc785c]" />
+                    <Radio.Control className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-[var(--color-hairline-strong)] bg-[var(--color-surface-card)] data-[selected=true]:border-[var(--color-ink)]">
+                      <Radio.Indicator className="h-2 w-2 rounded-full bg-[var(--color-ink)]" />
                     </Radio.Control>
                     <Radio.Content className="font-mono-code text-[14px]">
                       {optLabel}
@@ -459,12 +459,12 @@ export function SurfaceRenderer({
             }}
             className="flex items-center gap-2.5"
           >
-            <Checkbox.Control className="flex h-4 w-4 items-center justify-center rounded border border-[#c8bfb4] bg-[#faf9f5] data-[selected=true]:border-[#cc785c] data-[selected=true]:bg-[#cc785c] data-[selected=true]:text-white">
+            <Checkbox.Control className="flex h-4 w-4 items-center justify-center rounded border border-[var(--color-hairline-strong)] bg-[var(--color-surface-card)] data-[selected=true]:border-[var(--color-ink)] data-[selected=true]:bg-[var(--color-ink)] data-[selected=true]:text-white">
               <Checkbox.Indicator>
                 {({ isSelected }) => (isSelected ? <Check size={12} /> : null)}
               </Checkbox.Indicator>
             </Checkbox.Control>
-            <Checkbox.Content className="text-[14px] text-[#252523]">{label}</Checkbox.Content>
+            <Checkbox.Content className="text-[14px] text-[var(--color-ink)]">{label}</Checkbox.Content>
           </Checkbox>
         );
       }
@@ -485,10 +485,10 @@ export function SurfaceRenderer({
 
         const buttonClasses =
           variant === 'primary'
-            ? 'h-10 rounded-lg bg-[#cc785c] px-5 text-[14px] font-medium text-white active:bg-[#a9583e]'
+            ? 'wb-btn-approve h-10 cursor-pointer px-5 text-[14px] font-medium'
             : variant === 'borderless'
-              ? 'h-10 rounded-lg bg-transparent px-4 text-[14px] font-medium text-[#6c6a64] active:text-[#141413]'
-              : 'h-10 rounded-lg border border-[#e6dfd8] bg-[#faf9f5] px-5 text-[14px] font-medium text-[#141413] active:bg-[#e8e0d2]';
+              ? 'h-10 rounded-lg bg-transparent px-4 text-[14px] font-medium text-[var(--color-muted)] active:text-[var(--color-ink)]'
+              : 'h-10 rounded-lg border border-[var(--color-hairline)] bg-[var(--color-surface-card)] px-5 text-[14px] font-medium text-[var(--color-ink)] active:bg-[var(--color-surface-strong)]';
 
         return (
           <Button
@@ -508,19 +508,19 @@ export function SurfaceRenderer({
   };
 
   return (
-    <div className="rounded-xl border border-[#e6dfd8] bg-[#efe9de] p-6 sm:p-8">
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[#e6dfd8] pb-4">
+    <div className="rounded-xl border border-[var(--color-hairline-strong)] bg-[var(--color-surface-card)] p-6 sm:p-8">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-hairline)] pb-4">
         <div className="flex items-center gap-2">
-          <ShieldCheck size={16} className="text-[#cc785c]" />
-          <span className="font-mono-code text-[12px] font-medium text-[#6c6a64]">
-            surfaceId: <strong className="text-[#141413]">{surfaceId}</strong>
+          <ShieldCheck size={16} className="text-[var(--color-muted)]" />
+          <span className="font-mono-code text-[12px] font-medium text-[var(--color-muted)]">
+            surfaceId: <strong className="text-[var(--color-ink)]">{surfaceId}</strong>
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Chip
             size="sm"
             variant="soft"
-            className="rounded-full bg-[#faf9f5] px-2.5 font-mono-code text-[11px] text-[#3d3d3a]"
+            className="rounded-full bg-[var(--color-surface-card)] px-2.5 font-mono-code text-[11px] text-[var(--color-body)]"
           >
             {catalogId === EXTENDED_CATALOG_ID ? 'extended/v1 (Diff)' : 'basic/v1.0'}
           </Chip>
@@ -528,7 +528,7 @@ export function SurfaceRenderer({
             <Chip
               size="sm"
               variant="soft"
-              className="rounded-full bg-[#cc785c]/15 px-2.5 font-mono-code text-[11px] text-[#a9583e]"
+              className="rounded-full bg-[var(--color-warning)]/12 px-2.5 font-mono-code text-[11px] text-[var(--color-warning)]"
             >
               interrupt: {interrupt.value.kind}
             </Chip>
@@ -541,7 +541,7 @@ export function SurfaceRenderer({
       {error ? (
         <div
           role="alert"
-          className="mt-5 flex items-start gap-2.5 rounded-lg border border-[#c64545]/40 bg-[#c64545]/10 px-4 py-3 text-[14px] text-[#a22f2f]"
+          className="mt-5 flex items-start gap-2.5 rounded-lg border border-[var(--color-error)]/40 bg-[var(--color-error)]/10 px-4 py-3 text-[14px] text-[#a22f2f]"
         >
           <AlertCircle size={17} className="mt-0.5 shrink-0" />
           <span>{error}</span>

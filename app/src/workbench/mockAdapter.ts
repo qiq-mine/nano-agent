@@ -8,7 +8,6 @@ import {
   USAGE,
 } from './mockData';
 import type {
-  Approval,
   DecideInput,
   SendMessageInput,
   Session,
@@ -144,7 +143,6 @@ export class MockWorkbenchAdapter implements WorkbenchAdapter {
       const approval = draft.approvals.find((a) => a.approval_id === input.approval_id);
       if (!approval || approval.status !== 'pending') return;
 
-      const command = input.edited_command?.trim() || approval.command;
       approval.status = input.decision === 'allow' ? 'approved' : 'rejected';
       approval.decided_at = new Date().toISOString();
       approval.decided_by = input.principal;

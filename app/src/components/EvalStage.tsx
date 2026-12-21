@@ -64,7 +64,7 @@ export function EvalStage({ session, runError, onAction }: EvalStageProps) {
     return (
       <div className="flex min-h-[420px] flex-col items-center justify-center rounded-xl border border-dashed border-[#e6dfd8] bg-[#f5f0e8]/60 p-10 text-center">
         <Sparkles size={28} className="text-[#cc785c]" />
-        <h3 className="mt-4 font-display text-[28px] tracking-[-0.015em] text-[#141413]">
+        <h3 className="mt-4 text-[28px] font-semibold tracking-[-0.015em] text-[#141413]">
           等待输入进入门禁
         </h3>
         <p className="mt-2 max-w-md text-[15px] text-[#6c6a64]">
@@ -177,7 +177,7 @@ export function EvalStage({ session, runError, onAction }: EvalStageProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 text-[#246b34]">
               <CheckCircle2 size={20} />
-              <h3 className="font-display text-[26px] tracking-[-0.015em] text-[#141413]">
+              <h3 className="text-[26px] font-semibold tracking-[-0.015em] text-[#141413]">
                 已批准 · 可派发执行图
               </h3>
             </div>
@@ -200,7 +200,7 @@ export function EvalStage({ session, runError, onAction }: EvalStageProps) {
         <div className="rounded-xl border border-[#c64545]/40 bg-[#faf9f5] p-6 sm:p-8">
           <div className="flex items-center gap-2.5 text-[#a22f2f]">
             <XCircle size={20} />
-            <h3 className="font-display text-[26px] tracking-[-0.015em] text-[#141413]">
+            <h3 className="text-[26px] font-semibold tracking-[-0.015em] text-[#141413]">
               任务已被人工驳回 · 未派发执行
             </h3>
           </div>

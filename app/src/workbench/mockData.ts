@@ -5,6 +5,7 @@ import type {
 import type {
   Approval,
   AuditEntry,
+  DiffLineSpec,
   EvalRow,
   TraceSpan,
   Transcript,
@@ -15,8 +16,6 @@ import type {
  * 示例数据（UI 上标注「示例数据」）：对齐 nano-runtime 治理概念，
  * 后续由 HTTP/SSE adapter 替换，字段命名与运行时保持一致。
  */
-
-const BASE_TS = '2026-12-21T10:02:00Z';
 
 export const DEMO_PRINCIPAL = 'reviewer@nano-agent';
 
@@ -101,7 +100,7 @@ const A2UI_GRANT_SURFACE: AgentMessage = {
   },
 };
 
-const POLICY_DIFF = [
+const POLICY_DIFF: DiffLineSpec[] = [
   { text: 'impl ApprovalPolicy {', kind: 'unchanged' },
   { text: '-    grant_scope: GrantScope::PerSession,', kind: 'removed' },
   { text: '+    grant_scope: GrantScope::ThisTurn,', kind: 'added' },
@@ -188,6 +187,7 @@ export const TRANSCRIPTS: Record<string, Transcript> = {
         status: 'completed',
         raw_output:
           'plan: policy.rs#grant_scope / policy.rs#network_default / policy.rs#permanent_confirm\nverify: cargo test --workspace (gated)',
+        blocked_by_approval: null,
       },
       {
         run_id: 'run-02',
@@ -198,6 +198,7 @@ export const TRANSCRIPTS: Record<string, Transcript> = {
         duration_ms: 800,
         status: 'completed',
         raw_output: 'read ok: crates/nano-runtime/src/policy.rs 214 lines',
+        blocked_by_approval: null,
       },
       {
         run_id: 'run-03',
@@ -208,6 +209,7 @@ export const TRANSCRIPTS: Record<string, Transcript> = {
         duration_ms: 640,
         status: 'completed',
         raw_output: 'patch ok: policy.rs +3 -1',
+        blocked_by_approval: null,
       },
       {
         run_id: 'run-04',
@@ -266,6 +268,7 @@ export const TRANSCRIPTS: Record<string, Transcript> = {
         duration_ms: 2300,
         status: 'completed',
         raw_output: 'tar ok: audit-bundle.tar.gz 12.4 MB',
+        blocked_by_approval: null,
       },
       {
         run_id: 'run-12',

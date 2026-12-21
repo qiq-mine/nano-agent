@@ -100,11 +100,9 @@ function PlanCard({ todos }: { todos: Transcript['plan'] }) {
 function A2uiCard({
   transcript,
   onSubmit,
-  busy,
 }: {
   transcript: Transcript;
   onSubmit: () => void;
-  busy: boolean;
 }) {
   const a2ui = transcript.a2ui;
   const [submitted, setSubmitted] = useState(false);
@@ -207,7 +205,6 @@ export function TranscriptView({
 
           <A2uiCard
             transcript={transcript}
-            busy={busy}
             onSubmit={() => {
               void actions.submitA2ui({ session_id: session.session_id, submitted_by: principal });
             }}

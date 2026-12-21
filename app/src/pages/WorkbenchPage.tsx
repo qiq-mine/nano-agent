@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Inbox, Menu, PanelRightOpen, X } from 'lucide-react';
 import { createWorkbenchAdapter } from '../workbench/mockAdapter';
+import type { WorkbenchActions } from '../workbench/types';
 import { useWorkbenchSnapshot } from '../workbench/useWorkbench';
 import type { SandboxBoundary } from '../workbench/types';
 import { CommandPalette, type WorkbenchView } from '../components/workbench/CommandPalette';
@@ -58,6 +59,38 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
   const [rightDrawer, setRightDrawer] = useState(false);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
 
+  /* 带 busy 状态的 actions 代理：界面层统一从这里调 adapter */
+  const actions = useMemo<WorkbenchActions>(
+    () => ({
+      selectSession: (id) => adapter.selectSession(id),
+      sendMessage: async (input) => {
+        setBusy(true);
+        try {
+          await adapter.sendMessage(input);
+        } finally {
+          setBusy(false);
+        }
+      },
+      decide: async (input) => {
+        setBusy(true);
+        try {
+          await adapter.decide(input);
+        } finally {
+          setBusy(false);
+        }
+      },
+      submitA2ui: async (input) => {
+        setBusy(true);
+        try {
+          await adapter.submitA2ui(input);
+        } finally {
+          setBusy(false);
+        }
+      },
+    }),
+    [adapter],
+  );
+
   const selectedSession = useMemo(
     () =>
       state.sessions.find((s) => s.session_id === state.selected_session_id) ??
@@ -104,16 +137,6 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
     [adapter, navigate, state.approvals, state.selected_session_id],
   );
 
-  const handleDecide = useCallback(
-    (input: Parameters<typeof adapter.decide>[0]) => {
-      setBusy(true);
-      void adapter
-        .decide(input)
-        .finally(() => setBusy(false));
-    },
-    [adapter],
-  );
-
   const rightPanel = (
     <RightPanel
       approvals={state.approvals.filter((a) => a.session_id === selectedSession.session_id)}
@@ -121,7 +144,7 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
       usage={state.usage[selectedSession.session_id]}
       principal={principal}
       busy={busy}
-      actions={adapter}
+      actions={actions}
       highlightedApprovalId={highlightedApprovalId}
     />
   );
@@ -132,7 +155,7 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
         return (
           <InboxView
             approvals={state.approvals}
-            actions={adapter}
+            actions={actions}
             principal={principal}
             busy={busy}
             highlightedApprovalId={highlightedApprovalId}
@@ -156,7 +179,7 @@ export function WorkbenchPage({ route, principal, onPrincipalChange }: Workbench
           <TranscriptView
             session={selectedSession}
             transcript={transcript}
-            actions={adapter}
+            actions={actions}
             principal={principal}
             busy={busy}
           />
