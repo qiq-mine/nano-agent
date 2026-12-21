@@ -70,7 +70,7 @@ pub use nano_prebuilt as prebuilt;
 pub use nano_provider as provider;
 /// Product runtime: middleware, workspace backends, and deep agent sessions.
 pub use nano_runtime as runtime;
-/// API/worker service layer with leased durable jobs and environment lifecycle.
+/// API/worker service layer with leased durable jobs, stable HTTP/SSE API, and environment lifecycle.
 pub use nano_service as service;
 /// Cross-thread store trait and memory backend.
 pub use nano_store as store;

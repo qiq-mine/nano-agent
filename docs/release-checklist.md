@@ -40,3 +40,5 @@ cargo publish -p <crate-name> --dry-run --locked --registry crates-io
 确认包名、许可证（现在是 Apache-2.0）和这份清单之后，再按顺序去掉 `--dry-run`。不要跳步，也不要先发门面。
 
 `nano-agent` 的 readme 指向仓库根目录的 `README.md`。
+
+TypeScript SDK 不在 crates.io 发布；发布前运行 `cd sdk/typescript && npm ci && npm run typecheck && npm test`（依赖变更时先用 `npm install` 更新已提交的 `package-lock.json`）。`@nano-agent/sdk` 若发布到 npm，发布前需另行复核包名与 registry 配置。

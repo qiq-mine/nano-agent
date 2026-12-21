@@ -11,7 +11,13 @@ categories = ["asynchronous", "web-programming"]
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nano-runtime.workspace = true
+nano-stream.workspace = true
 nano-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +28,7 @@ tokio-postgres.workspace = true
 [dev-dependencies]
 nano-checkpoint.workspace = true
 nano-prebuilt.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
