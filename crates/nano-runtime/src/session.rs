@@ -1,6 +1,7 @@
 //! Session facade over thread identifiers, checkpoints, and store.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nano_checkpoint::ListOpts;
 use nano_store::Store;
@@ -9,7 +10,10 @@ use nano_types::{Command, Result, RunnableConfig, StateSnapshot};
 use serde_json::json;
 
 use crate::agent::DeepAgent;
-use crate::approval::{ApprovalResponse, PendingApproval};
+use crate::approval::{
+    ApprovalResponse, PendingApproval, PendingInteraction, PendingQuestion, QuestionRequest,
+    QuestionResponse,
+};
 use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity};
 use crate::builtin::Principal;
 use crate::definition::{
@@ -352,6 +356,190 @@ impl Session {
     /// Returns pending approval interactions for this session.
     pub async fn pending(&self) -> Result<Vec<PendingApproval>> {
         self.agent.execution_store().list_pending(&self.id).await
+    }
+
+    /// Returns pending approvals and questions for this session.
+    pub async fn pending_interactions(&self) -> Result<Vec<PendingInteraction>> {
+        let approvals = self
+            .agent
+            .execution_store()
+            .list_pending(&self.id)
+            .await?
+            .into_iter()
+            .map(|pending| PendingInteraction::ToolApproval(Box::new(pending)));
+        let questions = self
+            .pending_questions()
+            .await?
+            .into_iter()
+            .map(|question| PendingInteraction::Question(Box::new(question)));
+        let mut interactions: Vec<PendingInteraction> = approvals.chain(questions).collect();
+        interactions.sort_by(|left, right| {
+            left.expires_at_ms()
+                .cmp(&right.expires_at_ms())
+                .then_with(|| left.id().cmp(right.id()))
+        });
+        Ok(interactions)
+    }
+
+    /// Returns pending questions for this session, marking stale ones expired.
+    pub async fn pending_questions(&self) -> Result<Vec<PendingQuestion>> {
+        let now_ms = self.agent.clock().now_ms();
+        let questions = self
+            .agent
+            .execution_store()
+            .list_questions(&self.id)
+            .await?;
+        let mut active = Vec::new();
+        for mut question in questions {
+            if now_ms >= question.expires_at_ms {
+                question.status = crate::approval::QuestionStatus::Expired;
+                self.agent.execution_store().put_question(question).await?;
+            } else {
+                active.push(question);
+            }
+        }
+        Ok(active)
+    }
+
+    /// Creates a pending question for the application/user to answer.
+    pub async fn ask_question(&self, request: QuestionRequest) -> Result<PendingQuestion> {
+        static QUESTION_COUNTER: AtomicU64 = AtomicU64::new(1);
+        if request.question.trim().is_empty() {
+            return Err(nano_types::GraphError::QuestionInvalid(
+                "question text must not be empty".into(),
+            ));
+        }
+        let now_ms = self.agent.clock().now_ms();
+        let submission_id = self
+            .binding()
+            .await?
+            .and_then(|binding| binding.submission_id)
+            .unwrap_or_default();
+        let sequence = QUESTION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let question_id = format!(
+            "q-{}-{sequence}",
+            crate::canonical::sha256_hex(
+                format!("{}:{}:{now_ms}", self.id, submission_id).as_bytes()
+            )
+        );
+        let question = PendingQuestion::new(
+            question_id,
+            self.id.clone(),
+            submission_id.clone(),
+            request,
+            now_ms,
+        );
+        self.agent
+            .execution_store()
+            .put_question(question.clone())
+            .await?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::QuestionAsked,
+            &AuditIdentity {
+                actor: self.agent.principal().clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                policy_version: crate::audit::DEFAULT_POLICY_VERSION.into(),
+            },
+            self.id.clone(),
+            now_ms,
+            "ask_question",
+            "application",
+        );
+        event.submission_id = (!submission_id.is_empty()).then_some(submission_id);
+        event.result_summary = Some(json!({
+            "question_id": question.interaction_id,
+            "options": question.options.len(),
+            "expires_at_ms": question.expires_at_ms,
+        }));
+        self.agent.execution_store().append_audit(event).await?;
+        Ok(question)
+    }
+
+    /// Answers a pending question exactly once.
+    pub async fn respond_question(
+        &self,
+        question_id: &str,
+        response: QuestionResponse,
+    ) -> Result<PendingQuestion> {
+        if let Some(question) = self
+            .agent
+            .execution_store()
+            .get_question(question_id)
+            .await?
+            && question.session_id != self.id
+        {
+            return Err(nano_types::GraphError::QuestionInvalid(format!(
+                "question `{question_id}` does not belong to session `{}`",
+                self.id
+            )));
+        }
+        let actor = self.agent.principal().clone();
+        let now_ms = self.agent.clock().now_ms();
+        let answered = self
+            .agent
+            .execution_store()
+            .consume_question(question_id, response, &actor, now_ms)
+            .await?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::QuestionAnswered,
+            &AuditIdentity {
+                actor: actor.clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                policy_version: crate::audit::DEFAULT_POLICY_VERSION.into(),
+            },
+            self.id.clone(),
+            now_ms,
+            "answered",
+            "application",
+        );
+        event.attempt_id = Some(question_id.to_owned());
+        event.result_summary = Some(json!({
+            "question_id": question_id,
+            "answered_by": actor.id,
+        }));
+        self.agent.execution_store().append_audit(event).await?;
+        Ok(answered)
+    }
+
+    /// Cancels an approval or question interaction owned by this session.
+    pub async fn cancel_interaction(&self, interaction_id: &str) -> Result<()> {
+        if let Some(pending) = self
+            .agent
+            .execution_store()
+            .get_pending(interaction_id)
+            .await?
+        {
+            if pending.session_id != self.id {
+                return Err(nano_types::GraphError::ApprovalMismatch(format!(
+                    "approval `{interaction_id}` does not belong to session `{}`",
+                    self.id
+                )));
+            }
+            return self.cancel(interaction_id).await;
+        }
+        if let Some(question) = self
+            .agent
+            .execution_store()
+            .get_question(interaction_id)
+            .await?
+        {
+            if question.session_id != self.id {
+                return Err(nano_types::GraphError::QuestionInvalid(format!(
+                    "question `{interaction_id}` does not belong to session `{}`",
+                    self.id
+                )));
+            }
+            return self
+                .agent
+                .execution_store()
+                .cancel_question(interaction_id)
+                .await;
+        }
+        Err(nano_types::GraphError::QuestionInvalid(format!(
+            "unknown interaction `{interaction_id}`"
+        )))
     }
 
     /// Resumes the session by answering `approval_id`.

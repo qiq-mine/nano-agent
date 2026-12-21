@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use nano_types::{GraphError, Result};
 
-use crate::approval::{PendingApproval, PendingStatus};
+use crate::approval::{
+    PendingApproval, PendingInteraction, PendingQuestion, PendingStatus, QuestionResponse,
+    QuestionStatus,
+};
 use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{ExecutionBatch, ExecutionTransition, PendingConsume};
 use crate::grant::Grant;
@@ -73,6 +76,48 @@ pub trait ExecutionStore: Send + Sync {
     /// Returns pending interactions for `session_id`.
     async fn list_pending(&self, session_id: &str) -> Result<Vec<PendingApproval>>;
 
+    /// Inserts or replaces a pending question.
+    async fn put_question(&self, question: PendingQuestion) -> Result<()>;
+
+    /// Returns a pending question by interaction id.
+    async fn get_question(&self, question_id: &str) -> Result<Option<PendingQuestion>>;
+
+    /// Returns pending (unanswered) questions for `session_id`.
+    async fn list_questions(&self, session_id: &str) -> Result<Vec<PendingQuestion>>;
+
+    /// Compare-and-swap `pending -> answered`.
+    async fn consume_question(
+        &self,
+        question_id: &str,
+        response: QuestionResponse,
+        actor: &crate::builtin::Principal,
+        now_ms: u64,
+    ) -> Result<PendingQuestion>;
+
+    /// Cancels a pending question.
+    async fn cancel_question(&self, question_id: &str) -> Result<()>;
+
+    /// Returns all pending approval and question interactions for `session_id`.
+    async fn list_pending_interactions(&self, session_id: &str) -> Result<Vec<PendingInteraction>> {
+        let approvals = self
+            .list_pending(session_id)
+            .await?
+            .into_iter()
+            .map(|pending| PendingInteraction::ToolApproval(Box::new(pending)));
+        let questions = self
+            .list_questions(session_id)
+            .await?
+            .into_iter()
+            .map(|question| PendingInteraction::Question(Box::new(question)));
+        let mut interactions: Vec<PendingInteraction> = approvals.chain(questions).collect();
+        interactions.sort_by(|left, right| {
+            left.expires_at_ms()
+                .cmp(&right.expires_at_ms())
+                .then_with(|| left.id().cmp(right.id()))
+        });
+        Ok(interactions)
+    }
+
     /// Inserts a journal record. Fails if `execution_id` already exists.
     async fn insert_execution(&self, record: ToolExecution) -> Result<()>;
 
@@ -134,6 +179,7 @@ pub struct MemoryExecutionStore {
 struct MemoryState {
     grants: BTreeMap<String, Grant>,
     pending: BTreeMap<String, PendingApproval>,
+    questions: BTreeMap<String, PendingQuestion>,
     executions: BTreeMap<String, ToolExecution>,
     bindings: BTreeMap<String, SessionBinding>,
     audit: BTreeMap<String, Vec<AuditEvent>>,
@@ -278,6 +324,58 @@ impl ExecutionStore for MemoryExecutionStore {
             })
             .cloned()
             .collect())
+    }
+
+    async fn put_question(&self, question: PendingQuestion) -> Result<()> {
+        let mut state = self.lock()?;
+        state
+            .questions
+            .insert(question.interaction_id.clone(), question);
+        Ok(())
+    }
+
+    async fn get_question(&self, question_id: &str) -> Result<Option<PendingQuestion>> {
+        let state = self.lock()?;
+        Ok(state.questions.get(question_id).cloned())
+    }
+
+    async fn list_questions(&self, session_id: &str) -> Result<Vec<PendingQuestion>> {
+        let state = self.lock()?;
+        Ok(state
+            .questions
+            .values()
+            .filter(|question| {
+                question.session_id == session_id && question.status == QuestionStatus::Pending
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn consume_question(
+        &self,
+        question_id: &str,
+        response: QuestionResponse,
+        actor: &crate::builtin::Principal,
+        now_ms: u64,
+    ) -> Result<PendingQuestion> {
+        let mut state = self.lock()?;
+        consume_question_locked(
+            state.questions.get_mut(question_id),
+            question_id,
+            &response.answer,
+            actor,
+            now_ms,
+        )
+    }
+
+    async fn cancel_question(&self, question_id: &str) -> Result<()> {
+        let mut state = self.lock()?;
+        if let Some(question) = state.questions.get_mut(question_id)
+            && question.status == QuestionStatus::Pending
+        {
+            question.status = QuestionStatus::Cancelled;
+        }
+        Ok(())
     }
 
     async fn insert_execution(&self, record: ToolExecution) -> Result<()> {
@@ -524,6 +622,8 @@ fn apply_transition_locked(state: &mut MemoryState, transition: ExecutionTransit
         .insert(transition.execution_id, transition.record);
     Ok(())
 }
+
+use crate::approval::consume_question_locked;
 
 pub(crate) fn consume_locked(
     pending: Option<&mut PendingApproval>,

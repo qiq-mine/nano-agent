@@ -1,9 +1,10 @@
 //! Governed approval surfaces show bound call details and do not authorize.
 
 use nano_a2ui::{
-    Action, ToolApprovalDisplay, action_to_command_for_interrupt, approval_response_from_action,
-    argument_diff, tool_approval_interrupt_fields, tool_approval_messages,
-    tool_approval_response_schema, validate_against_schema, validate_tool_approval_surface,
+    Action, QuestionDisplay, ToolApprovalDisplay, action_to_command_for_interrupt,
+    approval_response_from_action, argument_diff, question_messages,
+    tool_approval_interrupt_fields, tool_approval_messages, tool_approval_response_schema,
+    validate_against_schema, validate_question_surface, validate_tool_approval_surface,
 };
 use nano_types::Interrupt;
 use serde_json::json;
@@ -98,6 +99,26 @@ fn a2ui_schema_accepts_bound_action_but_does_not_authorize() {
 
     let unbound = json!({ "action": "approve" });
     assert!(validate_against_schema(&unbound, &schema).is_err());
+}
+
+#[test]
+fn question_surface_renders_options_and_free_text_without_authorizing() {
+    let display = QuestionDisplay {
+        question_id: "q-1".into(),
+        question: "Which environment?".into(),
+        options: vec!["dev".into(), "prod".into()],
+        allow_free_text: false,
+        expires_at_ms: 1_700_000_000_000,
+    };
+    validate_question_surface(&display).expect("question surface");
+    let messages = question_messages(&display);
+    let encoded = serde_json::to_value(&messages[0]).expect("json");
+    let text = encoded.to_string();
+    assert!(text.contains("Which environment?"));
+    assert!(text.contains("dev | prod"));
+    assert!(text.contains("q-1"));
+    assert!(text.contains("question:q-1"));
+    assert_eq!(display.surface_id(), "question:q-1");
 }
 
 #[test]

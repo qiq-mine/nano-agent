@@ -235,6 +235,101 @@ pub fn tool_approval_messages(display: &ToolApprovalDisplay) -> Vec<AgentMessage
     vec![surface.create_surface()]
 }
 
+/// Display snapshot for one pending runtime question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionDisplay {
+    /// Question interaction identifier.
+    pub question_id: String,
+    /// Question text.
+    pub question: String,
+    /// Allowed answers.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Whether free-text input is allowed.
+    #[serde(default)]
+    pub allow_free_text: bool,
+    /// Expiry timestamp in milliseconds.
+    pub expires_at_ms: u64,
+}
+
+impl QuestionDisplay {
+    /// Surface id derived from the question identifier.
+    pub fn surface_id(&self) -> String {
+        format!("question:{}", self.question_id)
+    }
+}
+
+/// Builds the A2UI question card. Rendering only; runtime enforces one-shot answers and expiry.
+pub fn question_messages(display: &QuestionDisplay) -> Vec<AgentMessage> {
+    let mut context = Map::new();
+    context.insert("question_id".into(), json!(display.question_id));
+    context.insert("action".into(), json!("answer_question"));
+    let mut answer_context = context.clone();
+    answer_context.insert("answer".into(), json!({ "@path": "/answer_text" }));
+
+    let options_text = if display.options.is_empty() {
+        "free text".to_owned()
+    } else {
+        display.options.join(" | ")
+    };
+    let surface = SurfaceBuilder::new(display.surface_id())
+        .extended_catalog()
+        .send_data_model(true)
+        .column(
+            "root",
+            vec![
+                "heading".into(),
+                "question".into(),
+                "options".into(),
+                "binding".into(),
+                "answer_field".into(),
+                "actions".into(),
+            ],
+        )
+        .text("heading", "Input needed")
+        .text("question", display.question.clone())
+        .text("options", format!("options: {options_text}"))
+        .text(
+            "binding",
+            format!(
+                "question_id={} expires_at_ms={}",
+                display.question_id, display.expires_at_ms
+            ),
+        )
+        .text_field(
+            "answer_field",
+            if display.options.is_empty() {
+                "Your answer"
+            } else {
+                "Choose or type an allowed answer"
+            },
+            "/answer_text",
+        )
+        .row("actions", vec!["answer_btn".into()])
+        .text("answer_label", "Submit answer")
+        .button(
+            "answer_btn",
+            "answer_label",
+            "answer_question",
+            answer_context,
+        )
+        .data("answer_text", "")
+        .data("question_id", display.question_id.clone());
+
+    vec![surface.create_surface()]
+}
+
+/// Validates a question surface against the extended catalog.
+pub fn validate_question_surface(display: &QuestionDisplay) -> Result<(), String> {
+    let catalog = Catalog::extended();
+    for message in question_messages(display) {
+        catalog
+            .validate_message(&message)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// Interrupt fields A2UI needs in addition to the runtime approval request.
 pub fn tool_approval_interrupt_fields(display: &ToolApprovalDisplay) -> Map<String, Value> {
     let messages = tool_approval_messages(display);

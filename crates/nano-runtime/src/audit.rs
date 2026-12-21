@@ -56,6 +56,10 @@ pub enum AuditEventKind {
     ApprovalRequested,
     /// Approval CAS consumed.
     ApprovalConsumed,
+    /// Pending question created.
+    QuestionAsked,
+    /// Pending question answered.
+    QuestionAnswered,
     /// Grant written.
     GrantCreated,
     /// Grant revoked.
@@ -83,6 +87,8 @@ impl AuditEventKind {
             Self::PolicyDecision => "policy_decision",
             Self::ApprovalRequested => "approval_requested",
             Self::ApprovalConsumed => "approval_consumed",
+            Self::QuestionAsked => "question_asked",
+            Self::QuestionAnswered => "question_answered",
             Self::GrantCreated => "grant_created",
             Self::GrantRevoked => "grant_revoked",
             Self::ExecutionStarted => "execution_started",
