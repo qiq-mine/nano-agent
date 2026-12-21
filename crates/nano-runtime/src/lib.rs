@@ -33,6 +33,7 @@ pub mod reviewer;
 pub mod session;
 pub mod session_stream;
 pub mod skills;
+pub mod specialist;
 pub mod state;
 pub mod subagent;
 pub mod trace;
@@ -107,6 +108,11 @@ pub use reviewer::{
 pub use session::{Session, SessionManager};
 pub use session_stream::{EnvelopeStream, dedup_envelopes};
 pub use skills::{SkillMeta, SkillsMiddleware};
+pub use specialist::{
+    EvalSuiteRef, SPECIALIST_MANIFEST_VERSION, Specialist, SpecialistDecision, SpecialistEvalCase,
+    SpecialistEvalCaseReport, SpecialistEvalReport, SpecialistManifest, SpecialistManifestInput,
+    SpecialistPolicySnapshot, security_reviewer_eval_cases, security_reviewer_manifest,
+};
 pub use state::{
     CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem, TodoStatus, UsageTotals,
     VirtualFile, apply_message_delta,

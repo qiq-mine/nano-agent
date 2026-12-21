@@ -75,6 +75,9 @@ pub struct AgentDefinition {
     pub middleware: Vec<String>,
     /// Runtime profile hash, when a profile or environment is attached.
     pub runtime_profile_hash: Option<String>,
+    /// Specialist manifest hash bound into the definition, when compiled from a specialist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_hash: Option<String>,
 }
 
 /// Inputs used to compile an [`AgentDefinition`].
@@ -100,7 +103,15 @@ pub struct AgentDefinitionInput {
 
 impl AgentDefinition {
     /// Builds a definition and fills [`Self::definition_hash`].
-    pub fn compile(mut input: AgentDefinitionInput) -> Result<Self> {
+    pub fn compile(input: AgentDefinitionInput) -> Result<Self> {
+        Self::compile_with_manifest(input, None)
+    }
+
+    /// Builds a definition bound to a specialist manifest hash.
+    pub fn compile_with_manifest(
+        mut input: AgentDefinitionInput,
+        manifest_hash: Option<String>,
+    ) -> Result<Self> {
         input
             .tools
             .sort_by(|left, right| left.name.cmp(&right.name));
@@ -114,6 +125,7 @@ impl AgentDefinition {
             policy_hash: input.policy_hash,
             middleware: input.middleware,
             runtime_profile_hash: input.runtime_profile_hash,
+            manifest_hash,
         };
         definition.definition_hash = definition.compute_hash()?;
         Ok(definition)
@@ -121,7 +133,7 @@ impl AgentDefinition {
 
     /// Canonical SHA-256 of this definition, excluding `definition_hash`.
     pub fn compute_hash(&self) -> Result<String> {
-        let payload = json!({
+        let mut payload = json!({
             "definition_id": self.definition_id,
             "definition_version": self.definition_version,
             "instructions_hash": self.instructions_hash,
@@ -131,6 +143,9 @@ impl AgentDefinition {
             "middleware": self.middleware,
             "runtime_profile_hash": self.runtime_profile_hash,
         });
+        if let Some(manifest_hash) = &self.manifest_hash {
+            payload["manifest_hash"] = json!(manifest_hash);
+        }
         Ok(sha256_hex(&canonical_json_bytes(&payload)?))
     }
 }
