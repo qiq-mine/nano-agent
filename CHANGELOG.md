@@ -7,6 +7,7 @@
 - 0.2.0：ToolExecution journal。内部 `execution_id` 绑定 session、submission、attempt、tool_call_index 与 call_id。`committed` 回读结果；`started` / `unknown` 禁止自动重放，可查询并 reconcile。journal 与 checkpoint 同库。
 - 0.2.0：append-only audit ledger 与 pending 同库。执行前 audit / 意图写入失败阻断副作用（`AUDIT_WRITE_FAILED`）；执行后写入失败进入 `unknown` 并记录 `audit_degraded`。默认不保存敏感原文，低熵秘密用 store 级 keyed HMAC。废止 best-effort Store audit。
 - 0.2.0：HostExec 命名分离。`LocalFsBackend` 的宿主机 `execute` 归到 `HostExecBackend`；`SandboxBackend` 只表示真正隔离执行，LocalFs 不再实现该 trait。路径 confinement 继续叫 confinement。`execute` 的 `execution_location` 与结果字段记录实际 backend 种类。P0a 执行面仍是 HostExec/LocalFs。
+- 0.2.0：RuntimeProfile 与 Environment。`RuntimeProfile` 声明镜像、挂载、只读/可写范围、网络 allowlist、环境变量、secret 注入与 CPU/内存/时间/进程限制，本身不是执行环境。`Environment` 是按 profile provision 出来的实例，带 unprovisioned / provisioning / ready / stopping / stopped / failed 生命周期。未 provision 或未隔离的 profile / environment 不能当作 sandbox。`runtime_profile_hash` 纳入 definition hash。工具注册时可声明 `application_callback` / `host_exec` / `sandbox` / `mcp_stdio` / `mcp_http`。Docker/Podman adapter 不在本切片。
 - 0.2.0：LLM reviewer 接口与 fail-closed。默认关闭，关闭时不调用。只处理原本为 `ask` 的动作，不能把 hard floor 或显式 deny 改成 allow。超时、限流、坏输出或 `unsure` 时，attended 回人工 `ask`，unattended `deny`。同一 session 连续 3 次 reviewer `deny` 后熔断。P0 不提供完整 reviewer 产品路径。
 - 冻结治理运行时设计，见 [docs/治理运行时设计.md](docs/治理运行时设计.md)。本文只定契约，不改 0.1.x 行为。
 - `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。

@@ -199,6 +199,12 @@ impl ToolDescriptor {
         descriptor
     }
 
+    /// Declares where this tool runs.
+    pub fn with_execution_location(mut self, location: ExecutionLocation) -> Self {
+        self.execution_location = location;
+        self
+    }
+
     /// Returns `true` when the tool did not declare effects.
     pub fn effects_undeclared(&self) -> bool {
         self.effects.is_empty()
