@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use nano_types::{GraphError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::approval::{ApprovalResponse, PendingApproval, PendingStatus};
+use crate::approval::{
+    ApprovalResponse, PendingApproval, PendingQuestion, PendingStatus, QuestionResponse,
+    QuestionStatus, consume_question_locked,
+};
 use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
 use crate::execution_store::{ExecutionStore, consume_locked};
@@ -37,6 +40,15 @@ CREATE TABLE IF NOT EXISTS nano_agent_pending_interactions (
 );
 CREATE INDEX IF NOT EXISTS nano_agent_pending_execution
     ON nano_agent_pending_interactions (session_id, execution_id);
+
+CREATE TABLE IF NOT EXISTS nano_agent_pending_questions (
+    interaction_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_agent_pending_questions_session
+    ON nano_agent_pending_questions (session_id, status);
 
 CREATE TABLE IF NOT EXISTS nano_agent_tool_executions (
     execution_id TEXT PRIMARY KEY,
@@ -355,6 +367,91 @@ impl ExecutionStore for SqliteExecutionStore {
         Ok(pending)
     }
 
+    async fn put_question(&self, question: PendingQuestion) -> Result<()> {
+        let conn = self.lock()?;
+        let payload = serde_json::to_string(&question)?;
+        conn.execute(
+            "INSERT INTO nano_agent_pending_questions
+                (interaction_id, session_id, status, payload)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(interaction_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                status = excluded.status,
+                payload = excluded.payload",
+            params![
+                question.interaction_id,
+                question.session_id,
+                question_status_str(question.status),
+                payload
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn get_question(&self, question_id: &str) -> Result<Option<PendingQuestion>> {
+        let conn = self.lock()?;
+        load_question(&conn, question_id)
+    }
+
+    async fn list_questions(&self, session_id: &str) -> Result<Vec<PendingQuestion>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM nano_agent_pending_questions
+                 WHERE session_id = ?1 AND status = 'pending'",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        let mut questions = Vec::new();
+        for row in rows {
+            questions.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(questions)
+    }
+
+    async fn consume_question(
+        &self,
+        question_id: &str,
+        response: QuestionResponse,
+        actor: &crate::builtin::Principal,
+        now_ms: u64,
+    ) -> Result<PendingQuestion> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        let mut question = load_question(&tx, question_id)?;
+        let consumed = consume_question_locked(
+            question.as_mut(),
+            question_id,
+            &response.answer,
+            actor,
+            now_ms,
+        )?;
+        let payload = serde_json::to_string(&consumed)?;
+        tx.execute(
+            "UPDATE nano_agent_pending_questions
+             SET status = ?1, payload = ?2
+             WHERE interaction_id = ?3 AND status = 'pending'",
+            params![question_status_str(consumed.status), payload, question_id],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(consumed)
+    }
+
+    async fn cancel_question(&self, question_id: &str) -> Result<()> {
+        let Some(mut question) = self.get_question(question_id).await? else {
+            return Ok(());
+        };
+        if question.status == QuestionStatus::Pending {
+            question.status = QuestionStatus::Cancelled;
+            self.put_question(question).await?;
+        }
+        Ok(())
+    }
+
     async fn insert_execution(&self, record: ToolExecution) -> Result<()> {
         let conn = self.lock()?;
         let payload = serde_json::to_string(&record)?;
@@ -562,6 +659,29 @@ fn load_pending(conn: &Connection, approval_id: &str) -> Result<Option<PendingAp
     payload
         .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
         .transpose()
+}
+
+fn load_question(conn: &Connection, question_id: &str) -> Result<Option<PendingQuestion>> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM nano_agent_pending_questions WHERE interaction_id = ?1",
+            params![question_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    payload
+        .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+        .transpose()
+}
+
+fn question_status_str(status: QuestionStatus) -> &'static str {
+    match status {
+        QuestionStatus::Pending => "pending",
+        QuestionStatus::Answered => "answered",
+        QuestionStatus::Expired => "expired",
+        QuestionStatus::Cancelled => "cancelled",
+    }
 }
 
 fn configure(conn: &Connection, persistent: bool) -> Result<()> {

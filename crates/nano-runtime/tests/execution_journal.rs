@@ -392,6 +392,38 @@ impl ExecutionStore for FailStartStore {
     ) -> nano_types::Result<Vec<nano_runtime::PendingApproval>> {
         self.inner.list_pending(session_id).await
     }
+    async fn put_question(
+        &self,
+        question: nano_runtime::PendingQuestion,
+    ) -> nano_types::Result<()> {
+        self.inner.put_question(question).await
+    }
+    async fn get_question(
+        &self,
+        question_id: &str,
+    ) -> nano_types::Result<Option<nano_runtime::PendingQuestion>> {
+        self.inner.get_question(question_id).await
+    }
+    async fn list_questions(
+        &self,
+        session_id: &str,
+    ) -> nano_types::Result<Vec<nano_runtime::PendingQuestion>> {
+        self.inner.list_questions(session_id).await
+    }
+    async fn consume_question(
+        &self,
+        question_id: &str,
+        response: nano_runtime::QuestionResponse,
+        actor: &nano_runtime::Principal,
+        now_ms: u64,
+    ) -> nano_types::Result<nano_runtime::PendingQuestion> {
+        self.inner
+            .consume_question(question_id, response, actor, now_ms)
+            .await
+    }
+    async fn cancel_question(&self, question_id: &str) -> nano_types::Result<()> {
+        self.inner.cancel_question(question_id).await
+    }
     async fn insert_execution(&self, record: ToolExecution) -> nano_types::Result<()> {
         self.inner.insert_execution(record).await
     }

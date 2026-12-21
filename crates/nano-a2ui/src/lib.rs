@@ -39,9 +39,9 @@ pub use generate::{A2uiModel, GenerateError, emit_parsed, emit_parsed_node, pars
 pub mod registry;
 
 pub use approval::{
-    ApprovalDiffLine, ToolApprovalDisplay, approval_response_from_action, argument_diff,
-    tool_approval_interrupt_fields, tool_approval_messages, tool_approval_response_schema,
-    validate_tool_approval_surface,
+    ApprovalDiffLine, QuestionDisplay, ToolApprovalDisplay, approval_response_from_action,
+    argument_diff, question_messages, tool_approval_interrupt_fields, tool_approval_messages,
+    tool_approval_response_schema, validate_question_surface, validate_tool_approval_surface,
 };
 
 pub use bridge::{

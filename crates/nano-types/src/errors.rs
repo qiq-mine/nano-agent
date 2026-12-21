@@ -62,6 +62,8 @@ pub enum ErrorCode {
     ApprovalMismatch,
     /// An approval was already consumed.
     ApprovalAlreadyConsumed,
+    /// A pending question was invalid, already answered, or the answer was rejected.
+    QuestionInvalid,
     /// A grant was missing bindings, used the wrong session, or had an illegal scope.
     GrantInvalid,
     /// Journal is `started` or `unknown`; the tool must not be replayed automatically.
@@ -108,6 +110,7 @@ impl ErrorCode {
             Self::ApprovalExpired => "APPROVAL_EXPIRED",
             Self::ApprovalMismatch => "APPROVAL_MISMATCH",
             Self::ApprovalAlreadyConsumed => "APPROVAL_ALREADY_CONSUMED",
+            Self::QuestionInvalid => "QUESTION_INVALID",
             Self::GrantInvalid => "GRANT_INVALID",
             Self::UnknownOutcome => "UNKNOWN_OUTCOME",
             Self::ReconcileRejected => "RECONCILE_REJECTED",
@@ -159,6 +162,7 @@ impl FromStr for ErrorCode {
             "APPROVAL_EXPIRED" => Self::ApprovalExpired,
             "APPROVAL_MISMATCH" => Self::ApprovalMismatch,
             "APPROVAL_ALREADY_CONSUMED" => Self::ApprovalAlreadyConsumed,
+            "QUESTION_INVALID" => Self::QuestionInvalid,
             "GRANT_INVALID" => Self::GrantInvalid,
             "UNKNOWN_OUTCOME" => Self::UnknownOutcome,
             "RECONCILE_REJECTED" => Self::ReconcileRejected,
@@ -287,6 +291,9 @@ pub enum GraphError {
     /// An approval was already consumed.
     #[error("approval already consumed: {0}")]
     ApprovalAlreadyConsumed(String),
+    /// A pending question was invalid, already answered, or the answer was rejected.
+    #[error("invalid question interaction: {0}")]
+    QuestionInvalid(String),
     /// A grant was missing bindings, used the wrong session, or had an illegal scope.
     #[error("grant invalid: {0}")]
     GrantInvalid(String),
@@ -342,6 +349,7 @@ impl GraphError {
             Self::ApprovalExpired(_) => ErrorCode::ApprovalExpired,
             Self::ApprovalMismatch(_) => ErrorCode::ApprovalMismatch,
             Self::ApprovalAlreadyConsumed(_) => ErrorCode::ApprovalAlreadyConsumed,
+            Self::QuestionInvalid(_) => ErrorCode::QuestionInvalid,
             Self::GrantInvalid(_) => ErrorCode::GrantInvalid,
             Self::UnknownOutcome(_) => ErrorCode::UnknownOutcome,
             Self::ReconcileRejected(_) => ErrorCode::ReconcileRejected,
@@ -397,6 +405,7 @@ mod tests {
             GraphError::ApprovalExpired("approval-1".into()),
             GraphError::ApprovalMismatch("nonce".into()),
             GraphError::ApprovalAlreadyConsumed("approval-1".into()),
+            GraphError::QuestionInvalid("question-1".into()),
             GraphError::GrantInvalid("missing args_hash and scope".into()),
             GraphError::UnknownOutcome("exec-1".into()),
             GraphError::ReconcileRejected("not unknown".into()),

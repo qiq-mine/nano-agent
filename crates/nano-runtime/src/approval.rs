@@ -5,10 +5,13 @@ use nano_types::{GraphError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::builtin::policy::Principal;
 use crate::grant::GrantScope;
 
 /// Default approval lifetime: fifteen minutes.
 pub const DEFAULT_APPROVAL_TTL_MS: u64 = 15 * 60 * 1000;
+/// Default pending question lifetime: fifteen minutes.
+pub const DEFAULT_QUESTION_TTL_MS: u64 = 15 * 60 * 1000;
 /// Maximum edit round-trips for one execution.
 pub const MAX_EDIT_ROUNDS: u32 = 3;
 
@@ -168,6 +171,175 @@ impl ApprovalResponse {
     }
 }
 
+/// Request to ask the user/application a pending question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    /// Question text.
+    pub question: String,
+    /// Optional allowed answers.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Whether free-text answers are allowed when options are present.
+    #[serde(default)]
+    pub allow_free_text: bool,
+    /// Optional redacted context shown with the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+    /// Optional lifetime override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+impl QuestionRequest {
+    /// Creates a free-text question.
+    pub fn new(question: impl Into<String>) -> Self {
+        Self {
+            question: question.into(),
+            options: Vec::new(),
+            allow_free_text: true,
+            context: None,
+            ttl_ms: None,
+        }
+    }
+
+    /// Sets allowed options.
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Allows or disallows free-text answers.
+    pub fn allow_free_text(mut self, allow: bool) -> Self {
+        self.allow_free_text = allow;
+        self
+    }
+
+    /// Attaches redacted context.
+    pub fn with_context(mut self, context: Value) -> Self {
+        self.context = Some(context);
+        self
+    }
+}
+
+/// Status of a persisted pending question interaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    /// Waiting for an answer.
+    Pending,
+    /// Answered by a principal.
+    Answered,
+    /// Expired before an answer arrived.
+    Expired,
+    /// Cancelled by the caller.
+    Cancelled,
+}
+
+/// Persisted pending question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    /// Interaction identifier.
+    pub interaction_id: String,
+    /// Always `question`.
+    pub kind: String,
+    /// Session identifier.
+    pub session_id: String,
+    /// Turn / submission identifier at creation time.
+    pub submission_id: String,
+    /// Question text.
+    pub question: String,
+    /// Allowed answers.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Whether free-text answers are allowed.
+    #[serde(default)]
+    pub allow_free_text: bool,
+    /// Redacted context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+    /// Creation timestamp.
+    pub created_at_ms: u64,
+    /// Expiry timestamp.
+    pub expires_at_ms: u64,
+    /// Status.
+    pub status: QuestionStatus,
+    /// Answer after being answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Principal that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<Principal>,
+    /// When the answer was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at_ms: Option<u64>,
+}
+
+impl PendingQuestion {
+    /// Builds a pending question record.
+    pub fn new(
+        interaction_id: impl Into<String>,
+        session_id: impl Into<String>,
+        submission_id: impl Into<String>,
+        request: QuestionRequest,
+        now_ms: u64,
+    ) -> Self {
+        let ttl_ms = request.ttl_ms.unwrap_or(DEFAULT_QUESTION_TTL_MS);
+        Self {
+            interaction_id: interaction_id.into(),
+            kind: "question".into(),
+            session_id: session_id.into(),
+            submission_id: submission_id.into(),
+            question: request.question,
+            options: request.options,
+            allow_free_text: request.allow_free_text,
+            context: request.context,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+            status: QuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            answered_at_ms: None,
+        }
+    }
+}
+
+/// Answer to a pending question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionResponse {
+    /// Question interaction identifier.
+    pub question_id: String,
+    /// Answer text.
+    pub answer: String,
+}
+
+/// Unified pending interaction in a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingInteraction {
+    /// Tool approval.
+    ToolApproval(Box<PendingApproval>),
+    /// Pending question.
+    Question(Box<PendingQuestion>),
+}
+
+impl PendingInteraction {
+    /// Returns the interaction identifier.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::ToolApproval(approval) => &approval.interaction_id,
+            Self::Question(question) => &question.interaction_id,
+        }
+    }
+
+    /// Returns the expiry timestamp.
+    pub fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::ToolApproval(approval) => approval.expires_at_ms,
+            Self::Question(question) => question.expires_at_ms,
+        }
+    }
+}
+
 fn unwrap_resume_value(value: &Value) -> &Value {
     if value.get("approval_id").is_some() {
         return value;
@@ -196,6 +368,55 @@ pub fn redact_arguments(arguments: &Value) -> Value {
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_arguments).collect()),
         other => other.clone(),
+    }
+}
+
+/// Consumes a pending question with CAS-like semantics within one store lock.
+pub(crate) fn consume_question_locked(
+    question: Option<&mut PendingQuestion>,
+    question_id: &str,
+    answer: &str,
+    actor: &Principal,
+    now_ms: u64,
+) -> Result<PendingQuestion> {
+    let question = question
+        .ok_or_else(|| GraphError::QuestionInvalid(format!("unknown question `{question_id}`")))?;
+    match question.status {
+        QuestionStatus::Answered => Err(GraphError::QuestionInvalid(format!(
+            "question `{question_id}` was already answered"
+        ))),
+        QuestionStatus::Expired => Err(GraphError::QuestionInvalid(format!(
+            "question `{question_id}` expired"
+        ))),
+        QuestionStatus::Cancelled => Err(GraphError::QuestionInvalid(format!(
+            "question `{question_id}` was cancelled"
+        ))),
+        QuestionStatus::Pending => {
+            if now_ms >= question.expires_at_ms {
+                question.status = QuestionStatus::Expired;
+                return Err(GraphError::QuestionInvalid(format!(
+                    "question `{question_id}` expired"
+                )));
+            }
+            if answer.trim().is_empty() {
+                return Err(GraphError::QuestionInvalid(
+                    "question answer must not be empty".into(),
+                ));
+            }
+            if !question.options.is_empty()
+                && !question.allow_free_text
+                && !question.options.iter().any(|option| option == answer)
+            {
+                return Err(GraphError::QuestionInvalid(
+                    "question answer is not one of the allowed options".into(),
+                ));
+            }
+            question.status = QuestionStatus::Answered;
+            question.answer = Some(answer.to_owned());
+            question.answered_by = Some(actor.clone());
+            question.answered_at_ms = Some(now_ms);
+            Ok(question.clone())
+        }
     }
 }
 

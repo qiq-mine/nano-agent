@@ -35,8 +35,9 @@ pub mod state;
 
 pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
 pub use approval::{
-    ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS, PendingApproval,
-    PendingStatus,
+    ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS,
+    DEFAULT_QUESTION_TTL_MS, PendingApproval, PendingInteraction, PendingQuestion, PendingStatus,
+    QuestionRequest, QuestionResponse, QuestionStatus,
 };
 pub use audit::{
     AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_args_summary, hmac_sha256_hex,
