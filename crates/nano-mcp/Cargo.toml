@@ -1,0 +1,28 @@
+[package]
+name = "nano-mcp"
+description = "Governed Model Context Protocol client for nano-agent (stdio and HTTP)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["mcp", "agent", "tools", "json-rpc"]
+categories = ["asynchronous", "web-programming::http-client"]
+
+[dependencies]
+async-trait.workspace = true
+nano-prebuilt.workspace = true
+nano-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nano-checkpoint.workspace = true
+nano-runtime.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

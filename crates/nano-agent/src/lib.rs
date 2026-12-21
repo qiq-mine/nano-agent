@@ -60,6 +60,8 @@ pub use nano_checkpoint_sqlite as checkpoint_sqlite;
 pub use nano_engine as engine;
 /// State-graph builder and compiler.
 pub use nano_graph as graph;
+/// Governed Model Context Protocol client over stdio and HTTP.
+pub use nano_mcp as mcp;
 /// OpenAI-compatible HTTP/SSE client for chat, embeddings, and models.
 pub use nano_openai as openai;
 /// Prebuilt chat, tool, and approval helpers.

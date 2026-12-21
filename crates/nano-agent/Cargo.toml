@@ -19,6 +19,7 @@ nano-checkpoint-postgres.workspace = true
 nano-checkpoint-sqlite.workspace = true
 nano-engine.workspace = true
 nano-graph.workspace = true
+nano-mcp.workspace = true
 nano-openai.workspace = true
 nano-prebuilt.workspace = true
 nano-runtime.workspace = true

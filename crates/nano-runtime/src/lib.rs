@@ -23,6 +23,7 @@ pub mod hard_floor;
 pub mod intake;
 pub mod journal;
 pub mod journal_gate;
+pub mod mcp;
 pub mod memory;
 pub mod middleware;
 pub mod profile;
@@ -85,6 +86,7 @@ pub use journal::{
     ToolExecutionState, execution_id,
 };
 pub use journal_gate::StoreToolJournal;
+pub use mcp::McpMiddleware;
 pub use memory::MemoryMiddleware;
 pub use middleware::{
     BoundaryContext, HarnessContext, InputEvent, Middleware, MiddlewareStack, ModelCallRequest,

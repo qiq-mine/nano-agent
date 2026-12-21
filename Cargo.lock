@@ -698,6 +698,7 @@ dependencies = [
  "nano-checkpoint-sqlite",
  "nano-engine",
  "nano-graph",
+ "nano-mcp",
  "nano-openai",
  "nano-prebuilt",
  "nano-runtime",
@@ -796,6 +797,21 @@ dependencies = [
  "nano-store",
  "nano-stream",
  "nano-types",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nano-mcp"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "nano-checkpoint",
+ "nano-prebuilt",
+ "nano-runtime",
+ "nano-types",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
