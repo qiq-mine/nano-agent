@@ -1,6 +1,6 @@
 # nano-agent
 
-nano-agent 是一个有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。
+nano-agent 是可嵌入的 governed runtime，底层是有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。治理契约见 [docs/治理运行时设计.md](docs/治理运行时设计.md)，落地叙述见 [docs/治理运行时架构.md](docs/治理运行时架构.md)。
 
 行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
@@ -9,6 +9,23 @@ S0–S10 已经落地：通道、检查点（内存 / SQLite / Postgres）、超
 实现记录见 [docs/rust-图编排重构计划.md](docs/rust-图编排重构计划.md)。
 
 最低支持的 Rust 版本（MSRV）是 **1.88**。代码使用了 1.88 才稳定的 let-chain（`if let ... &&`）。`rust-toolchain.toml` 跟踪 stable。
+
+## 治理运行时
+
+0.2.0 把图引擎推进为 governed runtime：
+
+- **Policy v2**：未配置 policy 时按工具 effect 做 allow / ask / deny。未声明 effects 默认 `ask`；`unattended` 下 `ask` 变为 `deny`。Hard floor 不能被 grant、allowlist、reviewer 或 bypass 绕过。
+- **Grant 与审批**：grant 跨重启存活，绑定 session、工具、规范化 `args_hash` 与范围。审批一次性消费；resume 必须带回 `approval_id`、`nonce`、`args_hash`。`edit` 后重跑 policy 与 guardrails。
+- **Journal 与 audit**：工具调用写入与 checkpoint 同库的 journal。`committed` 回读结果；`started` / `unknown` 不自动重放，可查询并 reconcile。Audit 是 append-only ledger，执行前写失败阻断副作用。
+- **HostExec 与 Sandbox**：`HostExecBackend` 在宿主机执行，`execution_location` 为 `host_exec`。`SandboxBackend` 只表示真正隔离执行，`execution_location` 为 `sandbox`。`LocalFsBackend` 不再实现 sandbox。路径 confinement 继续叫 confinement。
+- **RuntimeProfile 与 Environment**：profile 声明镜像、挂载、网络、secret 与资源限制，本身不是执行环境。Environment 是按 profile provision 出来的实例。未 provision 或未隔离的环境不能当作 sandbox。
+- **Guardrails 与来源**：内容来源收束为闭集。来自 tool / memory / subagent 的不可信内容不能驱动非只读工具免审执行。会话流使用 `StreamEnvelope`，区分 provisional 与 committed。
+- **定义兼容**：session 恢复校验 `definition_hash`。不兼容时返回 `SESSION_EXECUTION_MISMATCH`，除非调用方走 `Session::migrate`。
+- **A2UI 与 eval**：A2UI 展示审批参数、diff、风险与 grant 范围，授权仍由 runtime 执行。Intake 20 题与规则在 [`fixtures/intake/`](fixtures/intake/)，由 Rust runtime 重跑。
+
+Docker / Podman 隔离执行在独立 crate `nano-sandbox-docker`。默认不注入 secret，网络拒绝或 allowlist。`nano-engine` 与 `nano-graph` 不依赖该 crate。门面 `nano-agent` 也不默认拉入 adapter；需要隔离执行时单独依赖 `nano-sandbox-docker`。
+
+宿主机执行走 `DeepAgentBuilder::host_exec`。隔离执行走 `runtime_profile` + 已 provision 的 `environment` + `sandbox`。二者不能同时挂到同一次 `execute`。
 
 ## 快速开始
 
@@ -77,6 +94,20 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 
 当前版本 **0.2.0**。0.x 阶段，破坏性变更升次版本号（0.1.0 → 0.2.0），兼容改动升修订号。变更记在 [CHANGELOG.md](CHANGELOG.md)。
 
+0.2.0 破坏面摘要（完整清单见设计文档 §17）：
+
+| 项 | 0.1.x | 0.2.0 |
+| --- | --- | --- |
+| 未配置 policy | 工具全部执行 | effect 默认；未声明 effects 为 ask / unattended deny |
+| grant | 进程内工具名集合 | 持久化；绑定 session、工具、`args_hash` 与范围 |
+| 审批 resume | 可不带 call 绑定 | 必须带 `approval_id`、`nonce`、`args_hash` |
+| 工具 interrupt 后恢复 | 可能重跑已完成的写操作 | journal 短路；`committed` 回读；`started` / `unknown` 不重放 |
+| `SandboxBackend` | `LocalFsBackend` 实现该 trait | 仅真正隔离执行；宿主机执行改名为 `HostExecBackend` |
+| session 恢复 | 不校验 definition | hash 不兼容则 `SESSION_EXECUTION_MISMATCH` |
+| 门面 crate | `nano-harness` | `nano-agent` |
+
+GitHub 仓库名保持 `qiq-mine/nano-agent`。
+
 ## 许可证
 
 [Apache-2.0](LICENSE)。
@@ -87,9 +118,11 @@ Postgres 的 `put` 这一项 langgraph 1.3.4 的中位数更低。
 - `nano_agent::checkpoint::MemorySaver`：进程内检查点
 - `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
 - `nano_agent::prebuilt`：消息、工具节点、模型循环、`AgentTool`
+- `nano_agent::runtime`：Policy v2、Session、HostExec、RuntimeProfile、journal、audit、intake eval
 - `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
 - `nano_agent::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
 - `nano_agent::engine`：直接搭引擎，不经过 DSL
+- `nano-sandbox-docker`：Docker / Podman 隔离执行 adapter（不经门面默认重导出）
 
 ## 本地开发
 
@@ -113,7 +146,7 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 
 | crate | 职责 |
 | --- | --- |
-| `nano-agent` | 对外门面，重导出下面的 crate |
+| `nano-agent` | 对外门面，重导出下面的 crate（不含 sandbox adapter） |
 | `nano-types` | 错误、命令、中断、配置等公共类型 |
 | `nano-channels` | 通道 trait 与内置合并单元 |
 | `nano-checkpoint` | 检查点 trait、内存实现、序列化约定 |
@@ -123,7 +156,10 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-graph` | 状态图 DSL 与编译 |
 | `nano-stream` | 流式输出模式与片段 |
 | `nano-store` | 跨会话存储 |
+| `nano-store-sqlite` | SQLite 跨会话存储 |
 | `nano-cache` | 节点结果缓存 |
 | `nano-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
+| `nano-runtime` | 治理运行时：middleware、Policy v2、HostExec、journal、audit、Session |
+| `nano-sandbox-docker` | Docker / Podman 隔离执行 adapter |
 | `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
 | `nano-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |

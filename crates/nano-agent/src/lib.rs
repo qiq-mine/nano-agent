@@ -1,4 +1,4 @@
-//! Facade crate for the nano-agent graph orchestration engine.
+//! Facade crate for the nano-agent governed runtime and graph orchestration engine.
 //!
 //! Depend on this crate and use the modules below. Each module is one workspace
 //! crate. Behavior is checked against a Python graph library; this is not an

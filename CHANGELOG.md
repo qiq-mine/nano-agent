@@ -12,7 +12,9 @@
 - 0.2.0：Guardrails 与内容来源。Middleware 增加 `before_input`、`before_output`、`on_event`。`MessageRecord.source` 收束为 `user` / `application` / `tool` / `memory` / `subagent` / `system`。来源为 tool / memory / subagent 的不可信内容不能驱动非只读工具免审执行；即使 grant 命中，参数明显来自不可信内容时默认升为 `ask`，unattended 则 `deny`。Policy v2 强制填充 `content_sources`。会话流事件带 `StreamEnvelope`（`event_id`、`seq`、`provisional` / `committed`），客户端可按 `(session_id, seq)` 或 `event_id` 去重。
 - 0.2.0：AgentDefinition 兼容校验。`definition_hash` 对 instructions、model、tools、policy、middleware、runtime profile 的规范化 JSON 做 SHA-256。Session 创建时记下 `definition_id` + `definition_hash`。恢复时 hash 相同则继续；hash 不同但调用方显式迁移则重绑并写 audit；否则返回 `SESSION_EXECUTION_MISMATCH`，不继续跑工具。0.1.x session 没有 hash，打开时视为不兼容，除非走迁移。
 - 0.2.0：独立 crate `nano-sandbox-docker` 提供 Docker/Podman 沙箱 adapter。`SandboxBackend` 只由真正隔离的 adapter 实现。默认不注入 secret，网络默认 `--network none`，allowlist 使用独立网络且禁止 host 网络。`execute` 的 `execution_location` 记为 `sandbox`，与 HostExec 的 `host_exec` 区分。`nano-engine` 与 `nano-graph` 不依赖该 crate。
+- 0.2.0：A2UI 与 eval 接线。治理审批 interrupt 带精确参数、diff、风险、grant 范围、`approval_id`、`args_hash`、`nonce` 与过期时间。A2UI 展示并校验 surface / schema，授权仍由 runtime 一次性消费。Intake 规则与 20 题抽到 `fixtures/intake/`，由 Rust `run_eval_suite` 重跑。
 - 0.2.0：LLM reviewer 接口与 fail-closed。默认关闭，关闭时不调用。只处理原本为 `ask` 的动作，不能把 hard floor 或显式 deny 改成 allow。超时、限流、坏输出或 `unsure` 时，attended 回人工 `ask`，unattended `deny`。同一 session 连续 3 次 reviewer `deny` 后熔断。P0 不提供完整 reviewer 产品路径。
+- 0.2.0：README 与 [docs/治理运行时架构.md](docs/治理运行时架构.md) 同步 HostExec、Sandbox、RuntimeProfile、Environment、Policy v2、journal、audit、guardrails 与 A2UI/eval 下沉后的叙述。
 - 冻结治理运行时设计，见 [docs/治理运行时设计.md](docs/治理运行时设计.md)。本文只定契约，不改 0.1.x 行为。
 - `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。
 - `Command { resume, goto }` 的 goto 目标与被恢复节点在同一超步执行。
