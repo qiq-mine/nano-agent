@@ -27,9 +27,14 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use nano_a2ui::{
+    QuestionDisplay, ToolApprovalDisplay, argument_diff, question_messages,
+    tool_approval_interrupt_fields, tool_approval_messages,
+};
 use nano_runtime::{
-    ApprovalResponse, EnvelopeStream, Principal, PrincipalKind, QuestionResponse, ReconcileOutcome,
-    ReconcileRequest, RuntimeProfile, Session, SessionManager, build_trace_tree,
+    ApprovalResponse, EnvelopeStream, PendingInteraction, Principal, PrincipalKind,
+    QuestionResponse, ReconcileOutcome, ReconcileRequest, RuntimeProfile, Session, SessionManager,
+    build_trace_tree,
 };
 use nano_stream::{StreamMode, StreamModes};
 use nano_types::{ErrorCode, GraphError};
@@ -276,7 +281,12 @@ impl HttpApi {
                         .pending_interactions()
                         .await
                         .map_err(HttpFailure::from_graph)?;
-                    Ok(json_response(StatusCode::OK, json!(pending)))
+                    let views = pending
+                        .iter()
+                        .map(pending_interaction_view)
+                        .collect::<ServiceResult<Vec<_>>>()
+                        .map_err(HttpFailure::from_service)?;
+                    Ok(json_response(StatusCode::OK, json!(views)))
                 }
                 "respond" => {
                     if method != Method::POST {
@@ -676,6 +686,94 @@ struct ReconcileBody {
 #[derive(Debug, Deserialize)]
 struct CreateEnvironmentRequest {
     profile: RuntimeProfile,
+}
+
+fn pending_interaction_view(interaction: &PendingInteraction) -> ServiceResult<Value> {
+    let mut value = serde_json::to_value(interaction)?;
+    match interaction {
+        PendingInteraction::ToolApproval(approval) => {
+            let payload = &approval.payload;
+            let display = ToolApprovalDisplay {
+                approval_id: approval.interaction_id.clone(),
+                args_hash: approval.args_hash.clone(),
+                nonce: approval.nonce.clone(),
+                expires_at_ms: approval.expires_at_ms,
+                tool_name: payload.tool_name.clone(),
+                arguments: payload.arguments_preview.clone(),
+                reason: payload.reason.clone(),
+                risk: payload.risk.clone(),
+                diff: argument_diff(&payload.tool_name, &payload.arguments_preview, None),
+                grant_scope: payload
+                    .grant_scope_offer
+                    .clone()
+                    .and_then(|scope| serde_json::to_value(scope).ok()),
+            };
+            let surface_id = display.surface_id();
+            let messages = tool_approval_messages(&display);
+            let fields = tool_approval_interrupt_fields(&display);
+            let source = json!({
+                "session_id": approval.session_id,
+                "submission_id": payload.submission_id,
+                "execution_id": approval.execution_id,
+                "interaction_id": approval.interaction_id,
+                "approval_id": payload.approval_id,
+                "call_id": payload.call_id,
+                "tool_name": payload.tool_name,
+                "args_hash": approval.args_hash,
+                "nonce": approval.nonce,
+                "effects": payload.effects,
+                "expires_at_ms": approval.expires_at_ms,
+                "status": approval.status,
+                "edit_rounds": approval.edit_rounds,
+            });
+            value["a2ui"] = json!(messages);
+            value["display"] = json!({
+                "surface_id": surface_id,
+                "kind": "tool_approval",
+                "tool_name": display.tool_name,
+                "arguments": display.arguments,
+                "diff": display.diff,
+                "risk": display.risk,
+                "reason": display.reason,
+                "grant_scope": display.grant_scope,
+                "expected_actions": fields.get("expectedActions").cloned().unwrap_or(Value::Null),
+                "source": source,
+            });
+        }
+        PendingInteraction::Question(question) => {
+            let display = QuestionDisplay {
+                question_id: question.interaction_id.clone(),
+                question: question.question.clone(),
+                options: question.options.clone(),
+                allow_free_text: question.allow_free_text,
+                expires_at_ms: question.expires_at_ms,
+            };
+            let surface_id = display.surface_id();
+            let messages = question_messages(&display);
+            let source = json!({
+                "session_id": question.session_id,
+                "submission_id": question.submission_id,
+                "interaction_id": question.interaction_id,
+                "question_id": question.interaction_id,
+                "expires_at_ms": question.expires_at_ms,
+                "status": question.status,
+            });
+            value["a2ui"] = json!(messages);
+            value["display"] = json!({
+                "surface_id": surface_id,
+                "kind": "question",
+                "question": display.question,
+                "options": display.options,
+                "allow_free_text": display.allow_free_text,
+                "expected_actions": [{
+                    "name": "answer_question",
+                    "sourceComponentId": "answer_btn",
+                }],
+                "source": source,
+            });
+        }
+    }
+    Ok(value)
 }
 
 struct HttpFailure {

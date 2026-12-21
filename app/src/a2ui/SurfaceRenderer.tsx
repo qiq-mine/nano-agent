@@ -41,6 +41,7 @@ function readStringValue(value: unknown, dataModel: Record<string, unknown>): st
   const resolved = resolveValue(value, dataModel);
   if (typeof resolved === 'string') return resolved;
   if (resolved === null || resolved === undefined) return '';
+  if (typeof resolved === 'object') return JSON.stringify(resolved);
   return String(resolved);
 }
 

@@ -548,6 +548,33 @@ async fn http_api_handles_pending_respond_cancel_and_reconcile_jobs() {
     let approval_id = pending[0]["interaction_id"].as_str().expect("approval id");
     let nonce = pending[0]["nonce"].as_str().expect("nonce");
     let args_hash = pending[0]["args_hash"].as_str().expect("args hash");
+    assert_eq!(pending[0]["display"]["kind"], "tool_approval");
+    assert_eq!(pending[0]["display"]["tool_name"], "write_file");
+    assert_eq!(
+        pending[0]["display"]["arguments"]["path"],
+        "/workspace/out.txt"
+    );
+    assert!(pending[0]["display"]["risk"].is_string());
+    assert!(
+        pending[0]["display"]["diff"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+    );
+    assert_eq!(pending[0]["display"]["source"]["session_id"], "s-actions");
+    assert_eq!(pending[0]["display"]["source"]["approval_id"], approval_id);
+    assert_eq!(pending[0]["a2ui"][0]["version"], "1.0");
+    assert_eq!(
+        pending[0]["a2ui"][0]["createSurface"]["surfaceId"],
+        format!("approval:{approval_id}")
+    );
+    let components = pending[0]["a2ui"][0]["createSurface"]["components"]
+        .as_array()
+        .expect("a2ui components");
+    assert!(
+        components
+            .iter()
+            .any(|component| component["component"] == "Diff")
+    );
 
     let bob_pending = with_principal(
         client.get(format!("{base}/sessions/s-actions/pending")),
@@ -634,6 +661,15 @@ async fn http_api_handles_pending_respond_cancel_and_reconcile_jobs() {
     .await
     .expect("pending question json");
     assert_eq!(pending_question[0]["kind"], "question");
+    assert_eq!(pending_question[0]["display"]["kind"], "question");
+    assert_eq!(
+        pending_question[0]["display"]["source"]["question_id"],
+        question.interaction_id
+    );
+    assert_eq!(
+        pending_question[0]["a2ui"][0]["createSurface"]["surfaceId"],
+        format!("question:{}", question.interaction_id)
+    );
 
     let invalid_answer = with_principal(
         client

@@ -190,11 +190,28 @@ data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-..
 返回 `PendingInteraction[]`。每项带 `kind` 判别字段：
 
 - `tool_approval`：`interaction_id`、`session_id`、`execution_id`、`status`、
-  `payload`（含精确参数、diff、风险、grant 范围等）、`expires_at_ms`、`nonce`、
-  `args_hash`、`edit_rounds`、`consumed_response?`。
+  `payload`（含 `tool_name`、精确参数预览、effects、reason、risk、grant scope offer 等）、
+  `expires_at_ms`、`nonce`、`args_hash`、`edit_rounds`、`consumed_response?`。
 - `question`：`interaction_id`、`question`、`options`、`allow_free_text`、
   `context?`、`created_at_ms`、`expires_at_ms`、`status`、`answer?`、
   `answered_by?`、`answered_at_ms?`。
+
+此外，每个 pending 记录附带由 runtime `nano-a2ui` 生成的展示字段（0.2.0 兼容扩展）：
+
+- `a2ui`：A2UI v1.0 `AgentMessage[]`（`createSurface` 等）。approval 卡片由
+  `ToolApprovalDisplay` 生成，包含 `Text` / `Diff` / `TextField` / `Button`
+  （`approve` / `reject` / `allow_session` / `edit`）与 `arguments`、`risk`、
+  `grant_scope`、绑定 `approval_id`/`nonce`/`args_hash`；question 卡片由
+  `QuestionDisplay` 生成，包含 `answer_question` 动作与绑定 `question_id`。
+- `display`：runtime 展示快照，含 `surface_id`、`kind`、`tool_name?`、
+  `arguments?`、`diff[]`、`risk?`、`reason?`、`grant_scope?`、`question?`、
+  `options?`、`allow_free_text?`、`expected_actions[]` 与 `source`（session /
+  submission / execution / interaction / approval / call / tool / args_hash /
+  nonce / effects / expires_at_ms / status / edit_rounds 等来源标识）。
+
+前端 Protocol Inspector 直接渲染 `a2ui` surface，并将 renderer action 映射为
+`POST /respond` 的扁平请求；diff、风险、参数、grant range 与来源标识均来自 runtime
+下发的 pending 数据，不在浏览器端伪造。取消 pending 使用 `POST /cancel`。
 
 #### `POST /sessions/:id/respond`
 
