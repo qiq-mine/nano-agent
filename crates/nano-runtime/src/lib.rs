@@ -21,6 +21,7 @@ pub mod journal_gate;
 pub mod memory;
 pub mod middleware;
 pub mod prompt;
+pub mod reviewer;
 pub mod session;
 pub mod skills;
 pub mod state;
@@ -65,6 +66,10 @@ pub use middleware::{
 };
 pub use nano_prebuilt::ExecutionLocation;
 pub use prompt::build_harness_prompt;
+pub use reviewer::{
+    DEFAULT_REVIEWER_TIMEOUT_MS, REVIEWER_DENY_CIRCUIT_THRESHOLD, Reviewer, ReviewerCircuit,
+    ReviewerDecision, ReviewerError,
+};
 pub use session::{Session, SessionManager};
 pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{

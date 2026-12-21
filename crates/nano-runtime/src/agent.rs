@@ -35,6 +35,7 @@ use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
 use crate::prompt::build_harness_prompt;
+use crate::reviewer::Reviewer;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
 
 /// Builder for [`DeepAgent`].
@@ -50,6 +51,9 @@ pub struct DeepAgentBuilder {
     policy: Option<PolicyEngine>,
     attendance: Attendance,
     policy_bypass: bool,
+    reviewer: Option<Arc<dyn Reviewer>>,
+    reviewer_enabled: bool,
+    reviewer_timeout_ms: Option<u64>,
     principal: Principal,
     workspace_roots: Vec<String>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
@@ -76,6 +80,9 @@ impl DeepAgentBuilder {
             policy: None,
             attendance: Attendance::Attended,
             policy_bypass: false,
+            reviewer: None,
+            reviewer_enabled: false,
+            reviewer_timeout_ms: None,
             principal: Principal::default(),
             workspace_roots: Vec::new(),
             checkpointer: None,
@@ -150,6 +157,25 @@ impl DeepAgentBuilder {
     /// Enables explicit policy bypass. Hard floors still apply.
     pub fn policy_bypass(mut self, bypass: bool) -> Self {
         self.policy_bypass = bypass;
+        self
+    }
+
+    /// Attaches a reviewer implementation. The reviewer stays off until
+    /// [`Self::enable_reviewer`] is called.
+    pub fn reviewer(mut self, reviewer: Arc<dyn Reviewer>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
+    /// Explicitly enables the LLM reviewer. Default is off.
+    pub fn enable_reviewer(mut self) -> Self {
+        self.reviewer_enabled = true;
+        self
+    }
+
+    /// Sets the reviewer timeout in milliseconds.
+    pub fn reviewer_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.reviewer_timeout_ms = Some(timeout_ms);
         self
     }
 
@@ -260,6 +286,15 @@ impl DeepAgentBuilder {
         policy = policy.with_attendance(self.attendance);
         if self.policy_bypass {
             policy = policy.with_bypass(true);
+        }
+        if let Some(reviewer) = &self.reviewer {
+            policy = policy.with_reviewer(Arc::clone(reviewer));
+        }
+        if self.reviewer_enabled {
+            policy = policy.enable_reviewer();
+        }
+        if let Some(timeout_ms) = self.reviewer_timeout_ms {
+            policy = policy.with_reviewer_timeout_ms(timeout_ms);
         }
         let execution_store = self
             .execution_store
