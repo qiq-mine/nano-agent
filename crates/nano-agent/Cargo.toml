@@ -21,6 +21,7 @@ nano-engine.workspace = true
 nano-graph.workspace = true
 nano-mcp.workspace = true
 nano-openai.workspace = true
+nano-provider.workspace = true
 nano-prebuilt.workspace = true
 nano-runtime.workspace = true
 nano-store.workspace = true

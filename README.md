@@ -121,6 +121,7 @@ GitHub 仓库名保持 `qiq-mine/nano-agent`。
 - `nano_agent::runtime`：Policy v2、Session、HostExec、RuntimeProfile、journal、audit、intake eval
 - `nano_agent::mcp`：MCP stdio/HTTP 客户端与 `McpToolset`；经 `nano_agent::runtime::McpMiddleware` 受管接入（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.1）
 - `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
+- `nano_agent::provider`：Provider 与凭据抽象、Anthropic/Gemini/local/OpenAI-compatible 适配、重试与脱敏诊断（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.2）
 - `nano_agent::a2ui`：A2UI v1.0 线协议、catalog 与图桥接（见 [docs/A2UI协议集成.md](docs/A2UI协议集成.md)）
 - `nano_agent::engine`：直接搭引擎，不经过 DSL
 - `nano-sandbox-docker`：Docker / Podman 隔离执行 adapter（不经门面默认重导出）
@@ -164,4 +165,5 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-mcp` | MCP stdio/HTTP JSON-RPC 客户端、tool allowlist/overrides、凭据解析；由 runtime 的 `McpMiddleware` 受管接入 |
 | `nano-sandbox-docker` | Docker / Podman 隔离执行 adapter |
 | `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
+| `nano-provider` | Provider/credential 抽象：memory/env/keychain/secret-manager/file resolver、Anthropic/Gemini/local/OpenAI-compatible 适配与重试诊断 |
 | `nano-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |
