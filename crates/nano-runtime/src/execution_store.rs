@@ -13,6 +13,7 @@ use crate::approval::{
 use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{ExecutionBatch, ExecutionTransition, PendingConsume};
 use crate::grant::Grant;
+use crate::intake::EvalCaseResult;
 use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
@@ -183,6 +184,40 @@ pub trait ExecutionStore: Send + Sync {
             .collect())
     }
 
+    /// Appends one eval case result. `(session_id, run_id, case_id)` must be unique.
+    async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult>;
+
+    /// Returns eval case results for `session_id` in append order.
+    async fn list_eval_results(&self, session_id: &str) -> Result<Vec<EvalCaseResult>>;
+
+    /// Returns eval case results for one run within `session_id`.
+    async fn list_eval_results_for_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<EvalCaseResult>> {
+        Ok(self
+            .list_eval_results(session_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.run_id == run_id)
+            .collect())
+    }
+
+    /// Returns eval case results for one turn within `session_id`.
+    async fn list_eval_results_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<EvalCaseResult>> {
+        Ok(self
+            .list_eval_results(session_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.turn_id == turn_id)
+            .collect())
+    }
+
     /// Returns the store-level HMAC key used for low-entropy secret summaries.
     async fn hmac_key(&self) -> Result<Vec<u8>>;
 
@@ -205,6 +240,7 @@ struct MemoryState {
     bindings: BTreeMap<String, SessionBinding>,
     audit: BTreeMap<String, Vec<AuditEvent>>,
     traces: BTreeMap<String, Vec<TraceEvent>>,
+    eval_results: Vec<EvalCaseResult>,
     hmac_key: Option<Vec<u8>>,
     checkpoints: BTreeMap<(String, String, String), crate::execution_batch::CheckpointWrite>,
 }
@@ -536,6 +572,32 @@ impl ExecutionStore for MemoryExecutionStore {
     async fn list_trace(&self, session_id: &str) -> Result<Vec<TraceEvent>> {
         let state = self.lock()?;
         Ok(state.traces.get(session_id).cloned().unwrap_or_default())
+    }
+
+    async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {
+        let mut state = self.lock()?;
+        if state.eval_results.iter().any(|existing| {
+            existing.session_id == result.session_id
+                && existing.run_id == result.run_id
+                && existing.case_id == result.case_id
+        }) {
+            return Err(GraphError::Internal(format!(
+                "eval result `{}` for run `{}` already exists",
+                result.case_id, result.run_id
+            )));
+        }
+        state.eval_results.push(result.clone());
+        Ok(result)
+    }
+
+    async fn list_eval_results(&self, session_id: &str) -> Result<Vec<EvalCaseResult>> {
+        let state = self.lock()?;
+        Ok(state
+            .eval_results
+            .iter()
+            .filter(|row| row.session_id == session_id)
+            .cloned()
+            .collect())
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

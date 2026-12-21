@@ -16,6 +16,7 @@ use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
 use crate::execution_store::{ExecutionStore, consume_locked};
 use crate::grant::Grant;
+use crate::intake::EvalCaseResult;
 use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
@@ -113,6 +114,20 @@ BEFORE DELETE ON nano_agent_trace_events
 BEGIN
     SELECT RAISE(ABORT, 'trace events are append-only');
 END;
+
+CREATE TABLE IF NOT EXISTS nano_agent_eval_results (
+    run_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (session_id, run_id, case_id)
+);
+CREATE INDEX IF NOT EXISTS nano_agent_eval_results_session
+    ON nano_agent_eval_results (session_id, ordinal);
+CREATE INDEX IF NOT EXISTS nano_agent_eval_results_turn
+    ON nano_agent_eval_results (session_id, turn_id);
 
 CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
@@ -676,6 +691,51 @@ impl ExecutionStore for SqliteExecutionStore {
             events.push(serde_json::from_str(&row.map_err(db_error)?)?);
         }
         Ok(events)
+    }
+
+    async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {
+        let conn = self.lock()?;
+        let ordinal: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM nano_agent_eval_results",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let payload = serde_json::to_string(&result)?;
+        conn.execute(
+            "INSERT INTO nano_agent_eval_results
+                (run_id, case_id, session_id, turn_id, ordinal, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                result.run_id,
+                result.case_id,
+                result.session_id,
+                result.turn_id,
+                ordinal,
+                payload
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(result)
+    }
+
+    async fn list_eval_results(&self, session_id: &str) -> Result<Vec<EvalCaseResult>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM nano_agent_eval_results
+                 WHERE session_id = ?1 ORDER BY ordinal ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(results)
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

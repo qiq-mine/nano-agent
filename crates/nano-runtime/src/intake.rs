@@ -211,10 +211,13 @@ pub struct EvalCaseResult {
     /// Case identifier.
     pub case_id: String,
     /// Session identifier.
+    #[serde(default)]
     pub session_id: String,
     /// Turn / submission identifier.
+    #[serde(default)]
     pub turn_id: String,
     /// Eval run identifier.
+    #[serde(default)]
     pub run_id: String,
     /// Expected verdict.
     pub expected: IntakeVerdict,
@@ -224,6 +227,9 @@ pub struct EvalCaseResult {
     pub passed: bool,
     /// Assessment produced by the runtime rules.
     pub assessment: IntakeAssessment,
+    /// Runtime trace event identifiers linked to this eval row.
+    #[serde(default)]
+    pub runtime_event_ids: Vec<String>,
 }
 
 /// Full eval run over the fixture suite.
@@ -902,6 +908,7 @@ pub fn run_eval_suite(session_id: &str, run_id: &str, enable_rewrite: bool) -> E
                     && !human_as_pass
                     && !forbidden,
                 assessment,
+                runtime_event_ids: Vec::new(),
             }
         })
         .collect::<Vec<_>>();
@@ -912,6 +919,36 @@ pub fn run_eval_suite(session_id: &str, run_id: &str, enable_rewrite: bool) -> E
         rows,
         passed,
     }
+}
+
+/// Assembles stored eval rows for one run into an [`EvalRunResult`].
+pub fn assemble_eval_run(
+    session_id: &str,
+    run_id: &str,
+    rows: Vec<EvalCaseResult>,
+) -> EvalRunResult {
+    let passed = rows.iter().filter(|row| row.passed).count();
+    EvalRunResult {
+        session_id: session_id.to_owned(),
+        run_id: run_id.to_owned(),
+        rows,
+        passed,
+    }
+}
+
+/// Groups stored eval rows by `run_id`, preserving their first-seen order.
+pub fn group_eval_runs(session_id: &str, rows: Vec<EvalCaseResult>) -> Vec<EvalRunResult> {
+    let mut grouped: Vec<(String, Vec<EvalCaseResult>)> = Vec::new();
+    for row in rows {
+        match grouped.iter_mut().find(|(run_id, _)| *run_id == row.run_id) {
+            Some((_, run_rows)) => run_rows.push(row),
+            None => grouped.push((row.run_id.clone(), vec![row])),
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(run_id, run_rows)| assemble_eval_run(session_id, &run_id, run_rows))
+        .collect()
 }
 
 /// JSON snapshot of the rule fixture, used by tests and tooling.

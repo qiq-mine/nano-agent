@@ -12,6 +12,7 @@ pub mod canonical;
 pub mod clock;
 pub mod definition;
 pub mod environment;
+pub mod evidence_api;
 pub mod execution_batch;
 pub mod execution_store;
 pub mod execution_store_postgres;
@@ -66,6 +67,7 @@ pub use environment::{
     Environment, EnvironmentProvisioner, EnvironmentState, IsolationBoundary,
     MemoryEnvironmentProvisioner,
 };
+pub use evidence_api::{EvidenceApi, EvidenceServer};
 pub use execution_batch::{CheckpointWrite, ExecutionBatch};
 pub use execution_store::{ExecutionStore, MemoryExecutionStore};
 pub use execution_store_postgres::PostgresExecutionStore;
@@ -75,8 +77,8 @@ pub use guardrail::GuardrailMiddleware;
 pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
 pub use intake::{
     EvalCase, EvalCaseResult, EvalRunResult, IntakeAssessment, IntakeRisk, IntakeVerdict,
-    analyze_with_rules, decide_verdict, detect_risk, eval_cases, evaluate_intake, run_eval_suite,
-    score_assessment, workspace_members,
+    analyze_with_rules, assemble_eval_run, decide_verdict, detect_risk, eval_cases,
+    evaluate_intake, group_eval_runs, run_eval_suite, score_assessment, workspace_members,
 };
 pub use journal::{
     ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding, ToolExecution,

@@ -36,6 +36,7 @@ nano-graph.workspace = true
 nano-prebuilt.workspace = true
 nano-stream.workspace = true
 nano-types.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
