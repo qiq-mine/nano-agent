@@ -1,6 +1,6 @@
 [package]
 name = "nano-agent"
-description = "Stateful graph orchestration: super-steps, interrupts, and checkpoints."
+description = "Governed agent runtime with stateful graph orchestration, interrupts, and checkpoints."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

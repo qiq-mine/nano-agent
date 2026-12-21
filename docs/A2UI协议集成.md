@@ -28,7 +28,7 @@ A2UI 是 Agent 与渲染器之间的声明式 UI 协议：Agent 发送扁平组�
   后者可挂自定义 `response_schema` 做入站校验；
   重放时按当前中断调用序号对照 `resume_values` 判断该次调用是否已应答，
   只跳过已应答调用的重发（同一节点后续新的 `ask_ui` 仍会发送）。
-  `request_approval_ui` 默认附带批准/拒绝的 `response_schema`。
+  `request_approval_ui` 默认附带批准/拒绝的 `response_schema`。治理审批另走 `tool_approval_messages`：展示精确参数、diff、风险与 grant 范围，resume 必须带回 `approval_id`、`nonce`、`args_hash`。A2UI 校验 surface / schema，不负责授权。
 - 恢复用 `Command::resume(Resume::ById)`：默认 resume 值是 `action` 的已解析
   `context`；需要动作名/来源组件/时间戳做路由或审计时改用
   `action_to_command_for_interrupt_with_metadata`，resume 值为

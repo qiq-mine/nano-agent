@@ -1,12 +1,12 @@
 [package]
 name = "nano-runtime"
-description = "Product runtime: middleware, workspace backends, and deep agent sessions."
+description = "Governed runtime: policy, HostExec, journal, audit, and deep agent sessions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["graph", "agent", "runtime", "harness"]
+keywords = ["graph", "agent", "runtime", "policy"]
 categories = ["asynchronous"]
 
 [dependencies]
