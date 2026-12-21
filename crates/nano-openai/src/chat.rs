@@ -390,6 +390,14 @@ impl ChatModel for OpenAiChatModel {
         let resp = self.complete(messages, ctx).await?;
         Ok(build_model_output(resp))
     }
+
+    fn definition_provider(&self) -> &str {
+        "openai-compatible"
+    }
+
+    fn definition_model_name(&self) -> &str {
+        &self.model
+    }
 }
 
 impl OpenAiChatModel {

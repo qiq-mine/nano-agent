@@ -232,7 +232,7 @@ impl ToolExecution {
     }
 }
 
-/// Session binding written in P0a. Restore checks land in P0b.
+/// Session binding written at session start and checked on restore.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBinding {
     /// Session identifier.

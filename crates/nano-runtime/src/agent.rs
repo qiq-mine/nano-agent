@@ -24,6 +24,10 @@ use crate::builtin::{
 };
 use crate::canonical::sha256_hex;
 use crate::clock::{Clock, SystemClock};
+use crate::definition::{
+    AgentDefinition, AgentDefinitionModel, DEFAULT_DEFINITION_ID, DEFAULT_DEFINITION_VERSION,
+    policy_hash,
+};
 use crate::environment::Environment;
 use crate::execution_batch::{ExecutionBatch, ExecutionTransition};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
@@ -67,6 +71,9 @@ pub struct DeepAgentBuilder {
     audit_config: AuditConfig,
     max_steps: usize,
     defaults: bool,
+    definition_id: String,
+    definition_version: String,
+    model_identity: Option<AgentDefinitionModel>,
 }
 
 impl DeepAgentBuilder {
@@ -98,12 +105,33 @@ impl DeepAgentBuilder {
             audit_config: AuditConfig::default(),
             max_steps: 32,
             defaults: false,
+            definition_id: DEFAULT_DEFINITION_ID.into(),
+            definition_version: DEFAULT_DEFINITION_VERSION.into(),
+            model_identity: None,
         }
     }
 
     /// Sets the caller system prompt.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Sets the compile-time definition id recorded on sessions.
+    pub fn definition_id(mut self, definition_id: impl Into<String>) -> Self {
+        self.definition_id = definition_id.into();
+        self
+    }
+
+    /// Sets the definition version recorded on the compiled agent.
+    pub fn definition_version(mut self, definition_version: impl Into<String>) -> Self {
+        self.definition_version = definition_version.into();
+        self
+    }
+
+    /// Overrides the model identity included in the definition hash.
+    pub fn model_identity(mut self, model: AgentDefinitionModel) -> Self {
+        self.model_identity = Some(model);
         self
     }
 
@@ -334,15 +362,26 @@ impl DeepAgentBuilder {
             self.environment.as_ref(),
             self.sandbox.is_some(),
         )?;
-        let definition_hash = definition_hash_for(
-            self.system_prompt.as_deref(),
-            &descriptors,
-            &self.stack,
-            runtime_profile_hash.as_deref(),
-        );
+        let mut middleware_names = vec!["policy".to_owned()];
+        middleware_names.extend(self.stack.names());
+        let model_identity = self
+            .model_identity
+            .clone()
+            .unwrap_or_else(|| AgentDefinitionModel::from_chat_model(self.model.as_ref()));
+        let definition = AgentDefinition::compile(crate::definition::AgentDefinitionInput {
+            definition_id: self.definition_id.clone(),
+            definition_version: self.definition_version.clone(),
+            instructions: self.system_prompt.clone().unwrap_or_default(),
+            model: model_identity,
+            tools: descriptors.values().cloned().collect(),
+            policy_hash: policy_hash(&policy)?,
+            middleware: middleware_names,
+            runtime_profile_hash: runtime_profile_hash.clone(),
+        })?;
+        let definition_hash = definition.definition_hash.clone();
         let audit_identity = AuditIdentity {
             actor: self.principal.clone(),
-            definition_id: "nano-agent".into(),
+            definition_id: definition.definition_id.clone(),
             definition_hash: definition_hash.clone(),
             policy_version: policy.version(),
         };
@@ -355,8 +394,8 @@ impl DeepAgentBuilder {
         middleware = middleware.with_context(PolicyContext {
             principal: self.principal.clone(),
             definition: crate::builtin::PolicyDefinition {
-                definition_id: "nano-agent".into(),
-                definition_version: "0.2.0".into(),
+                definition_id: definition.definition_id.clone(),
+                definition_version: definition.definition_version.clone(),
                 definition_hash: definition_hash.clone(),
             },
             session_id: String::new(),
@@ -421,8 +460,9 @@ impl DeepAgentBuilder {
             store: self.store,
             execution_store: runtime.execution_store.clone(),
             clock: runtime.clock.clone(),
-            definition_id: "nano-agent".into(),
+            definition_id: definition.definition_id.clone(),
             definition_hash,
+            definition,
             runtime_profile_hash,
             environment: self.environment,
             principal: self.principal,
@@ -441,6 +481,7 @@ pub struct DeepAgent {
     clock: Arc<dyn Clock>,
     definition_id: String,
     definition_hash: String,
+    definition: AgentDefinition,
     runtime_profile_hash: Option<String>,
     environment: Option<Environment>,
     principal: crate::builtin::Principal,
@@ -486,6 +527,16 @@ impl DeepAgent {
     /// Returns the definition hash recorded on sessions.
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash
+    }
+
+    /// Returns the compiled [`AgentDefinition`].
+    pub fn definition(&self) -> &AgentDefinition {
+        &self.definition
+    }
+
+    /// Returns the definition version recorded on sessions.
+    pub fn definition_version(&self) -> &str {
+        &self.definition.definition_version
     }
 
     /// Returns the runtime profile hash included in [`Self::definition_hash`].
@@ -999,21 +1050,6 @@ fn resolve_runtime_profile_hash(
         Some(profile) => Ok(Some(profile.runtime_profile_hash()?)),
         None => Ok(None),
     }
-}
-
-fn definition_hash_for(
-    system_prompt: Option<&str>,
-    descriptors: &BTreeMap<String, nano_prebuilt::ToolDescriptor>,
-    stack: &MiddlewareStack,
-    runtime_profile_hash: Option<&str>,
-) -> String {
-    let payload = json!({
-        "instructions": system_prompt.unwrap_or(""),
-        "tools": descriptors.keys().cloned().collect::<Vec<_>>(),
-        "middleware": stack.names(),
-        "runtime_profile_hash": runtime_profile_hash,
-    });
-    sha256_hex(payload.to_string().as_bytes())
 }
 
 fn last_tool_calls(state: &HarnessState) -> Vec<ToolCall> {
