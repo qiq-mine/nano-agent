@@ -129,8 +129,9 @@ impl DeepAgentBuilder {
 
     /// Sets isolated sandbox execution for `execute`.
     ///
-    /// [`crate::LocalFsBackend`] cannot be passed here. Docker/Podman adapters
-    /// land in P0b. Compile requires a ready isolated [`Environment`].
+    /// [`crate::LocalFsBackend`] cannot be passed here. Isolated execution is
+    /// provided by a sandbox adapter such as `nano-sandbox-docker`. Compile
+    /// requires a ready isolated [`Environment`].
     pub fn sandbox(mut self, sandbox: Arc<dyn SandboxBackend>) -> Self {
         self.sandbox = Some(sandbox);
         self

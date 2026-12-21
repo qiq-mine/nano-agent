@@ -148,7 +148,8 @@ pub trait HostExecBackend: Backend {
 ///
 /// [`LocalFsBackend`] must not implement this trait. A [`crate::RuntimeProfile`]
 /// is not a sandbox; isolated execution requires a provisioned
-/// [`crate::Environment`]. Docker/Podman adapters land in a later P0b slice.
+/// [`crate::Environment`]. The Docker/Podman adapter lives in the separate
+/// `nano-sandbox-docker` crate. Host execution stays on [`HostExecBackend`].
 #[async_trait]
 pub trait SandboxBackend: Backend {
     /// Returns the execution location recorded for this backend.

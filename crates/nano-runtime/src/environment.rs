@@ -262,8 +262,8 @@ impl Environment {
 
 /// Provisions and tears down [`Environment`] instances from a [`RuntimeProfile`].
 ///
-/// Docker/Podman adapters implement this trait in a later crate. This slice
-/// only defines the lifecycle boundary.
+/// Docker/Podman adapters implement this trait in `nano-sandbox-docker`.
+/// Memory provisioners stay non-isolating.
 #[async_trait]
 pub trait EnvironmentProvisioner: Send + Sync {
     /// Stable provisioner name recorded on the environment.
