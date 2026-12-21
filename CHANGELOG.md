@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 冻结治理运行时设计，见 [docs/治理运行时设计.md](docs/治理运行时设计.md)。本文只定契约，不改 0.1.x 行为。
 - `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。
 - `Command { resume, goto }` 的 goto 目标与被恢复节点在同一超步执行。
 - `interrupt_before` 暂停时只把节点放在 `next`，不再返回合成 `__interrupt__` 载荷。继续执行用空输入 `invoke`。
