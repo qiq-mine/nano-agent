@@ -443,6 +443,21 @@ impl PolicyEngine {
         self.approval_ttl_ms
     }
 
+    /// Returns configured policy rules.
+    pub fn rules(&self) -> &[PolicyRule] {
+        &self.rules
+    }
+
+    /// Returns whether explicit bypass is enabled.
+    pub const fn bypass(&self) -> bool {
+        self.bypass
+    }
+
+    /// Returns the reviewer timeout in milliseconds.
+    pub const fn reviewer_timeout_ms(&self) -> u64 {
+        self.reviewer_timeout_ms
+    }
+
     /// Evaluates a tool call using the built-in or undeclared descriptor.
     pub fn evaluate(&self, call: &ToolCall) -> PolicyDecision {
         self.evaluate_call(call, &descriptor_for(&call.name), &PolicyContext::default())

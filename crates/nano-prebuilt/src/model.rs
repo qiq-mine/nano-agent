@@ -114,6 +114,24 @@ pub trait ChatModel: Send + Sync {
         let message = self.invoke_with_context(messages, ctx).await?;
         Ok(ModelOutput::new(message))
     }
+
+    /// Provider label recorded on the compiled agent definition.
+    ///
+    /// The default keeps existing models compatible. Changing the returned
+    /// value produces a new definition hash.
+    fn definition_provider(&self) -> &str {
+        "unspecified"
+    }
+
+    /// Model name recorded on the compiled agent definition.
+    fn definition_model_name(&self) -> &str {
+        "unspecified"
+    }
+
+    /// Optional model pin recorded on the compiled agent definition.
+    fn definition_model_pin(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Closure-backed model adapter.

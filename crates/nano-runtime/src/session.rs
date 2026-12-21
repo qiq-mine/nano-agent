@@ -11,6 +11,9 @@ use crate::agent::DeepAgent;
 use crate::approval::{ApprovalResponse, PendingApproval};
 use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity};
 use crate::builtin::Principal;
+use crate::definition::{
+    DefinitionMigration, RecordedDefinition, check_restore_compatibility, session_mismatch,
+};
 use crate::execution_batch::ExecutionBatch;
 use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
@@ -63,8 +66,82 @@ impl Session {
             .with_recursion_limit(self.agent.max_steps())
     }
 
+    /// Checks that this session can continue under the compiled definition.
+    ///
+    /// A matching hash continues. A missing 0.1.x hash or a different hash
+    /// returns [`nano_types::ErrorCode::SessionExecutionMismatch`] unless the
+    /// caller first runs [`Self::migrate`].
+    pub async fn restore(&self) -> Result<()> {
+        let recorded = self.recorded_definition().await?;
+        check_restore_compatibility(&recorded, self.agent.definition())
+    }
+
+    /// Rebinds an incompatible session to the current definition and writes audit.
+    ///
+    /// `from_hash` must match the recorded hash. Use
+    /// [`DefinitionMigration::unhashed`] for a 0.1.x session with no hash.
+    pub async fn migrate(&self, migration: DefinitionMigration) -> Result<()> {
+        let recorded = self.recorded_definition().await?;
+        match &recorded {
+            RecordedDefinition::Absent => {
+                return Err(session_mismatch(
+                    "cannot migrate a session that has not started",
+                ));
+            }
+            RecordedDefinition::Unhashed => {
+                if migration.from_hash.is_some() {
+                    return Err(session_mismatch(
+                        "migration from_hash does not match a session with no definition hash",
+                    ));
+                }
+            }
+            RecordedDefinition::Bound {
+                definition_hash, ..
+            } => {
+                if migration.from_hash.as_deref() != Some(definition_hash.as_str()) {
+                    return Err(session_mismatch(
+                        "migration from_hash does not match the recorded definition hash",
+                    ));
+                }
+                if definition_hash == self.agent.definition_hash()
+                    && recorded_id_matches(&recorded, self.agent.definition_id())
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let previous_hash = match &recorded {
+            RecordedDefinition::Bound {
+                definition_hash, ..
+            } => Some(definition_hash.clone()),
+            RecordedDefinition::Unhashed | RecordedDefinition::Absent => None,
+        };
+        self.write_binding(None).await?;
+        let mut event = AuditEvent::new(
+            AuditEventKind::DefinitionMigrated,
+            &AuditIdentity {
+                actor: self.agent.principal().clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                policy_version: crate::audit::DEFAULT_POLICY_VERSION.into(),
+            },
+            self.id.clone(),
+            self.agent.clock().now_ms(),
+            "migrate",
+            "definition_migration",
+        );
+        event.result_summary = Some(json!({
+            "from_hash": previous_hash,
+            "to_hash": self.agent.definition_hash(),
+            "reason": migration.reason,
+        }));
+        self.agent.execution_store().append_audit(event).await?;
+        Ok(())
+    }
+
     /// Sends a user message and runs the agent.
     pub async fn send(&self, user_text: impl Into<String>) -> Result<HarnessState> {
+        self.restore().await?;
         let text = user_text.into();
         let submission_id = format!(
             "sub-{}",
@@ -72,15 +149,7 @@ impl Session {
                 format!("{}:{}", self.id, crate::backend::now_ms_public()).as_bytes()
             )
         );
-        self.agent
-            .execution_store()
-            .put_session_binding(SessionBinding {
-                session_id: self.id.clone(),
-                definition_id: self.agent.definition_id().to_owned(),
-                definition_hash: self.agent.definition_hash().to_owned(),
-                submission_id: Some(submission_id.clone()),
-            })
-            .await?;
+        self.write_binding(Some(submission_id.clone())).await?;
         let output = self
             .agent
             .graph()
@@ -101,6 +170,7 @@ impl Session {
 
     /// Resumes a paused session with `command`.
     pub async fn resume(&self, command: Command) -> Result<HarnessState> {
+        self.restore().await?;
         let output = self.agent.graph().invoke(command, &self.config()).await?;
         decode_state(output)
     }
@@ -128,6 +198,7 @@ impl Session {
             .ok_or_else(|| {
                 nano_types::GraphError::TaskNotFound("checkpoint for the configured thread".into())
             })?;
+        self.restore().await?;
         let child = Session {
             id: new_session_id.into(),
             agent: self.agent.clone(),
@@ -141,6 +212,7 @@ impl Session {
                 tuple.checkpoint.channel_versions,
             )
             .await?;
+        child.write_binding(None).await?;
         Ok(child)
     }
 
@@ -328,6 +400,67 @@ impl Session {
     /// Returns the session principal used for reconcile authorization.
     pub fn principal(&self) -> &Principal {
         self.agent.principal()
+    }
+
+    async fn write_binding(&self, submission_id: Option<String>) -> Result<()> {
+        self.agent
+            .execution_store()
+            .put_session_binding(SessionBinding {
+                session_id: self.id.clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                submission_id,
+            })
+            .await
+    }
+
+    async fn recorded_definition(&self) -> Result<RecordedDefinition> {
+        if let Some(binding) = self
+            .agent
+            .execution_store()
+            .get_session_binding(&self.id)
+            .await?
+        {
+            if binding.definition_hash.is_empty() {
+                return Ok(RecordedDefinition::Unhashed);
+            }
+            return Ok(RecordedDefinition::Bound {
+                definition_id: binding.definition_id,
+                definition_hash: binding.definition_hash,
+            });
+        }
+        if self.agent.checkpointer().is_none() {
+            return Ok(RecordedDefinition::Absent);
+        }
+        let snapshot = self.agent.graph().get_state(&self.config()).await?;
+        let empty = snapshot
+            .values
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+            && snapshot.metadata.is_none();
+        if empty {
+            return Ok(RecordedDefinition::Absent);
+        }
+        let state_hash = snapshot
+            .values
+            .get("definition_hash")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if state_hash.is_empty() {
+            Ok(RecordedDefinition::Unhashed)
+        } else {
+            Ok(RecordedDefinition::Bound {
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: state_hash.to_owned(),
+            })
+        }
+    }
+}
+
+fn recorded_id_matches(recorded: &RecordedDefinition, current_id: &str) -> bool {
+    match recorded {
+        RecordedDefinition::Bound { definition_id, .. } => definition_id == current_id,
+        RecordedDefinition::Absent | RecordedDefinition::Unhashed => false,
     }
 }
 

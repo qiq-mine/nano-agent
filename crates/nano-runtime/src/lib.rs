@@ -10,6 +10,7 @@ pub mod backend;
 pub mod builtin;
 pub mod canonical;
 pub mod clock;
+pub mod definition;
 pub mod environment;
 pub mod execution_batch;
 pub mod execution_store;
@@ -51,6 +52,10 @@ pub use builtin::{
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use definition::{
+    AgentDefinition, AgentDefinitionInput, AgentDefinitionModel, DEFAULT_DEFINITION_ID,
+    DEFAULT_DEFINITION_VERSION, DefinitionMigration, RecordedDefinition,
+};
 pub use environment::{
     Environment, EnvironmentProvisioner, EnvironmentState, IsolationBoundary,
     MemoryEnvironmentProvisioner,
