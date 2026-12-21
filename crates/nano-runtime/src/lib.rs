@@ -35,8 +35,8 @@ pub use audit::{
 };
 pub use backend::{
     Backend, CompositeBackend, EditResult, ExecOutput, ExecRequest, FileInfo, GrepHit,
-    LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend, WriteResult,
-    normalize_virtual_path,
+    HostExecBackend, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
+    WriteResult, normalize_virtual_path,
 };
 pub use builtin::patch::patch_messages;
 pub use builtin::{
@@ -63,6 +63,7 @@ pub use memory::MemoryMiddleware;
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
+pub use nano_prebuilt::ExecutionLocation;
 pub use prompt::build_harness_prompt;
 pub use session::{Session, SessionManager};
 pub use skills::{SkillMeta, SkillsMiddleware};

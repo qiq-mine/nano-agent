@@ -66,7 +66,7 @@ pub struct GrepHit {
     pub text: String,
 }
 
-/// Command execution request for [`SandboxBackend::execute`].
+/// Command execution request for [`HostExecBackend::execute`] and [`SandboxBackend::execute`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// Program and arguments. Ignored when `shell` is true and `command` is set.
@@ -102,6 +102,13 @@ pub struct ExecOutput {
     pub timed_out: bool,
     /// Whether stdout or stderr was truncated.
     pub truncated: bool,
+    /// Actual backend kind that ran the command.
+    #[serde(default = "default_execution_location")]
+    pub execution_location: nano_prebuilt::ExecutionLocation,
+}
+
+fn default_execution_location() -> nano_prebuilt::ExecutionLocation {
+    nano_prebuilt::ExecutionLocation::HostExec
 }
 
 /// File and search backend using normalized POSIX paths.
@@ -122,10 +129,33 @@ pub trait Backend: Send + Sync {
     async fn grep(&self, query: &str, base: &str, max_hits: usize) -> Result<Vec<GrepHit>>;
 }
 
-/// Backend that can also execute processes.
+/// Host process execution.
+///
+/// This is not isolation. Path confinement and a workspace root do not make
+/// host execution a sandbox.
+#[async_trait]
+pub trait HostExecBackend: Backend {
+    /// Returns the execution location recorded for this backend.
+    fn execution_location(&self) -> nano_prebuilt::ExecutionLocation {
+        nano_prebuilt::ExecutionLocation::HostExec
+    }
+
+    /// Executes a command on the host.
+    async fn execute(&self, req: ExecRequest) -> Result<ExecOutput>;
+}
+
+/// Isolated process execution.
+///
+/// [`LocalFsBackend`] must not implement this trait. Docker/Podman adapters
+/// land in P0b.
 #[async_trait]
 pub trait SandboxBackend: Backend {
-    /// Executes a command.
+    /// Returns the execution location recorded for this backend.
+    fn execution_location(&self) -> nano_prebuilt::ExecutionLocation {
+        nano_prebuilt::ExecutionLocation::Sandbox
+    }
+
+    /// Executes a command inside an isolation boundary.
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput>;
 }
 

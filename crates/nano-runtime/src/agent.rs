@@ -16,7 +16,7 @@ use nano_types::constants::{END, START};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_write_failed};
-use crate::backend::{Backend, SandboxBackend, StateBackend};
+use crate::backend::{Backend, HostExecBackend, SandboxBackend, StateBackend};
 use crate::builtin::{
     Attendance, FilesystemMiddleware, PatchToolCallsMiddleware, PolicyContext, PolicyEngine,
     PolicyMiddleware, Principal, SubAgentMiddleware, SubAgentSpec, SummarizationConfig,
@@ -43,6 +43,7 @@ pub struct DeepAgentBuilder {
     system_prompt: Option<String>,
     tools: ToolRegistry,
     backend: Option<Arc<dyn Backend>>,
+    host_exec: Option<Arc<dyn HostExecBackend>>,
     sandbox: Option<Arc<dyn SandboxBackend>>,
     subagents: Vec<SubAgentSpec>,
     stack: MiddlewareStack,
@@ -68,6 +69,7 @@ impl DeepAgentBuilder {
             system_prompt: None,
             tools: ToolRegistry::new(),
             backend: None,
+            host_exec: None,
             sandbox: None,
             subagents: Vec::new(),
             stack: MiddlewareStack::new(),
@@ -104,7 +106,18 @@ impl DeepAgentBuilder {
         self
     }
 
-    /// Sets the optional sandbox backend.
+    /// Sets host process execution for `execute`.
+    ///
+    /// Host execution is not a sandbox. Path confinement stays confinement.
+    pub fn host_exec(mut self, host_exec: Arc<dyn HostExecBackend>) -> Self {
+        self.host_exec = Some(host_exec);
+        self
+    }
+
+    /// Sets isolated sandbox execution for `execute`.
+    ///
+    /// [`crate::LocalFsBackend`] cannot be passed here. Docker/Podman adapters
+    /// land in P0b.
     pub fn sandbox(mut self, sandbox: Arc<dyn SandboxBackend>) -> Self {
         self.sandbox = Some(sandbox);
         self
@@ -209,6 +222,14 @@ impl DeepAgentBuilder {
             ));
             self.stack.push(TodoListMiddleware::new());
             let mut filesystem = FilesystemMiddleware::new(Arc::clone(&backend));
+            if self.host_exec.is_some() && self.sandbox.is_some() {
+                return Err(nano_types::GraphError::InvalidGraph(
+                    "execute accepts either HostExecBackend or SandboxBackend, not both".into(),
+                ));
+            }
+            if let Some(host_exec) = &self.host_exec {
+                filesystem = filesystem.with_host_exec(Arc::clone(host_exec));
+            }
             if let Some(sandbox) = &self.sandbox {
                 filesystem = filesystem.with_sandbox(Arc::clone(sandbox));
             }

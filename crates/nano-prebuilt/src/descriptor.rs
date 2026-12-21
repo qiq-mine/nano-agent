@@ -96,6 +96,19 @@ pub enum ExecutionLocation {
     McpHttp,
 }
 
+impl ExecutionLocation {
+    /// Returns the stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApplicationCallback => "application_callback",
+            Self::HostExec => "host_exec",
+            Self::Sandbox => "sandbox",
+            Self::McpStdio => "mcp_stdio",
+            Self::McpHttp => "mcp_http",
+        }
+    }
+}
+
 /// Path, host, and command categories a tool may touch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetScope {

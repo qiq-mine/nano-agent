@@ -3,22 +3,47 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{Tool, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
+use nano_prebuilt::{ExecutionLocation, Tool, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
-use crate::backend::{Backend, SandboxBackend};
+use crate::backend::{Backend, ExecOutput, ExecRequest, HostExecBackend, SandboxBackend};
 use crate::builtin::descriptors::descriptor_for;
 use crate::middleware::{HarnessContext, Middleware};
 
 const DEFAULT_OFFLOAD_THRESHOLD: usize = 20_000;
 const PREVIEW_CHARS: usize = 400;
 
+/// Process execution attached to [`FilesystemMiddleware`].
+#[derive(Clone)]
+enum AttachedExec {
+    Host(Arc<dyn HostExecBackend>),
+    Sandbox(Arc<dyn SandboxBackend>),
+}
+
+impl AttachedExec {
+    fn execution_location(&self) -> ExecutionLocation {
+        match self {
+            Self::Host(backend) => backend.execution_location(),
+            Self::Sandbox(backend) => backend.execution_location(),
+        }
+    }
+
+    async fn execute(&self, req: ExecRequest) -> Result<ExecOutput> {
+        let mut output = match self {
+            Self::Host(backend) => backend.execute(req).await?,
+            Self::Sandbox(backend) => backend.execute(req).await?,
+        };
+        output.execution_location = self.execution_location();
+        Ok(output)
+    }
+}
+
 /// Middleware that exposes workspace file tools and offloads large outputs.
 #[derive(Clone)]
 pub struct FilesystemMiddleware {
     backend: Arc<dyn Backend>,
-    sandbox: Option<Arc<dyn SandboxBackend>>,
+    exec: Option<AttachedExec>,
     offload_threshold_bytes: usize,
     read_only: bool,
 }
@@ -28,15 +53,26 @@ impl FilesystemMiddleware {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
         Self {
             backend,
-            sandbox: None,
+            exec: None,
             offload_threshold_bytes: DEFAULT_OFFLOAD_THRESHOLD,
             read_only: false,
         }
     }
 
-    /// Attaches an optional sandbox for `execute`.
+    /// Attaches host process execution for `execute`.
+    ///
+    /// Host execution is not a sandbox. Path confinement stays confinement.
+    pub fn with_host_exec(mut self, host_exec: Arc<dyn HostExecBackend>) -> Self {
+        self.exec = Some(AttachedExec::Host(host_exec));
+        self
+    }
+
+    /// Attaches isolated sandbox execution for `execute`.
+    ///
+    /// [`crate::LocalFsBackend`] cannot be passed here. Docker/Podman adapters
+    /// land in P0b.
     pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxBackend>) -> Self {
-        self.sandbox = Some(sandbox);
+        self.exec = Some(AttachedExec::Sandbox(sandbox));
         self
     }
 
@@ -75,10 +111,8 @@ impl Middleware for FilesystemMiddleware {
                 "edit_file",
                 Arc::clone(&self.backend),
             )));
-            if let Some(sandbox) = &self.sandbox {
-                tools.push(Arc::new(ExecuteTool {
-                    sandbox: Arc::clone(sandbox),
-                }));
+            if let Some(exec) = &self.exec {
+                tools.push(Arc::new(ExecuteTool { exec: exec.clone() }));
             }
         }
         tools
@@ -153,7 +187,7 @@ impl Tool for FsTool {
 }
 
 struct ExecuteTool {
-    sandbox: Arc<dyn SandboxBackend>,
+    exec: AttachedExec,
 }
 
 #[async_trait]
@@ -163,12 +197,14 @@ impl Tool for ExecuteTool {
     }
 
     fn descriptor(&self) -> ToolDescriptor {
-        descriptor_for("execute")
+        let mut descriptor = descriptor_for("execute");
+        descriptor.execution_location = self.exec.execution_location();
+        descriptor
     }
 
     async fn call(&self, arguments: Value) -> Result<Value> {
         let req = serde_json::from_value(arguments).map_err(GraphError::from)?;
-        let output = self.sandbox.execute(req).await?;
+        let output = self.exec.execute(req).await?;
         serde_json::to_value(output).map_err(GraphError::from)
     }
 }

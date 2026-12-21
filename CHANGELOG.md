@@ -6,6 +6,7 @@
 - 0.2.0：跨重启 Grant 与一次性审批。Grant 绑定 session、工具、`args_hash` 与/或范围，可撤销、会过期，不能只按工具名放行，也不能绕过 deny 或 hard floor。审批必须带回 `approval_id`、`nonce`、`args_hash`，并以 CAS 一次性消费；`edit` 后重跑 policy。
 - 0.2.0：ToolExecution journal。内部 `execution_id` 绑定 session、submission、attempt、tool_call_index 与 call_id。`committed` 回读结果；`started` / `unknown` 禁止自动重放，可查询并 reconcile。journal 与 checkpoint 同库。
 - 0.2.0：append-only audit ledger 与 pending 同库。执行前 audit / 意图写入失败阻断副作用（`AUDIT_WRITE_FAILED`）；执行后写入失败进入 `unknown` 并记录 `audit_degraded`。默认不保存敏感原文，低熵秘密用 store 级 keyed HMAC。废止 best-effort Store audit。
+- 0.2.0：HostExec 命名分离。`LocalFsBackend` 的宿主机 `execute` 归到 `HostExecBackend`；`SandboxBackend` 只表示真正隔离执行，LocalFs 不再实现该 trait。路径 confinement 继续叫 confinement。`execute` 的 `execution_location` 与结果字段记录实际 backend 种类。P0a 执行面仍是 HostExec/LocalFs。
 - 冻结治理运行时设计，见 [docs/治理运行时设计.md](docs/治理运行时设计.md)。本文只定契约，不改 0.1.x 行为。
 - `StateGraph::add_subgraph` 可以把已编译图嵌进父图。子图使用父图 checkpointer，命名空间为 `{parent_ns}|{node}:{task_id}`。子图 interrupt 上浮到父图，恢复时重入子图。
 - `Command { resume, goto }` 的 goto 目标与被恢复节点在同一超步执行。
