@@ -126,6 +126,7 @@ async fn middleware_stack_orders_before_fifo_and_after_lifo() {
                         node: ctx.node(),
                         node_ctx: &ctx,
                         remaining_timeout: None,
+                        tool_call_index: 0,
                     };
                     let mut call = ToolCall::new("c1", "demo", serde_json::json!({}));
                     let _ = stack.before_tool(&tool_ctx, &mut call).await.unwrap();
@@ -190,6 +191,7 @@ async fn before_tool_short_circuit_skips_execution() {
                         node: ctx.node(),
                         node_ctx: &ctx,
                         remaining_timeout: None,
+                        tool_call_index: 0,
                     };
                     let mut call = ToolCall::new("c1", "demo", serde_json::json!({}));
                     let gate = stack.before_tool(&tool_ctx, &mut call).await.unwrap();

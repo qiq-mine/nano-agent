@@ -143,6 +143,14 @@ impl MiddlewareStack {
         &self.middlewares
     }
 
+    /// Returns middleware names in registration order.
+    pub fn names(&self) -> Vec<String> {
+        self.middlewares
+            .iter()
+            .map(|middleware| middleware.name().to_owned())
+            .collect()
+    }
+
     /// Collects tools from every middleware in registration order.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.middlewares

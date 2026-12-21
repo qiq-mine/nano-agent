@@ -64,6 +64,10 @@ pub enum ErrorCode {
     ApprovalAlreadyConsumed,
     /// A grant was missing bindings, used the wrong session, or had an illegal scope.
     GrantInvalid,
+    /// Journal is `started` or `unknown`; the tool must not be replayed automatically.
+    UnknownOutcome,
+    /// Reconcile was requested for a record that is not unknown, or the actor is not allowed.
+    ReconcileRejected,
     /// A referenced task could not be found.
     TaskNotFound,
     /// A graph interrupt was raised while running a nested graph.
@@ -101,6 +105,8 @@ impl ErrorCode {
             Self::ApprovalMismatch => "APPROVAL_MISMATCH",
             Self::ApprovalAlreadyConsumed => "APPROVAL_ALREADY_CONSUMED",
             Self::GrantInvalid => "GRANT_INVALID",
+            Self::UnknownOutcome => "UNKNOWN_OUTCOME",
+            Self::ReconcileRejected => "RECONCILE_REJECTED",
             Self::TaskNotFound => "TASK_NOT_FOUND",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
             Self::ParentCommand => "PARENT_COMMAND",
@@ -148,6 +154,8 @@ impl FromStr for ErrorCode {
             "APPROVAL_MISMATCH" => Self::ApprovalMismatch,
             "APPROVAL_ALREADY_CONSUMED" => Self::ApprovalAlreadyConsumed,
             "GRANT_INVALID" => Self::GrantInvalid,
+            "UNKNOWN_OUTCOME" => Self::UnknownOutcome,
+            "RECONCILE_REJECTED" => Self::ReconcileRejected,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
             "PARENT_COMMAND" => Self::ParentCommand,
@@ -274,6 +282,12 @@ pub enum GraphError {
     /// A grant was missing bindings, used the wrong session, or had an illegal scope.
     #[error("grant invalid: {0}")]
     GrantInvalid(String),
+    /// Journal is `started` or `unknown`; the tool must not be replayed automatically.
+    #[error("unknown outcome: {0}")]
+    UnknownOutcome(String),
+    /// Reconcile was requested for a record that is not unknown, or the actor is not allowed.
+    #[error("reconcile rejected: {0}")]
+    ReconcileRejected(String),
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
@@ -315,6 +329,8 @@ impl GraphError {
             Self::ApprovalMismatch(_) => ErrorCode::ApprovalMismatch,
             Self::ApprovalAlreadyConsumed(_) => ErrorCode::ApprovalAlreadyConsumed,
             Self::GrantInvalid(_) => ErrorCode::GrantInvalid,
+            Self::UnknownOutcome(_) => ErrorCode::UnknownOutcome,
+            Self::ReconcileRejected(_) => ErrorCode::ReconcileRejected,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
             Self::Interrupt => ErrorCode::GraphInterrupt,
             Self::ParentCommand => ErrorCode::ParentCommand,
@@ -366,6 +382,8 @@ mod tests {
             GraphError::ApprovalMismatch("nonce".into()),
             GraphError::ApprovalAlreadyConsumed("approval-1".into()),
             GraphError::GrantInvalid("missing args_hash and scope".into()),
+            GraphError::UnknownOutcome("exec-1".into()),
+            GraphError::ReconcileRejected("not unknown".into()),
             GraphError::TaskNotFound("task-1".into()),
             GraphError::Interrupt,
             GraphError::ParentCommand,
@@ -431,6 +449,8 @@ mod tests {
             "APPROVAL_ALREADY_CONSUMED"
         );
         assert_eq!(ErrorCode::GrantInvalid.as_str(), "GRANT_INVALID");
+        assert_eq!(ErrorCode::UnknownOutcome.as_str(), "UNKNOWN_OUTCOME");
+        assert_eq!(ErrorCode::ReconcileRejected.as_str(), "RECONCILE_REJECTED");
         assert_eq!(
             "NOT_A_CODE".parse::<ErrorCode>(),
             Err(UnknownErrorCode("NOT_A_CODE".into()))

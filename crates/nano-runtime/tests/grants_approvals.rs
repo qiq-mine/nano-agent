@@ -54,6 +54,7 @@ async fn run_policy_node(
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let mut call = call;
                 match middleware.before_tool(&tool_ctx, &mut call).await {
@@ -489,6 +490,7 @@ async fn unattended_ask_does_not_create_approval() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let mut call = ToolCall::new(
                     "c1",

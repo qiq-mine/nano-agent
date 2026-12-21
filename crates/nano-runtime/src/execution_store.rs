@@ -1,4 +1,4 @@
-//! Execution-store trait and in-memory implementation for grants and approvals.
+//! Execution-store trait and in-memory implementation for grants, approvals, and journal.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -8,11 +8,15 @@ use nano_types::{GraphError, Result};
 
 use crate::approval::{PendingApproval, PendingStatus};
 use crate::grant::Grant;
+use crate::journal::{
+    ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
+    ensure_transition,
+};
 
-/// Persistence for grants and pending approvals.
+/// Persistence for grants, pending approvals, journal, and session bindings.
 ///
 /// SQLite and Postgres implementations store these tables in the same database
-/// as checkpoints. Journal and audit tables are added by later slices.
+/// as checkpoints. Audit tables are added by a later slice.
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
     /// Inserts or replaces a grant after validation by the caller.
@@ -60,6 +64,50 @@ pub trait ExecutionStore: Send + Sync {
 
     /// Marks a pending approval expired.
     async fn expire_pending(&self, approval_id: &str) -> Result<()>;
+
+    /// Marks a pending approval cancelled.
+    async fn cancel_pending(&self, approval_id: &str) -> Result<()>;
+
+    /// Returns pending interactions for `session_id`.
+    async fn list_pending(&self, session_id: &str) -> Result<Vec<PendingApproval>>;
+
+    /// Inserts a journal record. Fails if `execution_id` already exists.
+    async fn insert_execution(&self, record: ToolExecution) -> Result<()>;
+
+    /// Returns one journal record.
+    async fn get_execution(&self, execution_id: &str) -> Result<Option<ToolExecution>>;
+
+    /// Returns journal records for `session_id`.
+    async fn list_executions(&self, session_id: &str) -> Result<Vec<ToolExecution>>;
+
+    /// Compare-and-swap a journal state transition and replace the record.
+    async fn transition_execution(
+        &self,
+        execution_id: &str,
+        from: ToolExecutionState,
+        record: ToolExecution,
+    ) -> Result<ToolExecution>;
+
+    /// Converts leftover `started` records in `session_id` to `unknown`.
+    async fn recover_started(&self, session_id: &str, now_ms: u64) -> Result<Vec<ToolExecution>>;
+
+    /// Lists `unknown` records, recovering leftover `started` rows first.
+    async fn list_unknown(&self, session_id: &str, now_ms: u64) -> Result<Vec<ToolExecution>> {
+        self.recover_started(session_id, now_ms).await
+    }
+
+    /// Reconciles an `unknown` record.
+    async fn reconcile_execution(
+        &self,
+        request: ReconcileRequest,
+        now_ms: u64,
+    ) -> Result<ToolExecution>;
+
+    /// Writes session definition binding metadata.
+    async fn put_session_binding(&self, binding: SessionBinding) -> Result<()>;
+
+    /// Returns the session definition binding, if any.
+    async fn get_session_binding(&self, session_id: &str) -> Result<Option<SessionBinding>>;
 }
 
 /// In-memory execution store used when no persistent store is configured.
@@ -72,6 +120,8 @@ pub struct MemoryExecutionStore {
 struct MemoryState {
     grants: BTreeMap<String, Grant>,
     pending: BTreeMap<String, PendingApproval>,
+    executions: BTreeMap<String, ToolExecution>,
+    bindings: BTreeMap<String, SessionBinding>,
 }
 
 impl MemoryExecutionStore {
@@ -189,6 +239,130 @@ impl ExecutionStore for MemoryExecutionStore {
             pending.status = PendingStatus::Expired;
         }
         Ok(())
+    }
+
+    async fn cancel_pending(&self, approval_id: &str) -> Result<()> {
+        let mut state = self.lock()?;
+        if let Some(pending) = state.pending.get_mut(approval_id)
+            && pending.status == PendingStatus::Pending
+        {
+            pending.status = PendingStatus::Cancelled;
+        }
+        Ok(())
+    }
+
+    async fn list_pending(&self, session_id: &str) -> Result<Vec<PendingApproval>> {
+        let state = self.lock()?;
+        Ok(state
+            .pending
+            .values()
+            .filter(|pending| {
+                pending.session_id == session_id && pending.status == PendingStatus::Pending
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn insert_execution(&self, record: ToolExecution) -> Result<()> {
+        let mut state = self.lock()?;
+        if state.executions.contains_key(&record.execution_id) {
+            return Err(GraphError::Internal(format!(
+                "execution `{}` already exists",
+                record.execution_id
+            )));
+        }
+        state.executions.insert(record.execution_id.clone(), record);
+        Ok(())
+    }
+
+    async fn get_execution(&self, execution_id: &str) -> Result<Option<ToolExecution>> {
+        let state = self.lock()?;
+        Ok(state.executions.get(execution_id).cloned())
+    }
+
+    async fn list_executions(&self, session_id: &str) -> Result<Vec<ToolExecution>> {
+        let state = self.lock()?;
+        Ok(state
+            .executions
+            .values()
+            .filter(|record| record.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn transition_execution(
+        &self,
+        execution_id: &str,
+        from: ToolExecutionState,
+        record: ToolExecution,
+    ) -> Result<ToolExecution> {
+        let mut state = self.lock()?;
+        let current = state
+            .executions
+            .get(execution_id)
+            .ok_or_else(|| GraphError::Internal(format!("unknown execution `{execution_id}`")))?;
+        if current.state != from {
+            return Err(GraphError::Internal(format!(
+                "execution `{execution_id}` is {}, expected {}",
+                current.state.as_str(),
+                from.as_str()
+            )));
+        }
+        ensure_transition(from, record.state)?;
+        state
+            .executions
+            .insert(execution_id.to_owned(), record.clone());
+        Ok(record)
+    }
+
+    async fn recover_started(&self, session_id: &str, now_ms: u64) -> Result<Vec<ToolExecution>> {
+        let mut state = self.lock()?;
+        let mut unknown = Vec::new();
+        for record in state.executions.values_mut() {
+            if record.session_id != session_id {
+                continue;
+            }
+            if record.state == ToolExecutionState::Started {
+                record.state = ToolExecutionState::Unknown;
+                record.updated_at_ms = now_ms;
+                record.finished_at_ms = Some(now_ms);
+                record.error_code = Some("UNKNOWN_OUTCOME".into());
+            }
+            if record.state == ToolExecutionState::Unknown {
+                unknown.push(record.clone());
+            }
+        }
+        Ok(unknown)
+    }
+
+    async fn reconcile_execution(
+        &self,
+        request: ReconcileRequest,
+        now_ms: u64,
+    ) -> Result<ToolExecution> {
+        let mut state = self.lock()?;
+        let record = state
+            .executions
+            .get_mut(&request.execution_id)
+            .ok_or_else(|| {
+                GraphError::ReconcileRejected(format!(
+                    "unknown execution `{}`",
+                    request.execution_id
+                ))
+            })?;
+        apply_reconcile(record, &request, now_ms)?;
+        Ok(record.clone())
+    }
+
+    async fn put_session_binding(&self, binding: SessionBinding) -> Result<()> {
+        let mut state = self.lock()?;
+        state.bindings.insert(binding.session_id.clone(), binding);
+        Ok(())
+    }
+
+    async fn get_session_binding(&self, session_id: &str) -> Result<Option<SessionBinding>> {
+        let state = self.lock()?;
+        Ok(state.bindings.get(session_id).cloned())
     }
 }
 

@@ -8,6 +8,10 @@ use tokio_postgres::{Client, NoTls};
 use crate::approval::{ApprovalResponse, PendingApproval, PendingStatus};
 use crate::execution_store::{ExecutionStore, consume_locked};
 use crate::grant::Grant;
+use crate::journal::{
+    ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
+    ensure_transition,
+};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS nano_harness_grants (
@@ -28,6 +32,22 @@ CREATE TABLE IF NOT EXISTS nano_harness_pending_interactions (
 );
 CREATE INDEX IF NOT EXISTS nano_harness_pending_execution
     ON nano_harness_pending_interactions (session_id, execution_id);
+
+CREATE TABLE IF NOT EXISTS nano_harness_tool_executions (
+    execution_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_harness_tool_executions_session
+    ON nano_harness_tool_executions (session_id, state);
+
+CREATE TABLE IF NOT EXISTS nano_harness_session_bindings (
+    session_id TEXT PRIMARY KEY,
+    definition_id TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 "#;
 
 /// Postgres-backed [`ExecutionStore`] that can share a checkpoint database.
@@ -259,6 +279,209 @@ impl ExecutionStore for PostgresExecutionStore {
         }
         Ok(())
     }
+
+    async fn cancel_pending(&self, approval_id: &str) -> Result<()> {
+        let Some(mut pending) = self.get_pending(approval_id).await? else {
+            return Ok(());
+        };
+        if pending.status == PendingStatus::Pending {
+            pending.status = PendingStatus::Cancelled;
+            self.put_pending(pending).await?;
+        }
+        Ok(())
+    }
+
+    async fn list_pending(&self, session_id: &str) -> Result<Vec<PendingApproval>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_harness_pending_interactions
+                 WHERE session_id = $1 AND status = 'pending'",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn insert_execution(&self, record: ToolExecution) -> Result<()> {
+        let payload = serde_json::to_string(&record)?;
+        let state = record.state.as_str();
+        let client = self.client.lock().await;
+        client
+            .execute(
+                "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+                 VALUES ($1, $2, $3, $4)",
+                &[&record.execution_id, &record.session_id, &state, &payload],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
+
+    async fn get_execution(&self, execution_id: &str) -> Result<Option<ToolExecution>> {
+        let client = self.client.lock().await;
+        load_execution(&client, execution_id).await
+    }
+
+    async fn list_executions(&self, session_id: &str) -> Result<Vec<ToolExecution>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_harness_tool_executions WHERE session_id = $1",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn transition_execution(
+        &self,
+        execution_id: &str,
+        from: ToolExecutionState,
+        record: ToolExecution,
+    ) -> Result<ToolExecution> {
+        ensure_transition(from, record.state)?;
+        let payload = serde_json::to_string(&record)?;
+        let state = record.state.as_str();
+        let from_state = from.as_str();
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE nano_harness_tool_executions
+                 SET state = $1, payload = $2
+                 WHERE execution_id = $3 AND state = $4",
+                &[&state, &payload, &execution_id, &from_state],
+            )
+            .await
+            .map_err(pg_error)?;
+        if updated == 0 {
+            tx.commit().await.map_err(pg_error)?;
+            return Err(GraphError::Internal(format!(
+                "execution `{execution_id}` could not transition from {from_state}"
+            )));
+        }
+        tx.commit().await.map_err(pg_error)?;
+        Ok(record)
+    }
+
+    async fn recover_started(&self, session_id: &str, now_ms: u64) -> Result<Vec<ToolExecution>> {
+        let records = self.list_executions(session_id).await?;
+        let mut unknown = Vec::new();
+        for mut record in records {
+            if record.state == ToolExecutionState::Started {
+                let from = record.state;
+                record.state = ToolExecutionState::Unknown;
+                record.updated_at_ms = now_ms;
+                record.finished_at_ms = Some(now_ms);
+                record.error_code = Some("UNKNOWN_OUTCOME".into());
+                record = self
+                    .transition_execution(&record.execution_id.clone(), from, record)
+                    .await?;
+            }
+            if record.state == ToolExecutionState::Unknown {
+                unknown.push(record);
+            }
+        }
+        Ok(unknown)
+    }
+
+    async fn reconcile_execution(
+        &self,
+        request: ReconcileRequest,
+        now_ms: u64,
+    ) -> Result<ToolExecution> {
+        let mut record = self
+            .get_execution(&request.execution_id)
+            .await?
+            .ok_or_else(|| {
+                GraphError::ReconcileRejected(format!(
+                    "unknown execution `{}`",
+                    request.execution_id
+                ))
+            })?;
+        if record.state == ToolExecutionState::Started {
+            let from = record.state;
+            record.state = ToolExecutionState::Unknown;
+            record.updated_at_ms = now_ms;
+            record.finished_at_ms = Some(now_ms);
+            record.error_code = Some("UNKNOWN_OUTCOME".into());
+            record = self
+                .transition_execution(&record.execution_id.clone(), from, record)
+                .await?;
+        }
+        let from = record.state;
+        apply_reconcile(&mut record, &request, now_ms)?;
+        self.transition_execution(&record.execution_id.clone(), from, record)
+            .await
+    }
+
+    async fn put_session_binding(&self, binding: SessionBinding) -> Result<()> {
+        let payload = serde_json::to_string(&binding)?;
+        let client = self.client.lock().await;
+        client
+            .execute(
+                "INSERT INTO nano_harness_session_bindings
+                    (session_id, definition_id, definition_hash, payload)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (session_id) DO UPDATE SET
+                    definition_id = EXCLUDED.definition_id,
+                    definition_hash = EXCLUDED.definition_hash,
+                    payload = EXCLUDED.payload",
+                &[
+                    &binding.session_id,
+                    &binding.definition_id,
+                    &binding.definition_hash,
+                    &payload,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
+
+    async fn get_session_binding(&self, session_id: &str) -> Result<Option<SessionBinding>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM nano_harness_session_bindings WHERE session_id = $1",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let payload: String = row.get(0);
+            serde_json::from_str(&payload).map_err(Into::into)
+        })
+        .transpose()
+    }
+}
+
+async fn load_execution(client: &Client, execution_id: &str) -> Result<Option<ToolExecution>> {
+    let row = client
+        .query_opt(
+            "SELECT payload FROM nano_harness_tool_executions WHERE execution_id = $1",
+            &[&execution_id],
+        )
+        .await
+        .map_err(pg_error)?;
+    row.map(|row| {
+        let payload: String = row.get(0);
+        serde_json::from_str(&payload).map_err(Into::into)
+    })
+    .transpose()
 }
 
 async fn load_pending(client: &Client, approval_id: &str) -> Result<Option<PendingApproval>> {

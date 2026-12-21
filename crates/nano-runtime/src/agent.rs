@@ -21,8 +21,13 @@ use crate::builtin::{
     PolicyMiddleware, Principal, SubAgentMiddleware, SubAgentSpec, SummarizationConfig,
     SummarizationMiddleware, TodoListMiddleware,
 };
+use crate::canonical::sha256_hex;
 use crate::clock::{Clock, SystemClock};
 use crate::execution_store::{ExecutionStore, MemoryExecutionStore};
+use crate::journal_gate::{
+    JournalDecision, args_hash_for, identity_for_call, lookup_or_propose, mark_approved,
+    mark_finished, mark_started, mark_terminal, unknown_output,
+};
 use crate::middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,
 };
@@ -233,9 +238,9 @@ impl DeepAgentBuilder {
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn Clock>);
         let mut middleware = PolicyMiddleware::new(policy)
-            .with_descriptors(descriptors)
-            .with_execution_store(execution_store)
-            .with_clock(clock);
+            .with_descriptors(descriptors.clone())
+            .with_execution_store(Arc::clone(&execution_store))
+            .with_clock(Arc::clone(&clock));
         middleware = middleware.with_context(PolicyContext {
             principal: self.principal.clone(),
             workspace_roots: self.workspace_roots.clone(),
@@ -248,11 +253,16 @@ impl DeepAgentBuilder {
         }
         self.stack.push_front(middleware);
 
+        let definition_hash =
+            definition_hash_for(self.system_prompt.as_deref(), &descriptors, &self.stack);
         let runtime = Arc::new(AgentRuntime {
             model: Arc::clone(&self.model),
             tools: registry,
             stack: self.stack.clone(),
             system_prompt: self.system_prompt.clone(),
+            execution_store: Arc::clone(&execution_store),
+            clock: Arc::clone(&clock),
+            definition_hash: definition_hash.clone(),
         });
 
         let mut options = CompileOptions::new();
@@ -295,6 +305,11 @@ impl DeepAgentBuilder {
             graph: compiled,
             checkpointer: self.checkpointer,
             store: self.store,
+            execution_store: runtime.execution_store.clone(),
+            clock: runtime.clock.clone(),
+            definition_id: "nano-agent".into(),
+            definition_hash,
+            principal: self.principal,
             max_steps: self.max_steps,
         })
     }
@@ -306,6 +321,11 @@ pub struct DeepAgent {
     graph: CompiledGraph<HarnessState>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
     store: Option<Arc<dyn Store>>,
+    execution_store: Arc<dyn ExecutionStore>,
+    clock: Arc<dyn Clock>,
+    definition_id: String,
+    definition_hash: String,
+    principal: crate::builtin::Principal,
     max_steps: usize,
 }
 
@@ -329,6 +349,31 @@ impl DeepAgent {
     pub const fn max_steps(&self) -> usize {
         self.max_steps
     }
+
+    /// Returns the execution store used for grants, approvals, and journal.
+    pub fn execution_store(&self) -> &Arc<dyn ExecutionStore> {
+        &self.execution_store
+    }
+
+    /// Returns the clock used for journal timestamps.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Returns the definition id recorded on sessions.
+    pub fn definition_id(&self) -> &str {
+        &self.definition_id
+    }
+
+    /// Returns the definition hash recorded on sessions.
+    pub fn definition_hash(&self) -> &str {
+        &self.definition_hash
+    }
+
+    /// Returns the caller principal.
+    pub fn principal(&self) -> &crate::builtin::Principal {
+        &self.principal
+    }
 }
 
 /// Creates a [`DeepAgentBuilder`].
@@ -341,6 +386,9 @@ struct AgentRuntime {
     tools: ToolRegistry,
     stack: MiddlewareStack,
     system_prompt: Option<String>,
+    execution_store: Arc<dyn ExecutionStore>,
+    clock: Arc<dyn Clock>,
+    definition_hash: String,
 }
 
 impl AgentRuntime {
@@ -438,6 +486,23 @@ impl AgentRuntime {
             usage.total_tokens = model_usage.total_tokens;
         }
         node_output = node_output.with_update("usage", json!(usage));
+        let attempt_id = format!(
+            "attempt-{}",
+            sha256_hex(
+                format!(
+                    "{}:{}:{}",
+                    ctx.config().thread_id.as_deref().unwrap_or("thread"),
+                    ctx.task_id(),
+                    ctx.step()
+                )
+                .as_bytes()
+            )
+        );
+        node_output = node_output.with_update("attempt_id", json!(attempt_id));
+        if state.definition_hash.is_empty() {
+            node_output =
+                node_output.with_update("definition_hash", json!(self.definition_hash.clone()));
+        }
         for delta in updates.message_deltas {
             node_output = node_output.with_update("messages", json!(delta));
         }
@@ -458,7 +523,7 @@ impl AgentRuntime {
             tool_calls: calls.len() as u64,
             ..UsageTotals::default()
         };
-        for call in calls {
+        for (index, call) in calls.into_iter().enumerate() {
             ctx.writer().send_tool(ToolStreamEvent::ToolStarted {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
@@ -469,32 +534,114 @@ impl AgentRuntime {
                 node: ctx.node(),
                 node_ctx: ctx,
                 remaining_timeout: None,
+                tool_call_index: index as u32,
             };
             let mut call_mut = call.clone();
-            let output = match self.stack.before_tool(&tool_ctx, &mut call_mut).await? {
-                ToolGate::ShortCircuit(output) => output,
-                ToolGate::Proceed => {
-                    let Some(tool) = self.tools.get(&call_mut.name) else {
-                        let output = ToolOutput::error(format!("unknown tool `{}`", call_mut.name));
-                        ctx.writer().send_tool(ToolStreamEvent::ToolError {
-                            tool_call_id: call.id.clone(),
-                            message: format!("unknown tool `{}`", call_mut.name),
-                        });
-                        messages.push(MessageDelta::Append(
-                            MessageRecord::new(
-                                format!("tool-{}", call.id),
-                                Message::tool(call.id.clone(), call.name.clone(), output.content),
+            let identity = identity_for_call(ctx, &call, index as u32);
+            let execution_id = identity.execution_id();
+            let decision = lookup_or_propose(
+                self.execution_store.as_ref(),
+                self.clock.as_ref(),
+                &identity,
+                &call,
+                &args_hash_for(&call),
+                ctx.resumed(),
+            )
+            .await
+            .map_err(|error| NodeError::failed(error.to_string()))?;
+            let output = match decision {
+                JournalDecision::Replay(output) => output,
+                JournalDecision::Unknown { execution_id } => unknown_output(&execution_id),
+                JournalDecision::Proceed { state } => {
+                    match self.stack.before_tool(&tool_ctx, &mut call_mut).await {
+                        Ok(ToolGate::ShortCircuit(output)) => {
+                            let terminal = if output
+                                .content
+                                .get("error_code")
+                                .and_then(|value| value.as_str())
+                                == Some("APPROVAL_EXPIRED")
+                            {
+                                crate::journal::ToolExecutionState::Expired
+                            } else {
+                                crate::journal::ToolExecutionState::Denied
+                            };
+                            mark_terminal(
+                                self.execution_store.as_ref(),
+                                self.clock.as_ref(),
+                                &execution_id,
+                                terminal,
+                                &output,
+                                Some("policy".into()),
                             )
-                            .with_source("tool"),
-                        ));
-                        continue;
-                    };
-                    match tool.call_node(call_mut.arguments.clone(), &tool_ctx).await {
-                        Ok(output) => output,
+                            .await
+                            .map_err(|error| NodeError::failed(error.to_string()))?;
+                            output
+                        }
+                        Ok(ToolGate::Proceed) => {
+                            if state == crate::journal::ToolExecutionState::Proposed {
+                                mark_approved(
+                                    self.execution_store.as_ref(),
+                                    self.clock.as_ref(),
+                                    &execution_id,
+                                    Some("policy".into()),
+                                )
+                                .await
+                                .map_err(|error| NodeError::failed(error.to_string()))?;
+                            }
+                            mark_started(
+                                self.execution_store.as_ref(),
+                                self.clock.as_ref(),
+                                &execution_id,
+                            )
+                            .await
+                            .map_err(|error| NodeError::failed(error.to_string()))?;
+                            if let Some(tool) = self.tools.get(&call_mut.name) {
+                                match tool.call_node(call_mut.arguments.clone(), &tool_ctx).await {
+                                    Ok(output) => {
+                                        mark_finished(
+                                            self.execution_store.as_ref(),
+                                            self.clock.as_ref(),
+                                            &execution_id,
+                                            &output,
+                                        )
+                                        .await
+                                        .map_err(|error| NodeError::failed(error.to_string()))?;
+                                        output
+                                    }
+                                    Err(NodeError::Interrupted(interrupt)) => {
+                                        return Err(NodeError::Interrupted(interrupt));
+                                    }
+                                    Err(error) => {
+                                        let output = ToolOutput::error(error.to_string());
+                                        mark_finished(
+                                            self.execution_store.as_ref(),
+                                            self.clock.as_ref(),
+                                            &execution_id,
+                                            &output,
+                                        )
+                                        .await
+                                        .map_err(|error| NodeError::failed(error.to_string()))?;
+                                        output
+                                    }
+                                }
+                            } else {
+                                let output =
+                                    ToolOutput::error(format!("unknown tool `{}`", call_mut.name));
+                                mark_finished(
+                                    self.execution_store.as_ref(),
+                                    self.clock.as_ref(),
+                                    &execution_id,
+                                    &output,
+                                )
+                                .await
+                                .map_err(|error| NodeError::failed(error.to_string()))?;
+                                output
+                            }
+                        }
                         Err(NodeError::Interrupted(interrupt)) => {
                             return Err(NodeError::Interrupted(interrupt));
                         }
-                        Err(error) => ToolOutput::error(error.to_string()),
+                        Err(error) => return Err(error),
                     }
                 }
             };
@@ -531,6 +678,19 @@ impl AgentRuntime {
         node_output = node_output.with_update("usage", json!(usage));
         Ok(node_output)
     }
+}
+
+fn definition_hash_for(
+    system_prompt: Option<&str>,
+    descriptors: &BTreeMap<String, nano_prebuilt::ToolDescriptor>,
+    stack: &MiddlewareStack,
+) -> String {
+    let payload = json!({
+        "instructions": system_prompt.unwrap_or(""),
+        "tools": descriptors.keys().cloned().collect::<Vec<_>>(),
+        "middleware": stack.names(),
+    });
+    sha256_hex(payload.to_string().as_bytes())
 }
 
 fn last_tool_calls(state: &HarnessState) -> Vec<ToolCall> {
