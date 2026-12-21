@@ -179,6 +179,13 @@ CREATE TABLE IF NOT EXISTS nano_agent_subagent_grants (
 );
 CREATE INDEX IF NOT EXISTS nano_agent_subagent_grants_parent
     ON nano_agent_subagent_grants (parent_session_id);
+
+CREATE TABLE IF NOT EXISTS nano_agent_skills (
+    name TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 "#;
 
 /// SQLite-backed [`ExecutionStore`] that can share a checkpoint database file.
@@ -1209,6 +1216,62 @@ impl ExecutionStore for SqliteExecutionStore {
         )
         .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn put_skill_record(&self, record: crate::skills::SkillRecord) -> Result<()> {
+        let conn = self.lock()?;
+        let payload = serde_json::to_string(&record)?;
+        conn.execute(
+            "INSERT INTO nano_agent_skills (name, version, content_hash, payload)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                version = excluded.version,
+                content_hash = excluded.content_hash,
+                payload = excluded.payload",
+            params![record.name, record.version, record.content_hash, payload],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn get_skill_record(&self, name: &str) -> Result<Option<crate::skills::SkillRecord>> {
+        let conn = self.lock()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM nano_agent_skills WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        payload
+            .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn list_skill_records(&self) -> Result<Vec<crate::skills::SkillRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT payload FROM nano_agent_skills ORDER BY name ASC")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(records)
+    }
+
+    async fn remove_skill_record(&self, name: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM nano_agent_skills WHERE name = ?1",
+            params![name],
+        )
+        .map_err(db_error)?;
         Ok(())
     }
 
