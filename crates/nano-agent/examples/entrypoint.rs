@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_harness::checkpoint::MemorySaver;
-use nano_harness::graph::Entrypoint;
-use nano_harness::types::{GraphError, RunnableConfig};
+use nano_agent::checkpoint::MemorySaver;
+use nano_agent::graph::Entrypoint;
+use nano_agent::types::{GraphError, RunnableConfig};
 use serde_json::json;
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let entrypoint = Entrypoint::new().with_checkpointer(Arc::new(MemorySaver::new()));
     let config = RunnableConfig::new().with_thread_id("entrypoint-demo");
     let load_runs = Arc::new(AtomicUsize::new(0));

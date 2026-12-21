@@ -1,6 +1,6 @@
 [package]
 name = "nano-graph"
-description = "Typed state-graph builder and compiler for nano-harness."
+description = "Typed state-graph builder and compiler for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

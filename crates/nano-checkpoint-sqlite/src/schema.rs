@@ -12,7 +12,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 const MIGRATIONS: &[(u32, &str)] = &[(
     1,
     r#"
-CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
+CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
 );
 
-CREATE TABLE IF NOT EXISTS nano_harness_checkpoint_blobs (
+CREATE TABLE IF NOT EXISTS nano_agent_checkpoint_blobs (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL,
     channel TEXT NOT NULL,
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS nano_harness_checkpoint_blobs (
     PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
 );
 
-CREATE TABLE IF NOT EXISTS nano_harness_checkpoint_writes (
+CREATE TABLE IF NOT EXISTS nano_agent_checkpoint_writes (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
@@ -70,7 +70,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS nano_harness_checkpoint_migrations (
+        "CREATE TABLE IF NOT EXISTS nano_agent_checkpoint_migrations (
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
         )",
@@ -78,7 +78,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     .map_err(db_error)?;
     let current: i64 = tx
         .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM nano_harness_checkpoint_migrations",
+            "SELECT COALESCE(MAX(version), 0) FROM nano_agent_checkpoint_migrations",
             [],
             |row| row.get(0),
         )
@@ -93,7 +93,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         if version_i64 > current {
             tx.execute_batch(sql).map_err(db_error)?;
             tx.execute(
-                "INSERT INTO nano_harness_checkpoint_migrations (version, applied_at) VALUES (?1, ?2)",
+                "INSERT INTO nano_agent_checkpoint_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![version_i64, now_iso8601()],
             )
             .map_err(db_error)?;
@@ -105,7 +105,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 pub(crate) fn read_schema_version(conn: &Connection) -> Result<u32> {
     let version: i64 = conn
         .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM nano_harness_checkpoint_migrations",
+            "SELECT COALESCE(MAX(version), 0) FROM nano_agent_checkpoint_migrations",
             [],
             |row| row.get(0),
         )

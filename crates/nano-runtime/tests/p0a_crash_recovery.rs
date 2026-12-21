@@ -812,14 +812,14 @@ async fn sqlite_execution_store_shares_checkpoint_schema_and_rolls_back() {
     let conn = rusqlite::Connection::open(&path).expect("inspect");
     let ok_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM nano_harness_checkpoints WHERE checkpoint_id = 'ckpt-ok'",
+            "SELECT COUNT(*) FROM nano_agent_checkpoints WHERE checkpoint_id = 'ckpt-ok'",
             [],
             |row| row.get(0),
         )
         .expect("ok count");
     let fail_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM nano_harness_checkpoints WHERE checkpoint_id = 'ckpt-fail'",
+            "SELECT COUNT(*) FROM nano_agent_checkpoints WHERE checkpoint_id = 'ckpt-fail'",
             [],
             |row| row.get(0),
         )

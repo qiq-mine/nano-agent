@@ -6,7 +6,7 @@ A2UI 是 Agent 与渲染器之间的声明式 UI 协议：Agent 发送扁平组�
 （如 `@a2ui/web_core` + basic catalog 的原生实现）。目标版本为官方
 **v1.0**（`version:"1.0"`，`@path`/`@call`/`@catalogId`）。
 
-## 模块（`nano-a2ui`，门面 `nano_harness::a2ui`）
+## 模块（`nano-a2ui`，门面 `nano_agent::a2ui`）
 
 | 模块 | 内容 |
 | --- | --- |

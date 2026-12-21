@@ -19,68 +19,68 @@ use crate::journal::{
 };
 
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS nano_harness_grants (
+CREATE TABLE IF NOT EXISTS nano_agent_grants (
     grant_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_grants_session
-    ON nano_harness_grants (session_id);
+CREATE INDEX IF NOT EXISTS nano_agent_grants_session
+    ON nano_agent_grants (session_id);
 
-CREATE TABLE IF NOT EXISTS nano_harness_pending_interactions (
+CREATE TABLE IF NOT EXISTS nano_agent_pending_interactions (
     interaction_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     execution_id TEXT NOT NULL,
     status TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_pending_execution
-    ON nano_harness_pending_interactions (session_id, execution_id);
+CREATE INDEX IF NOT EXISTS nano_agent_pending_execution
+    ON nano_agent_pending_interactions (session_id, execution_id);
 
-CREATE TABLE IF NOT EXISTS nano_harness_tool_executions (
+CREATE TABLE IF NOT EXISTS nano_agent_tool_executions (
     execution_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     state TEXT NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS nano_harness_tool_executions_session
-    ON nano_harness_tool_executions (session_id, state);
+CREATE INDEX IF NOT EXISTS nano_agent_tool_executions_session
+    ON nano_agent_tool_executions (session_id, state);
 
-CREATE TABLE IF NOT EXISTS nano_harness_session_bindings (
+CREATE TABLE IF NOT EXISTS nano_agent_session_bindings (
     session_id TEXT PRIMARY KEY,
     definition_id TEXT NOT NULL,
     definition_hash TEXT NOT NULL,
     payload TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS nano_harness_audit_events (
+CREATE TABLE IF NOT EXISTS nano_agent_audit_events (
     event_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     payload TEXT NOT NULL,
     UNIQUE(session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS nano_harness_audit_events_session
-    ON nano_harness_audit_events (session_id, seq);
+CREATE INDEX IF NOT EXISTS nano_agent_audit_events_session
+    ON nano_agent_audit_events (session_id, seq);
 
-CREATE TABLE IF NOT EXISTS nano_harness_audit_meta (
+CREATE TABLE IF NOT EXISTS nano_agent_audit_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
-CREATE TRIGGER IF NOT EXISTS nano_harness_audit_events_no_update
-BEFORE UPDATE ON nano_harness_audit_events
+CREATE TRIGGER IF NOT EXISTS nano_agent_audit_events_no_update
+BEFORE UPDATE ON nano_agent_audit_events
 BEGIN
     SELECT RAISE(ABORT, 'audit ledger is append-only');
 END;
-CREATE TRIGGER IF NOT EXISTS nano_harness_audit_events_no_delete
-BEFORE DELETE ON nano_harness_audit_events
+CREATE TRIGGER IF NOT EXISTS nano_agent_audit_events_no_delete
+BEFORE DELETE ON nano_agent_audit_events
 BEGIN
     SELECT RAISE(ABORT, 'audit ledger is append-only');
 END;
 
-CREATE TABLE IF NOT EXISTS nano_harness_checkpoints (
+CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     thread_id TEXT NOT NULL,
     checkpoint_ns TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
@@ -133,7 +133,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload = serde_json::to_string(&grant)?;
         conn.execute(
-            "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+            "INSERT INTO nano_agent_grants (grant_id, session_id, tool_name, payload)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(grant_id) DO UPDATE SET
                 session_id = excluded.session_id,
@@ -148,7 +148,7 @@ impl ExecutionStore for SqliteExecutionStore {
     async fn list_grants(&self, session_id: &str) -> Result<Vec<Grant>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT payload FROM nano_harness_grants WHERE session_id = ?1")
+            .prepare("SELECT payload FROM nano_agent_grants WHERE session_id = ?1")
             .map_err(db_error)?;
         let rows = stmt
             .query_map(params![session_id], |row| row.get::<_, String>(0))
@@ -164,7 +164,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload: Option<String> = conn
             .query_row(
-                "SELECT payload FROM nano_harness_grants WHERE grant_id = ?1",
+                "SELECT payload FROM nano_agent_grants WHERE grant_id = ?1",
                 params![grant_id],
                 |row| row.get(0),
             )
@@ -188,7 +188,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload = serde_json::to_string(&pending)?;
         conn.execute(
-            "INSERT INTO nano_harness_pending_interactions
+            "INSERT INTO nano_agent_pending_interactions
                 (interaction_id, session_id, execution_id, status, payload)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(interaction_id) DO UPDATE SET
@@ -221,7 +221,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload: Option<String> = conn
             .query_row(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = ?1 AND execution_id = ?2
                  ORDER BY rowid DESC LIMIT 1",
                 params![session_id, execution_id],
@@ -249,7 +249,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = ?1 AND execution_id = ?2
                  ORDER BY rowid DESC",
             )
@@ -290,7 +290,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let payload = serde_json::to_string(&consumed)?;
         let updated = tx
             .execute(
-                "UPDATE nano_harness_pending_interactions
+                "UPDATE nano_agent_pending_interactions
                  SET status = ?1, payload = ?2
                  WHERE interaction_id = ?3 AND status = 'pending'",
                 params![status_str(consumed.status), payload, approval_id],
@@ -341,7 +341,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT payload FROM nano_harness_pending_interactions
+                "SELECT payload FROM nano_agent_pending_interactions
                  WHERE session_id = ?1 AND status = 'pending'",
             )
             .map_err(db_error)?;
@@ -359,7 +359,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload = serde_json::to_string(&record)?;
         conn.execute(
-            "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+            "INSERT INTO nano_agent_tool_executions (execution_id, session_id, state, payload)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 record.execution_id,
@@ -380,7 +380,7 @@ impl ExecutionStore for SqliteExecutionStore {
     async fn list_executions(&self, session_id: &str) -> Result<Vec<ToolExecution>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT payload FROM nano_harness_tool_executions WHERE session_id = ?1")
+            .prepare("SELECT payload FROM nano_agent_tool_executions WHERE session_id = ?1")
             .map_err(db_error)?;
         let rows = stmt
             .query_map(params![session_id], |row| row.get::<_, String>(0))
@@ -404,7 +404,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let payload = serde_json::to_string(&record)?;
         let updated = tx
             .execute(
-                "UPDATE nano_harness_tool_executions
+                "UPDATE nano_agent_tool_executions
                  SET state = ?1, payload = ?2
                  WHERE execution_id = ?3 AND state = ?4",
                 params![record.state.as_str(), payload, execution_id, from.as_str()],
@@ -476,7 +476,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload = serde_json::to_string(&binding)?;
         conn.execute(
-            "INSERT INTO nano_harness_session_bindings
+            "INSERT INTO nano_agent_session_bindings
                 (session_id, definition_id, definition_hash, payload)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session_id) DO UPDATE SET
@@ -498,7 +498,7 @@ impl ExecutionStore for SqliteExecutionStore {
         let conn = self.lock()?;
         let payload: Option<String> = conn
             .query_row(
-                "SELECT payload FROM nano_harness_session_bindings WHERE session_id = ?1",
+                "SELECT payload FROM nano_agent_session_bindings WHERE session_id = ?1",
                 params![session_id],
                 |row| row.get(0),
             )
@@ -539,7 +539,7 @@ impl ExecutionStore for SqliteExecutionStore {
 fn load_execution(conn: &Connection, execution_id: &str) -> Result<Option<ToolExecution>> {
     let payload: Option<String> = conn
         .query_row(
-            "SELECT payload FROM nano_harness_tool_executions WHERE execution_id = ?1",
+            "SELECT payload FROM nano_agent_tool_executions WHERE execution_id = ?1",
             params![execution_id],
             |row| row.get(0),
         )
@@ -553,7 +553,7 @@ fn load_execution(conn: &Connection, execution_id: &str) -> Result<Option<ToolEx
 fn load_pending(conn: &Connection, approval_id: &str) -> Result<Option<PendingApproval>> {
     let payload: Option<String> = conn
         .query_row(
-            "SELECT payload FROM nano_harness_pending_interactions WHERE interaction_id = ?1",
+            "SELECT payload FROM nano_agent_pending_interactions WHERE interaction_id = ?1",
             params![approval_id],
             |row| row.get(0),
         )
@@ -592,7 +592,7 @@ fn db_error(error: rusqlite::Error) -> GraphError {
 fn hmac_key_sqlite(conn: &Connection) -> Result<Vec<u8>> {
     let existing: Option<String> = conn
         .query_row(
-            "SELECT value FROM nano_harness_audit_meta WHERE key = 'hmac_key'",
+            "SELECT value FROM nano_agent_audit_meta WHERE key = 'hmac_key'",
             [],
             |row| row.get(0),
         )
@@ -603,7 +603,7 @@ fn hmac_key_sqlite(conn: &Connection) -> Result<Vec<u8>> {
     }
     let key = generate_hmac_key();
     conn.execute(
-        "INSERT INTO nano_harness_audit_meta (key, value) VALUES ('hmac_key', ?1)",
+        "INSERT INTO nano_agent_audit_meta (key, value) VALUES ('hmac_key', ?1)",
         params![encode_hex_key(&key)],
     )
     .map_err(db_error)?;
@@ -634,7 +634,7 @@ fn decode_hex_key(value: &str) -> Result<Vec<u8>> {
 fn list_audit_sqlite(conn: &Connection, session_id: &str) -> Result<Vec<AuditEvent>> {
     let mut stmt = conn
         .prepare(
-            "SELECT payload FROM nano_harness_audit_events
+            "SELECT payload FROM nano_agent_audit_events
              WHERE session_id = ?1 ORDER BY seq ASC",
         )
         .map_err(db_error)?;
@@ -651,7 +651,7 @@ fn list_audit_sqlite(conn: &Connection, session_id: &str) -> Result<Vec<AuditEve
 fn append_audit_sqlite(conn: &Connection, mut event: AuditEvent) -> Result<AuditEvent> {
     let last: Option<(i64, String)> = conn
         .query_row(
-            "SELECT seq, payload FROM nano_harness_audit_events
+            "SELECT seq, payload FROM nano_agent_audit_events
              WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
             params![event.session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -667,7 +667,7 @@ fn append_audit_sqlite(conn: &Connection, mut event: AuditEvent) -> Result<Audit
         .transpose()?;
     let payload = serde_json::to_string(&event)?;
     conn.execute(
-        "INSERT INTO nano_harness_audit_events (event_id, session_id, seq, payload)
+        "INSERT INTO nano_agent_audit_events (event_id, session_id, seq, payload)
          VALUES (?1, ?2, ?3, ?4)",
         params![event.event_id, event.session_id, seq, payload],
     )
@@ -679,7 +679,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
     for record in batch.insert_executions {
         let payload = serde_json::to_string(&record)?;
         conn.execute(
-            "INSERT INTO nano_harness_tool_executions (execution_id, session_id, state, payload)
+            "INSERT INTO nano_agent_tool_executions (execution_id, session_id, state, payload)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 record.execution_id,
@@ -693,7 +693,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
     for pending in batch.put_pending {
         let payload = serde_json::to_string(&pending)?;
         conn.execute(
-            "INSERT INTO nano_harness_pending_interactions
+            "INSERT INTO nano_agent_pending_interactions
                 (interaction_id, session_id, execution_id, status, payload)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(interaction_id) DO UPDATE SET
@@ -724,7 +724,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
         let payload = serde_json::to_string(&consumed)?;
         let updated = conn
             .execute(
-                "UPDATE nano_harness_pending_interactions
+                "UPDATE nano_agent_pending_interactions
                  SET status = ?1, payload = ?2
                  WHERE interaction_id = ?3 AND status = 'pending'",
                 params![status_str(consumed.status), payload, consume.approval_id],
@@ -737,7 +737,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
     for grant in batch.put_grants {
         let payload = serde_json::to_string(&grant)?;
         conn.execute(
-            "INSERT INTO nano_harness_grants (grant_id, session_id, tool_name, payload)
+            "INSERT INTO nano_agent_grants (grant_id, session_id, tool_name, payload)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(grant_id) DO UPDATE SET
                 session_id = excluded.session_id,
@@ -750,7 +750,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
     for (grant_id, now_ms) in batch.revoke_grants {
         let payload: Option<String> = conn
             .query_row(
-                "SELECT payload FROM nano_harness_grants WHERE grant_id = ?1",
+                "SELECT payload FROM nano_agent_grants WHERE grant_id = ?1",
                 params![grant_id],
                 |row| row.get(0),
             )
@@ -763,7 +763,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
         grant.revoked_at_ms = Some(now_ms);
         let payload = serde_json::to_string(&grant)?;
         conn.execute(
-            "UPDATE nano_harness_grants SET payload = ?1 WHERE grant_id = ?2",
+            "UPDATE nano_agent_grants SET payload = ?1 WHERE grant_id = ?2",
             params![payload, grant_id],
         )
         .map_err(db_error)?;
@@ -773,7 +773,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
         let payload = serde_json::to_string(&transition.record)?;
         let updated = conn
             .execute(
-                "UPDATE nano_harness_tool_executions
+                "UPDATE nano_agent_tool_executions
                  SET state = ?1, payload = ?2
                  WHERE execution_id = ?3 AND state = ?4",
                 params![
@@ -803,7 +803,7 @@ fn apply_sqlite_batch(conn: &Connection, batch: ExecutionBatch) -> Result<()> {
 
 fn insert_checkpoint_sqlite(conn: &Connection, checkpoint: &CheckpointWrite) -> Result<()> {
     conn.execute(
-        "INSERT INTO nano_harness_checkpoints (
+        "INSERT INTO nano_agent_checkpoints (
             thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
             type_tag, checkpoint, metadata_type_tag, metadata, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",

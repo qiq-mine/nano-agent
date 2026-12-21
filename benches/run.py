@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = Path(__file__).resolve().parent / "results"
 URL = os.environ.get(
-    "NANO_HARNESS_BENCH_POSTGRES_URL",
+    "NANO_AGENT_BENCH_POSTGRES_URL",
     "postgresql://postgres:postgres@127.0.0.1:54329/postgres",
 )
 
@@ -47,14 +47,14 @@ def run(command: list[str], env: dict[str, str]) -> dict:
 
 def main() -> None:
     env = os.environ.copy()
-    env["NANO_HARNESS_BENCH_POSTGRES_URL"] = URL
+    env["NANO_AGENT_BENCH_POSTGRES_URL"] = URL
     python = os.environ.get("BENCH_PYTHON", sys.executable)
     ours = run(
         [
             "cargo",
             "run",
             "-p",
-            "nano-harness",
+            "nano-agent",
             "--example",
             "bench",
             "--release",
@@ -76,7 +76,7 @@ def main() -> None:
         ["rustc", "--version"], check=True, text=True, capture_output=True
     ).stdout.strip()
     machine["rustc"] = rustc
-    report = {"machine": machine, "postgres_url_host": URL.split("@")[-1], "nano_harness": ours, "langgraph": reference}
+    report = {"machine": machine, "postgres_url_host": URL.split("@")[-1], "nano_agent": ours, "langgraph": reference}
     RESULTS.mkdir(parents=True, exist_ok=True)
     stamped = RESULTS / f"{machine['date']}.json"
     latest = RESULTS / "latest.json"

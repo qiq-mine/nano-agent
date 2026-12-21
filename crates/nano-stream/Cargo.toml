@@ -1,6 +1,6 @@
 [package]
 name = "nano-stream"
-description = "Stream modes, parts, and handles for nano-harness graph runs."
+description = "Stream modes, parts, and handles for nano-agent graph runs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

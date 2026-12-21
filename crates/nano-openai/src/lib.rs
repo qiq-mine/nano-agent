@@ -1,4 +1,4 @@
-//! Lightweight OpenAI-compatible HTTP/SSE client for `nano-harness`.
+//! Lightweight OpenAI-compatible HTTP/SSE client for `nano-agent`.
 //!
 //! Covers `POST /chat/completions` (non-streaming and SSE streaming with tool
 //! calling and `reasoning_content` round-trip), batched `POST /embeddings`, and

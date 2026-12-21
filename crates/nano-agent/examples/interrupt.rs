@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use nano_harness::checkpoint::MemorySaver;
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
-use nano_harness::types::constants::{END, INTERRUPT, START};
-use nano_harness::types::{Command, Resume, RunnableConfig};
+use nano_agent::checkpoint::MemorySaver;
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
+use nano_agent::types::constants::{END, INTERRUPT, START};
+use nano_agent::types::{Command, Resume, RunnableConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,7 +28,7 @@ impl GraphState for ApprovalState {
 }
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let saver = Arc::new(MemorySaver::new());
     let compiled = StateGraph::<ApprovalState>::new()
         .add_node("review", |ctx, state| {
@@ -75,7 +75,7 @@ async fn main() -> nano_harness::types::Result<()> {
     let paused_before_finalize = compiled.get_state(&config).await?;
     assert_eq!(
         paused_before_finalize.next,
-        vec![nano_harness::types::NodeId::new("finalize")]
+        vec![nano_agent::types::NodeId::new("finalize")]
     );
     println!("paused before finalize: {:?}", paused_before_finalize.next);
 

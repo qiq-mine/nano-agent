@@ -1,6 +1,6 @@
 [package]
 name = "nano-prebuilt"
-description = "Prebuilt chat, tool, and approval helpers for nano-harness."
+description = "Prebuilt chat, tool, and approval helpers for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

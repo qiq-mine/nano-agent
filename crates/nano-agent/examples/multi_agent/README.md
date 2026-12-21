@@ -3,10 +3,10 @@
 四个多 Agent 示例。前三个不依赖子图节点，第四个用 `add_subgraph`。模型都是 `FnModel` 假实现，不读环境变量。
 
 ```bash
-cargo run -p nano-harness --example multi_agent_same_graph
-cargo run -p nano-harness --example multi_agent_as_tool
-cargo run -p nano-harness --example multi_agent_nested_invoke
-cargo run -p nano-harness --example multi_agent_subgraph_worker
+cargo run -p nano-agent --example multi_agent_same_graph
+cargo run -p nano-agent --example multi_agent_as_tool
+cargo run -p nano-agent --example multi_agent_nested_invoke
+cargo run -p nano-agent --example multi_agent_subgraph_worker
 ```
 
 - `same_graph`：Planner / Worker / Reviewer 画在同一张图上，共享检查点。

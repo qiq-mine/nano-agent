@@ -132,7 +132,7 @@ parent.add_subgraph("child", child_compiled)
 
 ## 7. 示例
 
-新增 `crates/nano-harness/examples/multi_agent/`，模型一律用 `FnModel` 假实现，不读真实密钥。
+新增 `crates/nano-agent/examples/multi_agent/`，模型一律用 `FnModel` 假实现，不读真实密钥。
 
 1. `same_graph`：Planner / Worker / Reviewer 三个节点，同一张图。
 2. `agent_as_tool`：父 `ChatLoop` 通过 `AgentTool` 调用 Worker。

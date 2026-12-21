@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nano_harness::cache::{Cache, MemoryCache};
-use nano_harness::engine::{NodeContext, NodeError, NodeFn, NodeOutput, NodeResult, NodeSpec};
-use nano_harness::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
-use nano_harness::store::{MemoryStore, Store};
-use nano_harness::types::constants::{END, START};
-use nano_harness::types::{CachePolicy, RunnableConfig};
+use nano_agent::cache::{Cache, MemoryCache};
+use nano_agent::engine::{NodeContext, NodeError, NodeFn, NodeOutput, NodeResult, NodeSpec};
+use nano_agent::graph::{CompileOptions, GraphState, StateGraph, StateSchema};
+use nano_agent::store::{MemoryStore, Store};
+use nano_agent::types::constants::{END, START};
+use nano_agent::types::{CachePolicy, RunnableConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -60,7 +60,7 @@ impl NodeFn for RememberNode {
 }
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&runs);
     let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new());

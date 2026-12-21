@@ -1,6 +1,6 @@
 [package]
 name = "nano-a2ui"
-description = "A2UI (Agent-to-User Interface) protocol types and bridge for nano-harness."
+description = "A2UI (Agent-to-User Interface) protocol types and bridge for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

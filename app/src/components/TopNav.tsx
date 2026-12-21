@@ -15,7 +15,7 @@ export function TopNav({ principal, onPrincipalChange, activePath }: TopNavProps
           <a href="#/eval-a2ui-demo" className="flex items-center gap-2.5 text-[#141413]">
             <SpikeMark size={20} className="text-[#141413]" />
             <span className="font-display text-[22px] tracking-[-0.02em] text-[#141413]">
-              nano-harness
+              nano-agent
             </span>
           </a>
 
@@ -31,7 +31,7 @@ export function TopNav({ principal, onPrincipalChange, activePath }: TopNavProps
               eval-a2ui-demo
             </a>
             <a
-              href="https://github.com/qiq-mine/nano-harness/issues/34"
+              href="https://github.com/qiq-mine/nano-agent/issues/34"
               target="_blank"
               rel="noreferrer"
               className="rounded-lg px-3.5 py-2 text-[14px] font-medium text-[#6c6a64]"

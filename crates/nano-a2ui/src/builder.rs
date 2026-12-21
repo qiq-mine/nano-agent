@@ -131,7 +131,7 @@ impl SurfaceBuilder {
         self.catalog(BASIC_CATALOG_ID)
     }
 
-    /// Uses nano-harness's extended catalog (basic plus `Diff`).
+    /// Uses nano-agent's extended catalog (basic plus `Diff`).
     pub fn extended_catalog(self) -> Self {
         self.catalog(EXTENDED_CATALOG_ID)
     }

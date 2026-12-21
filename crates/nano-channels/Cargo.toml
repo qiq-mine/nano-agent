@@ -1,6 +1,6 @@
 [package]
 name = "nano-channels"
-description = "Channel trait and built-in reducers for nano-harness graph state."
+description = "Channel trait and built-in reducers for nano-agent graph state."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

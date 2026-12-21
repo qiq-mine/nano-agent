@@ -1,7 +1,7 @@
 {
   "version": 1,
   "workspace_members": [
-    "nano-harness",
+    "nano-agent",
     "nano-a2ui",
     "nano-cache",
     "nano-channels",
@@ -68,7 +68,7 @@
   "short_reply_max_chars": 14,
   "context_selection": {
     "input_regex": "^(独立走|三个都一起|继续|按第[一二三]种|选第[一二三]|就按这个|好的|确认)",
-    "scope_regex": "(crate|目录|方案|文件|模块|step|第\\s*2\\s*步|nano-harness)",
+    "scope_regex": "(crate|目录|方案|文件|模块|step|第\\s*2\\s*步|nano-agent)",
     "acceptance_regex": "(全绿|通过|成文|标出|测试|验收)"
   },
   "timeout_ambiguity": {

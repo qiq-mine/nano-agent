@@ -2,7 +2,7 @@
 
 fn main() {
     println!(
-        "nano-harness workspace skeleton v{}",
-        nano_harness::WORKSPACE_VERSION
+        "nano-agent workspace skeleton v{}",
+        nano_agent::WORKSPACE_VERSION
     );
 }

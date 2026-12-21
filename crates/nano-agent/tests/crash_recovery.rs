@@ -19,8 +19,8 @@ fn postgres_available(bin: &Path) -> bool {
         return true;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if std::env::var_os("NANO_HARNESS_TEST_POSTGRES_URL").is_some() {
-        panic!("NANO_HARNESS_TEST_POSTGRES_URL is set but Postgres is unreachable: {stderr}");
+    if std::env::var_os("NANO_AGENT_TEST_POSTGRES_URL").is_some() {
+        panic!("NANO_AGENT_TEST_POSTGRES_URL is set but Postgres is unreachable: {stderr}");
     }
     eprintln!("skipping crash recovery: {stderr}");
     false
@@ -31,7 +31,7 @@ fn example_bin() -> PathBuf {
         .args([
             "build",
             "-p",
-            "nano-harness",
+            "nano-agent",
             "--example",
             "crash_resume",
             "--quiet",

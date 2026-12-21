@@ -1,6 +1,6 @@
 [package]
 name = "nano-cache"
-description = "Node result cache trait and in-memory backend for nano-harness."
+description = "Node result cache trait and in-memory backend for nano-agent."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

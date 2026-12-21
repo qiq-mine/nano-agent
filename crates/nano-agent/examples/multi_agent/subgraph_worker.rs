@@ -2,16 +2,16 @@
 
 use std::sync::Arc;
 
-use nano_harness::checkpoint::MemorySaver;
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{CompileOptions, StateGraph};
-use nano_harness::prebuilt::{ChatState, Message};
-use nano_harness::types::constants::INTERRUPT;
-use nano_harness::types::{Command, END, Resume, RunnableConfig, START};
+use nano_agent::checkpoint::MemorySaver;
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{CompileOptions, StateGraph};
+use nano_agent::prebuilt::{ChatState, Message};
+use nano_agent::types::constants::INTERRUPT;
+use nano_agent::types::{Command, END, Resume, RunnableConfig, START};
 use serde_json::json;
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let worker = StateGraph::<ChatState>::new()
         .add_node("ask", |ctx, _state| {
             if !ctx.resumed() {

@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use nano_harness::checkpoint::{
+use nano_agent::checkpoint::{
     Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointSource, MemorySaver,
 };
-use nano_harness::checkpoint_postgres::PostgresSaver;
-use nano_harness::checkpoint_sqlite::SqliteSaver;
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{CompileOptions, CompiledGraph, GraphState, StateGraph, StateSchema};
-use nano_harness::types::{Command, END, Resume, RunnableConfig, START};
+use nano_agent::checkpoint_postgres::PostgresSaver;
+use nano_agent::checkpoint_sqlite::SqliteSaver;
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{CompileOptions, CompiledGraph, GraphState, StateGraph, StateSchema};
+use nano_agent::types::{Command, END, Resume, RunnableConfig, START};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -200,8 +200,8 @@ fn stat(samples: &[f64]) -> Value {
 
 #[tokio::main]
 async fn main() {
-    let url = std::env::var("NANO_HARNESS_BENCH_POSTGRES_URL").unwrap_or_else(|_| {
-        eprintln!("NANO_HARNESS_BENCH_POSTGRES_URL is required");
+    let url = std::env::var("NANO_AGENT_BENCH_POSTGRES_URL").unwrap_or_else(|_| {
+        eprintln!("NANO_AGENT_BENCH_POSTGRES_URL is required");
         std::process::exit(2);
     });
     let chain = chain(CHAIN_NODES);
@@ -224,8 +224,8 @@ async fn main() {
     let mut throughput_copy = throughput.clone();
     let throughput_median_us = median(&mut throughput_copy);
     let report = json!({
-        "library": "nano-harness",
-        "version": nano_harness::WORKSPACE_VERSION,
+        "library": "nano-agent",
+        "version": nano_agent::WORKSPACE_VERSION,
         "warmup": WARMUP,
         "samples": SAMPLES,
         "chain_nodes": CHAIN_NODES,

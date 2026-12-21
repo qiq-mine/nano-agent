@@ -1,11 +1,11 @@
 //! Worker node invoking a child chat loop with invoke_once.
 
-use nano_harness::engine::NodeOutput;
-use nano_harness::graph::{GraphState, StateGraph, StateSchema};
-use nano_harness::prebuilt::{
+use nano_agent::engine::NodeOutput;
+use nano_agent::graph::{GraphState, StateGraph, StateSchema};
+use nano_agent::prebuilt::{
     ChatLoop, ChatState, FnModel, Message, ToolRegistry, invoke_once, nested_node_error,
 };
-use nano_harness::types::{END, RunnableConfig, START};
+use nano_agent::types::{END, RunnableConfig, START};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -29,7 +29,7 @@ impl GraphState for TeamState {
 }
 
 #[tokio::main]
-async fn main() -> nano_harness::types::Result<()> {
+async fn main() -> nano_agent::types::Result<()> {
     let worker = ChatLoop::new(
         FnModel::new(|messages: &[Message]| {
             let task = messages
@@ -64,7 +64,7 @@ async fn main() -> nano_harness::types::Result<()> {
                     .await
                     .map_err(nested_node_error)?;
                     let chat: ChatState = serde_json::from_value(output).map_err(|error| {
-                        nano_harness::engine::NodeError::failed(error.to_string())
+                        nano_agent::engine::NodeError::failed(error.to_string())
                     })?;
                     let text = chat
                         .messages

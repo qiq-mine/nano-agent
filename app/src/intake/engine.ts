@@ -282,7 +282,7 @@ export function analyzeWithRules(ctx: string[], input: string): Assessment {
     nonEmptyCtx.length > 0 &&
     /^(独立走|三个都一起|继续|按第[一二三]种|选第[一二三]|就按这个|好的|确认)/.test(trimmed);
   if (isContextSelection) {
-    const ctxHasScope = /(crate|目录|方案|文件|模块|step|第\s*2\s*步|nano-harness)/i.test(
+    const ctxHasScope = /(crate|目录|方案|文件|模块|step|第\s*2\s*步|nano-agent)/i.test(
       nonEmptyCtx.join(' '),
     );
     const ctxHasAcceptance = /(全绿|通过|成文|标出|测试|验收)/i.test(nonEmptyCtx.join(' '));
@@ -521,7 +521,7 @@ export async function analyzeWithLiveLlm(
 
   const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const systemPrompt = [
-    '你是 nano-harness 输入门禁分析器（无工具、只读审计）。',
+    '你是 nano-agent 输入门禁分析器（无工具、只读审计）。',
     '根据上下文 ctx 与本轮输入 input，严格返回单个 JSON 对象（不要 markdown 代码块）：',
     '{"el":"EEEE","amb":false,"risk":null,"missing":[],"conflicts":[],"rewrite":null,"added":[],"from_ctx":[],"reason":"..."}',
     '规则：',

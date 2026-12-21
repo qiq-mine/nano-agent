@@ -1,13 +1,13 @@
-//! Facade crate for the nano-harness graph orchestration engine.
+//! Facade crate for the nano-agent graph orchestration engine.
 //!
 //! Depend on this crate and use the modules below. Each module is one workspace
 //! crate. Behavior is checked against a Python graph library; this is not an
 //! official port of that library.
 //!
 //! ```
-//! use nano_harness::engine::NodeOutput;
-//! use nano_harness::graph::{GraphState, StateGraph, StateSchema};
-//! use nano_harness::types::{RunnableConfig, END, START};
+//! use nano_agent::engine::NodeOutput;
+//! use nano_agent::graph::{GraphState, StateGraph, StateSchema};
+//! use nano_agent::types::{RunnableConfig, END, START};
 //! use serde::{Deserialize, Serialize};
 //! use serde_json::json;
 //!
