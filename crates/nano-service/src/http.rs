@@ -1,0 +1,1040 @@
+//! Stable HTTP/1.1 JSON and SSE API over service-owned sessions and environments.
+//!
+//! The application authenticates callers before reaching this layer. Each
+//! request carries a verified `x-nano-principal-id` header (optionally
+//! `x-nano-principal-kind` and `x-nano-principal-display-name`); `POST /sessions`
+//! may also carry `principal` and `owner` in the JSON body. Every session and
+//! environment operation re-checks ownership through [`ServiceApi`].
+//!
+//! Errors always use `{ "code": ErrorCode, "message": "..." }` with the stable
+//! uppercase [`nano_types::ErrorCode`] strings. Request credentials and headers
+//! are never echoed in responses.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use nano_runtime::{
+    ApprovalResponse, EnvelopeStream, Principal, PrincipalKind, QuestionResponse, ReconcileOutcome,
+    ReconcileRequest, RuntimeProfile, Session, SessionManager, build_trace_tree,
+};
+use nano_stream::{StreamMode, StreamModes};
+use nano_types::{ErrorCode, GraphError};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::api::ServiceApi;
+use crate::environment::{EnvironmentManager, ManagedEnvironment};
+use crate::error::{ServiceError, ServiceResult};
+
+/// Maximum accepted JSON request body size.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Lease owner recorded when the HTTP layer provisions or stops an environment.
+const HTTP_WORKER_ID: &str = "http-api";
+/// Lease duration for HTTP-triggered environment lifecycle operations.
+const HTTP_ENVIRONMENT_LEASE_MS: u64 = 30_000;
+/// Maximum number of queued SSE frames before applying backpressure.
+const SSE_BUFFER: usize = 32;
+
+type HttpBody = UnsyncBoxBody<Bytes, Infallible>;
+
+/// Running HTTP/1.1 server bound to an ephemeral or configured address.
+pub struct HttpServer {
+    addr: SocketAddr,
+    handle: JoinHandle<()>,
+}
+
+impl HttpServer {
+    /// Returns the bound socket address.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the base URL for local HTTP clients.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Stops the accept loop.
+    pub fn stop(self) {
+        self.handle.abort();
+    }
+}
+
+/// JSON/SSE HTTP API backed by [`ServiceApi`], [`SessionManager`], and an
+/// optional [`EnvironmentManager`].
+#[derive(Clone)]
+pub struct HttpApi {
+    api: ServiceApi,
+    sessions: SessionManager,
+    environments: Option<Arc<EnvironmentManager>>,
+}
+
+impl HttpApi {
+    /// Creates an HTTP API over `api` and `sessions`.
+    ///
+    /// If `api` already has an environment manager attached it is used for the
+    /// `/environments` routes.
+    pub fn new(api: ServiceApi, sessions: SessionManager) -> Self {
+        let environments = api.environments().cloned();
+        Self {
+            api,
+            sessions,
+            environments,
+        }
+    }
+
+    /// Attaches an environment manager for the `/environments` routes.
+    pub fn with_environments(mut self, environments: Arc<EnvironmentManager>) -> Self {
+        self.environments = Some(environments);
+        self
+    }
+
+    /// Returns the backing service API.
+    pub fn service_api(&self) -> &ServiceApi {
+        &self.api
+    }
+
+    /// Returns the attached session manager.
+    pub fn sessions(&self) -> &SessionManager {
+        &self.sessions
+    }
+
+    /// Binds a TCP listener and serves HTTP/1.1 requests in the background.
+    pub async fn bind(self, addr: impl AsRef<str>) -> ServiceResult<HttpServer> {
+        let listener = TcpListener::bind(addr.as_ref())
+            .await
+            .map_err(|error| ServiceError::Storage(format!("http api bind failed: {error}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| ServiceError::Storage(format!("http api local_addr: {error}")))?;
+        let handle = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _peer)) => {
+                        let api = self.clone();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let service = service_fn(move |request| {
+                                let api = api.clone();
+                                async move { Ok::<_, Infallible>(api.handle(request).await) }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, service).await;
+                        });
+                    }
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        });
+        Ok(HttpServer { addr, handle })
+    }
+
+    async fn handle(&self, request: Request<Incoming>) -> Response<HttpBody> {
+        if request.method() == Method::OPTIONS {
+            return empty_response(StatusCode::NO_CONTENT);
+        }
+        let (parts, body) = request.into_parts();
+        let target = parts
+            .uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/");
+        let (path, query_raw) = target.split_once('?').unwrap_or((target, ""));
+        let query = parse_query(query_raw);
+        let body = match read_body(body).await {
+            Ok(body) => body,
+            Err(failure) => return failure.into_response(),
+        };
+        match self
+            .route(&parts.method, path, &query, &parts.headers, &body)
+            .await
+        {
+            Ok(response) => response,
+            Err(failure) => failure.into_response(),
+        }
+    }
+
+    async fn route(
+        &self,
+        method: &Method,
+        path: &str,
+        query: &HashMap<String, String>,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Response<HttpBody>, HttpFailure> {
+        if path == "/health" || path == "/health/" {
+            if method != Method::GET {
+                return Err(method_not_allowed());
+            }
+            return Ok(json_response(StatusCode::OK, json!({ "status": "ok" })));
+        }
+        let segments: Vec<String> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(percent_decode)
+            .collect();
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match parts.as_slice() {
+            ["sessions"] => {
+                if method != Method::POST {
+                    return Err(method_not_allowed());
+                }
+                let request: CreateSessionRequest = parse_json(body)?;
+                let principal = resolve_principal(headers, request.principal.as_ref())?;
+                let owner = request.owner.unwrap_or_else(|| principal.clone());
+                validate_non_empty("session_id", &request.session_id)?;
+                validate_non_empty("owner.id", &owner.id)?;
+                if owner.id != principal.id {
+                    return Err(HttpFailure::forbidden(format!(
+                        "principal `{}` cannot declare `{}` as owner of session `{}`",
+                        principal.id, owner.id, request.session_id
+                    )));
+                }
+                self.api
+                    .assign_session_owner(&request.session_id, owner.clone())
+                    .await
+                    .map_err(HttpFailure::from_service)?;
+                let summary = self
+                    .session_summary(&principal, &request.session_id)
+                    .await?;
+                Ok(json_response(StatusCode::OK, summary))
+            }
+            ["sessions", session_id] => {
+                if method != Method::GET {
+                    return Err(method_not_allowed());
+                }
+                let principal = require_principal(headers)?;
+                let summary = self.session_summary(&principal, session_id).await?;
+                Ok(json_response(StatusCode::OK, summary))
+            }
+            ["sessions", session_id, resource] => match *resource {
+                "messages" => {
+                    if method != Method::POST {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let request: MessageRequest = parse_json(body)?;
+                    validate_non_empty("text", &request.text)?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    let state = session
+                        .send(request.text)
+                        .await
+                        .map_err(HttpFailure::from_graph)?;
+                    let usage = state.usage.clone();
+                    Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "session_id": session_id,
+                            "state": state,
+                            "usage": usage,
+                        }),
+                    ))
+                }
+                "stream" => {
+                    if method != Method::POST {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let request: StreamRequest = parse_json(body)?;
+                    validate_non_empty("text", &request.text)?;
+                    let modes = parse_stream_modes(request.modes.as_deref())?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    let stream = session
+                        .stream(request.text, modes)
+                        .await
+                        .map_err(HttpFailure::from_graph)?;
+                    Ok(sse_response(session, stream))
+                }
+                "pending" => {
+                    if method != Method::GET {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    let pending = session
+                        .pending_interactions()
+                        .await
+                        .map_err(HttpFailure::from_graph)?;
+                    Ok(json_response(StatusCode::OK, json!(pending)))
+                }
+                "respond" => {
+                    if method != Method::POST {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let request: RespondRequest = parse_json(body)?;
+                    self.respond(&principal, session_id, request).await
+                }
+                "cancel" => {
+                    if method != Method::POST {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let request: CancelRequest = parse_json(body)?;
+                    validate_non_empty("interaction_id", &request.interaction_id)?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    session
+                        .cancel_interaction(&request.interaction_id)
+                        .await
+                        .map_err(HttpFailure::from_graph)?;
+                    Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "session_id": session_id,
+                            "interaction_id": request.interaction_id,
+                            "cancelled": true,
+                        }),
+                    ))
+                }
+                "audit" => {
+                    if method != Method::GET {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    let events = session.audit().await.map_err(HttpFailure::from_graph)?;
+                    Ok(json_response(StatusCode::OK, json!(events)))
+                }
+                "trace" => {
+                    if method != Method::GET {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    let events = session.trace().await.map_err(HttpFailure::from_graph)?;
+                    let tree = build_trace_tree(events.clone());
+                    Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "session_id": session_id,
+                            "events": events,
+                            "tree": tree,
+                        }),
+                    ))
+                }
+                "eval" => {
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let session = self.sessions.open(session_id.to_owned());
+                    if method == Method::GET {
+                        let result = if let Some(run_id) = query.get("run_id") {
+                            session
+                                .eval_run(run_id)
+                                .await
+                                .map(|run| run.into_iter().collect::<Vec<_>>())
+                        } else if let Some(turn_id) = query.get("turn_id") {
+                            session.eval_runs_for_turn(turn_id).await
+                        } else {
+                            session.eval_runs().await
+                        };
+                        let runs = result.map_err(HttpFailure::from_graph)?;
+                        Ok(json_response(StatusCode::OK, json!(runs)))
+                    } else if method == Method::POST {
+                        let request: EvalRequest = parse_json(body)?;
+                        validate_non_empty("run_id", &request.run_id)?;
+                        let run = session
+                            .run_intake_eval(&request.run_id, request.enable_rewrite)
+                            .await
+                            .map_err(HttpFailure::from_graph)?;
+                        Ok(json_response(StatusCode::OK, json!(run)))
+                    } else {
+                        Err(method_not_allowed())
+                    }
+                }
+                "reconcile" => {
+                    if method != Method::POST {
+                        return Err(method_not_allowed());
+                    }
+                    let principal = require_principal(headers)?;
+                    self.require_session_owner(&principal, session_id).await?;
+                    let request: ReconcileBody = parse_json(body)?;
+                    validate_non_empty("execution_id", &request.execution_id)?;
+                    validate_non_empty("reason", &request.reason)?;
+                    if request
+                        .actor
+                        .as_ref()
+                        .is_some_and(|actor| actor.id == "model")
+                    {
+                        return Err(HttpFailure::new(
+                            StatusCode::CONFLICT,
+                            ErrorCode::ReconcileRejected,
+                            "the model cannot reconcile unknown executions",
+                        ));
+                    }
+                    let session = self.sessions.open(session_id.to_owned());
+                    let record = session
+                        .reconcile(ReconcileRequest {
+                            execution_id: request.execution_id,
+                            outcome: request.outcome,
+                            result_summary: request.result_summary,
+                            reason: request.reason,
+                            actor: principal,
+                        })
+                        .await
+                        .map_err(HttpFailure::from_graph)?;
+                    Ok(json_response(StatusCode::OK, json!(record)))
+                }
+                _ => Err(not_found(path)),
+            },
+            ["environments"] => {
+                let principal = require_principal(headers)?;
+                match *method {
+                    Method::GET => {
+                        let environments = self.environments()?;
+                        let listed = environments
+                            .list_environments()
+                            .await
+                            .map_err(HttpFailure::from_service)?;
+                        let owned: Vec<ManagedEnvironment> = listed
+                            .into_iter()
+                            .filter(|environment| {
+                                environment
+                                    .owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.id == principal.id)
+                            })
+                            .collect();
+                        Ok(json_response(StatusCode::OK, json!(owned)))
+                    }
+                    Method::POST => {
+                        let request: CreateEnvironmentRequest = parse_json(body)?;
+                        let environments = self.environments()?;
+                        let managed = environments
+                            .create_environment(request.profile, Some(principal))
+                            .await
+                            .map_err(HttpFailure::from_service)?;
+                        Ok(json_response(StatusCode::OK, json!(managed)))
+                    }
+                    _ => Err(method_not_allowed()),
+                }
+            }
+            ["environments", environment_id] => {
+                if method != Method::GET {
+                    return Err(method_not_allowed());
+                }
+                let principal = require_principal(headers)?;
+                let environments = self.environments()?;
+                let managed = environments
+                    .require_owner(&principal, environment_id)
+                    .await
+                    .map_err(HttpFailure::from_service)?;
+                Ok(json_response(StatusCode::OK, json!(managed)))
+            }
+            ["environments", environment_id, action] => {
+                if method != Method::POST {
+                    return Err(method_not_allowed());
+                }
+                let principal = require_principal(headers)?;
+                let environments = self.environments()?;
+                environments
+                    .require_owner(&principal, environment_id)
+                    .await
+                    .map_err(HttpFailure::from_service)?;
+                let managed = match *action {
+                    "provision" => environments
+                        .provision_environment(
+                            environment_id,
+                            HTTP_WORKER_ID,
+                            HTTP_ENVIRONMENT_LEASE_MS,
+                        )
+                        .await
+                        .map_err(HttpFailure::from_service)?,
+                    "stop" => environments
+                        .stop_environment(environment_id, HTTP_WORKER_ID, HTTP_ENVIRONMENT_LEASE_MS)
+                        .await
+                        .map_err(HttpFailure::from_service)?,
+                    _ => return Err(not_found(path)),
+                };
+                Ok(json_response(StatusCode::OK, json!(managed)))
+            }
+            _ => Err(not_found(path)),
+        }
+    }
+
+    async fn require_session_owner(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<(), HttpFailure> {
+        self.api
+            .require_owner(principal, session_id)
+            .await
+            .map_err(HttpFailure::from_service)
+    }
+
+    async fn session_summary(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<Value, HttpFailure> {
+        self.require_session_owner(principal, session_id).await?;
+        let owner = self
+            .api
+            .session_owner(session_id)
+            .await
+            .map_err(HttpFailure::from_service)?;
+        let session = self.sessions.open(session_id.to_owned());
+        session.restore().await.map_err(HttpFailure::from_graph)?;
+        let state = session.state().await.map_err(HttpFailure::from_graph)?;
+        let usage = state.usage.clone();
+        let binding = session.binding().await.map_err(HttpFailure::from_graph)?;
+        Ok(json!({
+            "session_id": session_id,
+            "owner": owner,
+            "state": state,
+            "usage": usage,
+            "binding": binding,
+        }))
+    }
+
+    async fn respond(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        request: RespondRequest,
+    ) -> Result<Response<HttpBody>, HttpFailure> {
+        let session = self.sessions.open(session_id.to_owned());
+        let interaction_id = request
+            .question_id
+            .clone()
+            .or_else(|| request.approval_id.clone())
+            .or_else(|| request.interaction_id.clone())
+            .ok_or_else(|| {
+                HttpFailure::bad_request(
+                    "respond requires interaction_id, approval_id, or question_id",
+                )
+            })?;
+        validate_non_empty("interaction_id", &interaction_id)?;
+        if let Some(answer) = request.answer {
+            let answered = session
+                .respond_question_as(
+                    &interaction_id,
+                    QuestionResponse {
+                        question_id: interaction_id.clone(),
+                        answer,
+                    },
+                    principal,
+                )
+                .await
+                .map_err(HttpFailure::from_graph)?;
+            return Ok(json_response(
+                StatusCode::OK,
+                json!({
+                    "session_id": session_id,
+                    "interaction_id": interaction_id,
+                    "kind": "question",
+                    "question": answered,
+                }),
+            ));
+        }
+        let mut payload = json!({ "approval_id": interaction_id });
+        let object = payload.as_object_mut().expect("object");
+        if let Some(nonce) = request.nonce {
+            object.insert("nonce".into(), json!(nonce));
+        }
+        if let Some(args_hash) = request.args_hash {
+            object.insert("args_hash".into(), json!(args_hash));
+        }
+        if let Some(action) = request.action {
+            object.insert("action".into(), json!(action));
+        }
+        if let Some(arguments) = request.arguments {
+            object.insert("arguments".into(), arguments);
+        }
+        if let Some(grant_scope) = request.grant_scope {
+            object.insert("grant_scope".into(), json!(grant_scope));
+        }
+        if let Some(grant_ttl_ms) = request.grant_ttl_ms {
+            object.insert("grant_ttl_ms".into(), json!(grant_ttl_ms));
+        }
+        if let Some(reason) = request.reason {
+            object.insert("reason".into(), json!(reason));
+        }
+        let response = ApprovalResponse::parse(&payload).map_err(HttpFailure::from_graph)?;
+        let state = session
+            .respond(&interaction_id, response)
+            .await
+            .map_err(HttpFailure::from_graph)?;
+        let usage = state.usage.clone();
+        Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "session_id": session_id,
+                "interaction_id": interaction_id,
+                "kind": "tool_approval",
+                "state": state,
+                "usage": usage,
+            }),
+        ))
+    }
+
+    fn environments(&self) -> Result<&Arc<EnvironmentManager>, HttpFailure> {
+        self.environments.as_ref().ok_or_else(|| {
+            HttpFailure::bad_request("environment manager is not configured for this HTTP API")
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionRequest {
+    session_id: String,
+    #[serde(default)]
+    principal: Option<Principal>,
+    #[serde(default)]
+    owner: Option<Principal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageRequest {
+    #[serde(alias = "message")]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamRequest {
+    #[serde(alias = "message")]
+    text: String,
+    #[serde(default)]
+    modes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RespondRequest {
+    #[serde(default)]
+    interaction_id: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    question_id: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    args_hash: Option<String>,
+    #[serde(default)]
+    action: Option<nano_runtime::ApprovalAction>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default)]
+    grant_scope: Option<nano_runtime::GrantScope>,
+    #[serde(default)]
+    grant_ttl_ms: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    answer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelRequest {
+    #[serde(alias = "approval_id", alias = "question_id")]
+    interaction_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalRequest {
+    run_id: String,
+    #[serde(default)]
+    enable_rewrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReconcileBody {
+    execution_id: String,
+    outcome: ReconcileOutcome,
+    #[serde(default)]
+    result_summary: Option<Value>,
+    reason: String,
+    #[serde(default)]
+    actor: Option<Principal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEnvironmentRequest {
+    profile: RuntimeProfile,
+}
+
+struct HttpFailure {
+    status: StatusCode,
+    code: ErrorCode,
+    message: String,
+}
+
+impl HttpFailure {
+    fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidGraph, message)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::PolicyDenied, message)
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::PolicyDenied, message)
+    }
+
+    fn not_found(path: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            ErrorCode::TaskNotFound,
+            format!("unknown path `{path}`"),
+        )
+    }
+
+    fn from_graph(error: GraphError) -> Self {
+        let code = error.error_code();
+        let status = match code {
+            ErrorCode::PolicyDenied
+            | ErrorCode::HardFloorDenied
+            | ErrorCode::UnattendedAskDenied => StatusCode::FORBIDDEN,
+            ErrorCode::TaskNotFound => StatusCode::NOT_FOUND,
+            ErrorCode::ApprovalRequired
+            | ErrorCode::ApprovalExpired
+            | ErrorCode::ApprovalMismatch
+            | ErrorCode::ApprovalAlreadyConsumed
+            | ErrorCode::QuestionInvalid
+            | ErrorCode::GrantInvalid
+            | ErrorCode::UnknownOutcome
+            | ErrorCode::ReconcileRejected
+            | ErrorCode::SessionExecutionMismatch
+            | ErrorCode::NodeCancelled => StatusCode::CONFLICT,
+            ErrorCode::NodeTimeout => StatusCode::GATEWAY_TIMEOUT,
+            ErrorCode::Internal | ErrorCode::AuditWriteFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        Self::new(status, code, error.to_string())
+    }
+
+    fn from_service(error: ServiceError) -> Self {
+        match error {
+            ServiceError::OwnershipDenied(message) => Self::forbidden(message),
+            ServiceError::JobNotFound(message) | ServiceError::EnvironmentNotFound(message) => {
+                Self::new(StatusCode::NOT_FOUND, ErrorCode::TaskNotFound, message)
+            }
+            ServiceError::StaleLease { .. }
+            | ServiceError::JobNotLeased(_)
+            | ServiceError::EnvironmentLeaseConflict(_) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::InvalidUpdate,
+                error.to_string(),
+            ),
+            ServiceError::EnvironmentNotReady(message) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::InvalidGraph, message)
+            }
+            ServiceError::InvalidRequest(message) => Self::bad_request(message),
+            ServiceError::Storage(message) | ServiceError::Environment(message) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                message,
+            ),
+            ServiceError::Runtime(message) => {
+                if message.starts_with("policy denied:")
+                    || message.starts_with("hard floor denied:")
+                    || message.starts_with("unattended ask denied:")
+                {
+                    Self::forbidden(message)
+                } else if message.starts_with("invalid graph:")
+                    || message.starts_with("serialization error:")
+                    || message.starts_with("invalid policy:")
+                {
+                    Self::bad_request(message)
+                } else {
+                    Self::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::Internal,
+                        message,
+                    )
+                }
+            }
+        }
+    }
+
+    fn into_response(self) -> Response<HttpBody> {
+        json_response(
+            self.status,
+            json!({
+                "code": self.code.as_str(),
+                "message": self.message,
+            }),
+        )
+    }
+}
+
+fn method_not_allowed() -> HttpFailure {
+    HttpFailure::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        ErrorCode::InvalidGraph,
+        "method is not allowed for this path",
+    )
+}
+
+fn not_found(path: &str) -> HttpFailure {
+    HttpFailure::not_found(path)
+}
+
+fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpFailure> {
+    serde_json::from_slice(body).map_err(|error| {
+        HttpFailure::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Serialization,
+            format!("invalid JSON body: {error}"),
+        )
+    })
+}
+
+fn validate_non_empty(field: &str, value: &str) -> Result<(), HttpFailure> {
+    if value.trim().is_empty() {
+        Err(HttpFailure::bad_request(format!(
+            "`{field}` must not be empty"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_stream_modes(modes: Option<&[String]>) -> Result<StreamModes, HttpFailure> {
+    let Some(modes) = modes else {
+        return Ok(StreamModes::all());
+    };
+    if modes.is_empty() {
+        return Err(HttpFailure::bad_request(
+            "stream modes must not be empty when provided",
+        ));
+    }
+    let mut parsed = StreamModes::none();
+    for mode in modes {
+        let value = mode
+            .parse::<StreamMode>()
+            .map_err(|error| HttpFailure::bad_request(error.to_string()))?;
+        parsed.insert(value);
+    }
+    Ok(parsed)
+}
+
+fn header_optional(headers: &HeaderMap, name: &str) -> Result<Option<String>, HttpFailure> {
+    match headers.get(name) {
+        Some(value) => value
+            .to_str()
+            .map(|value| Some(value.to_owned()))
+            .map_err(|_| HttpFailure::bad_request(format!("header `{name}` is not valid text"))),
+        None => Ok(None),
+    }
+}
+
+fn validate_principal(principal: Principal) -> Result<Principal, HttpFailure> {
+    validate_non_empty("principal.id", &principal.id)?;
+    Ok(principal)
+}
+
+fn require_principal(headers: &HeaderMap) -> Result<Principal, HttpFailure> {
+    resolve_principal(headers, None)
+}
+
+fn resolve_principal(
+    headers: &HeaderMap,
+    body_principal: Option<&Principal>,
+) -> Result<Principal, HttpFailure> {
+    let header_id = header_optional(headers, "x-nano-principal-id")?;
+    if let Some(id) = header_id {
+        let id = id.trim().to_owned();
+        if id.is_empty() {
+            return Err(HttpFailure::unauthorized(
+                "x-nano-principal-id must not be empty",
+            ));
+        }
+        if let Some(body) = body_principal
+            && body.id != id
+        {
+            return Err(HttpFailure::forbidden(format!(
+                "principal header `{id}` does not match body principal `{}`",
+                body.id
+            )));
+        }
+        let kind = match header_optional(headers, "x-nano-principal-kind")? {
+            None => PrincipalKind::User,
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "user" => PrincipalKind::User,
+                "application" => PrincipalKind::Application,
+                "system" => PrincipalKind::System,
+                other => {
+                    return Err(HttpFailure::bad_request(format!(
+                        "unknown principal kind `{other}`"
+                    )));
+                }
+            },
+        };
+        let display_name = header_optional(headers, "x-nano-principal-display-name")?;
+        return Ok(Principal {
+            id,
+            kind,
+            display_name,
+        });
+    }
+    if let Some(principal) = body_principal {
+        return validate_principal(principal.clone());
+    }
+    Err(HttpFailure::unauthorized(
+        "missing verified principal header `x-nano-principal-id`",
+    ))
+}
+
+async fn read_body(body: Incoming) -> Result<Bytes, HttpFailure> {
+    let limited = Limited::new(body, MAX_BODY_BYTES);
+    match limited.collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(error) => Err(HttpFailure::bad_request(format!(
+            "invalid request body: {error}"
+        ))),
+    }
+}
+
+fn empty_response(status: StatusCode) -> Response<HttpBody> {
+    let mut response = Response::new(Empty::<Bytes>::new().boxed_unsync());
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    response
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response<HttpBody> {
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| {
+        b"{\"code\":\"INTERNAL\",\"message\":\"response serialization failed\"}".to_vec()
+    });
+    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "content-type, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, last-event-id",
+        ),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    response
+}
+
+fn sse_response(session: Session, mut stream: EnvelopeStream) -> Response<HttpBody> {
+    let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_BUFFER);
+    tokio::spawn(async move {
+        while let Some(event) = stream.next().await {
+            let payload = match serde_json::to_string(&event) {
+                Ok(payload) => payload,
+                Err(_) => break,
+            };
+            let frame = format!(
+                "event: StreamEnvelope\nid: {}\ndata: {payload}\n\n",
+                event.event_id
+            );
+            if sender
+                .send(Ok(Frame::data(Bytes::from(frame))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if session.record_stream_seq(event.seq).await.is_err() {
+                break;
+            }
+        }
+    });
+    let body_stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    });
+    let mut response = Response::new(StreamBody::new(body_stream).boxed_unsync());
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "content-type, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, last-event-id",
+        ),
+    );
+    response
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(key), percent_decode(value))
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    output.push(value);
+                    index += 3;
+                    continue;
+                }
+                output.push(bytes[index]);
+                index += 1;
+            }
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}

@@ -471,6 +471,21 @@ impl Session {
         question_id: &str,
         response: QuestionResponse,
     ) -> Result<PendingQuestion> {
+        let actor = self.agent.principal().clone();
+        self.respond_question_as(question_id, response, &actor)
+            .await
+    }
+
+    /// Answers a pending question as the supplied verified principal.
+    ///
+    /// Service layers that authenticate callers use this to record the real
+    /// answering actor in the pending record and audit ledger.
+    pub async fn respond_question_as(
+        &self,
+        question_id: &str,
+        response: QuestionResponse,
+        actor: &Principal,
+    ) -> Result<PendingQuestion> {
         if let Some(question) = self
             .agent
             .execution_store()
@@ -483,12 +498,11 @@ impl Session {
                 self.id
             )));
         }
-        let actor = self.agent.principal().clone();
         let now_ms = self.agent.clock().now_ms();
         let answered = self
             .agent
             .execution_store()
-            .consume_question(question_id, response, &actor, now_ms)
+            .consume_question(question_id, response, actor, now_ms)
             .await?;
         let mut event = AuditEvent::new(
             AuditEventKind::QuestionAnswered,

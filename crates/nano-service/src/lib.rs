@@ -12,6 +12,7 @@
 mod api;
 mod environment;
 mod error;
+pub mod http;
 mod job;
 mod store;
 mod worker;
@@ -19,6 +20,7 @@ mod worker;
 pub use api::ServiceApi;
 pub use environment::{EnvironmentManager, ManagedEnvironment};
 pub use error::{ServiceError, ServiceResult};
+pub use http::{HttpApi, HttpServer};
 pub use job::{Job, JobKind, JobRequest, JobStatus};
 pub use store::{MemoryServiceStore, PostgresServiceStore, ServiceStore};
 pub use worker::{DEFAULT_WORKER_LEASE_MS, ServiceWorker};

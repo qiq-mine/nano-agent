@@ -41,6 +41,23 @@ jobs:
       - run: cargo build --workspace --examples --locked
       - run: cargo doc --workspace --locked --no-deps
 
+  typescript-sdk:
+    name: typescript sdk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   conformance:
     name: reference conformance
     runs-on: ubuntu-latest

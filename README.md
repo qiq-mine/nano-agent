@@ -1,6 +1,6 @@
 # nano-agent
 
-nano-agent 是可嵌入的 governed runtime，底层是有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。治理契约见 [docs/治理运行时设计.md](docs/治理运行时设计.md)，落地叙述见 [docs/治理运行时架构.md](docs/治理运行时架构.md)。
+nano-agent 是可嵌入的 governed runtime，底层是有状态、可暂停、可恢复的图编排引擎，按超步执行。通过门面 crate `nano-agent` 使用。治理契约见 [docs/治理运行时设计.md](docs/治理运行时设计.md)，落地叙述见 [docs/治理运行时架构.md](docs/治理运行时架构.md)，稳定 HTTP/SSE 接口见 [docs/服务HTTP接口.md](docs/服务HTTP接口.md)。
 
 行为和 langgraph 1.3.4 对过一批图（见 [tests/conformance](tests/conformance/README.md)）。这不是那套库的官方移植，检查点也不能互换读取。
 
@@ -119,7 +119,7 @@ GitHub 仓库名保持 `qiq-mine/nano-agent`。
 - `nano_agent::checkpoint_sqlite::SqliteSaver`、`nano_agent::checkpoint_postgres::PostgresSaver`：持久化检查点
 - `nano_agent::prebuilt`：消息、工具节点、模型循环、`AgentTool`
 - `nano_agent::runtime`：Policy v2、Session、HostExec、RuntimeProfile、journal、audit、intake eval、持久化子 Agent session 与 creation grant、不可变 Specialist manifest 与 eval 报告、Skills manifest/registry/installer 治理
-- `nano_agent::service`：API/worker 分离、ownership 校验、带 lease/fencing 的持久化 job 队列、EnvironmentManager 生命周期
+- `nano_agent::service`：API/worker 分离、ownership 校验、带 lease/fencing 的持久化 job 队列、EnvironmentManager 生命周期；`nano_agent::service::http` 提供稳定 HTTP/1.1 JSON/SSE API（session/messages/stream/pending/respond/cancel/audit/trace/eval/reconcile/environments），配套零运行时依赖 TypeScript SDK（[`sdk/typescript`](sdk/typescript/)）
 - `nano_agent::mcp`：MCP stdio/HTTP 客户端与 `McpToolset`；经 `nano_agent::runtime::McpMiddleware` 受管接入（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.1）
 - `nano_agent::openai`：OpenAI 兼容 HTTP/SSE 客户端
 - `nano_agent::provider`：Provider 与凭据抽象、Anthropic/Gemini/local/OpenAI-compatible 适配、重试与脱敏诊断（见 [docs/治理扩展设计.md](docs/治理扩展设计.md) §3.2）
@@ -145,6 +145,17 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
   cargo test -p nano-checkpoint-postgres --locked
 ```
 
+TypeScript SDK 零运行时依赖，只使用标准 `fetch` / `ReadableStream` / `TextDecoder`：
+
+```bash
+cd sdk/typescript
+npm install
+npm run typecheck
+npm test
+```
+
+HTTP/SSE 集成测试在 `crates/nano-service/tests/http.rs`；TS 客户端类型与 SSE parser 测试在 `sdk/typescript/test/client.test.mjs`。
+
 ## Workspace 布局
 
 | crate | 职责 |
@@ -163,9 +174,10 @@ NANO_AGENT_TEST_POSTGRES_URL=postgresql://postgres:postgres@127.0.0.1:5432/postg
 | `nano-cache` | 节点结果缓存 |
 | `nano-prebuilt` | 预置对话组件（工具、模型循环、审批中断、AgentTool） |
 | `nano-runtime` | 治理运行时：middleware、Policy v2、HostExec、journal、audit、Session、持久化子 Agent session、Specialist manifest、Skills 治理 |
-| `nano-service` | API/worker 分离：ownership 校验、lease + fencing job 队列（memory / Postgres）、managed environment 生命周期 |
+| `nano-service` | API/worker 分离：ownership 校验、lease + fencing job 队列（memory / Postgres）、managed environment 生命周期、HTTP/SSE API |
 | `nano-mcp` | MCP stdio/HTTP JSON-RPC 客户端、tool allowlist/overrides、凭据解析；由 runtime 的 `McpMiddleware` 受管接入 |
 | `nano-sandbox-docker` | Docker / Podman 隔离执行 adapter |
 | `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
 | `nano-provider` | Provider/credential 抽象：memory/env/keychain/secret-manager/file resolver、Anthropic/Gemini/local/OpenAI-compatible 适配与重试诊断 |
 | `nano-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |
+| `sdk/typescript` | 零运行时依赖 TypeScript 客户端与 SSE 解析器（不在 Cargo workspace 内） |
