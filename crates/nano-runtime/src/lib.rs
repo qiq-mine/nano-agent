@@ -34,6 +34,7 @@ pub mod session;
 pub mod session_stream;
 pub mod skills;
 pub mod state;
+pub mod subagent;
 pub mod trace;
 
 pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
@@ -55,8 +56,7 @@ pub use builtin::{
     Attendance, FilesystemMiddleware, GrantMatcher, PatchToolCallsMiddleware, PolicyContext,
     PolicyDecision, PolicyDefinition, PolicyEngine, PolicyEvaluation, PolicyInput,
     PolicyMiddleware, PolicyOrigin, PolicyRule, PolicyRuleDecision, Principal, PrincipalKind,
-    SubAgentMiddleware, SubAgentSpec, SummarizationConfig, SummarizationMiddleware,
-    TodoListMiddleware,
+    SubAgentMiddleware, SummarizationConfig, SummarizationMiddleware, TodoListMiddleware,
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -110,6 +110,11 @@ pub use skills::{SkillMeta, SkillsMiddleware};
 pub use state::{
     CompactionRecord, HarnessState, MessageDelta, MessageRecord, TodoItem, TodoStatus, UsageTotals,
     VirtualFile, apply_message_delta,
+};
+pub use subagent::{
+    SubAgentBudgets, SubAgentCreationGrant, SubAgentInboxMessage, SubAgentInboxStatus,
+    SubAgentManager, SubAgentRunResult, SubAgentSessionRecord, SubAgentSessionStatus, SubAgentSpec,
+    SubAgentSpecSnapshot,
 };
 pub use trace::{
     TraceEvent, TraceEventKind, TraceStatus, TraceTreeNode, TraceUsage, build_trace_tree,

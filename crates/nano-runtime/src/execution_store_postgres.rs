@@ -18,6 +18,11 @@ use crate::journal::{
     ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState, apply_reconcile,
     ensure_transition,
 };
+use crate::subagent::{
+    SubAgentCreationGrant, SubAgentInboxMessage, SubAgentInboxStatus, SubAgentSessionRecord,
+    apply_subagent_usage, cancel_subagent_record, close_subagent_record,
+    finish_subagent_run_record, reserve_subagent_call, validate_subagent_creation_record,
+};
 use crate::trace::TraceEvent;
 
 const SCHEMA: &str = r#"
@@ -116,6 +121,39 @@ CREATE TABLE IF NOT EXISTS nano_agent_checkpoints (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
 );
+
+CREATE TABLE IF NOT EXISTS nano_agent_subagent_sessions (
+    session_id TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL,
+    root_session_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    depth BIGINT NOT NULL,
+    grant_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_agent_subagent_sessions_parent
+    ON nano_agent_subagent_sessions (parent_session_id);
+CREATE INDEX IF NOT EXISTS nano_agent_subagent_sessions_root
+    ON nano_agent_subagent_sessions (root_session_id, status);
+
+CREATE TABLE IF NOT EXISTS nano_agent_subagent_inbox (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS nano_agent_subagent_inbox_session
+    ON nano_agent_subagent_inbox (session_id, seq);
+
+CREATE TABLE IF NOT EXISTS nano_agent_subagent_grants (
+    grant_id TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nano_agent_subagent_grants_parent
+    ON nano_agent_subagent_grants (parent_session_id);
 "#;
 
 /// Postgres-backed [`ExecutionStore`] that can share a checkpoint database.
@@ -136,6 +174,41 @@ impl PostgresExecutionStore {
         Ok(Self {
             client: Mutex::new(client),
         })
+    }
+
+    async fn update_subagent_with<F>(
+        &self,
+        session_id: &str,
+        mutate: F,
+    ) -> Result<SubAgentSessionRecord>
+    where
+        F: FnOnce(&mut SubAgentSessionRecord) -> Result<()>,
+    {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT payload FROM nano_agent_subagent_sessions
+                 WHERE session_id = $1 FOR UPDATE",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        let payload: String = row
+            .ok_or_else(|| GraphError::TaskNotFound(format!("subagent session `{session_id}`")))?
+            .get(0);
+        let mut record: SubAgentSessionRecord = serde_json::from_str(&payload)?;
+        mutate(&mut record)?;
+        let payload = serde_json::to_string(&record)?;
+        tx.execute(
+            "UPDATE nano_agent_subagent_sessions SET status = $1, payload = $2
+             WHERE session_id = $3",
+            &[&record.status.as_str(), &payload, &session_id],
+        )
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(record)
     }
 }
 
@@ -751,6 +824,350 @@ impl ExecutionStore for PostgresExecutionStore {
                 serde_json::from_str(&payload).map_err(Into::into)
             })
             .collect()
+    }
+
+    async fn put_subagent_creation_grant(&self, grant: SubAgentCreationGrant) -> Result<()> {
+        let payload = serde_json::to_string(&grant)?;
+        let client = self.client.lock().await;
+        client
+            .execute(
+                "INSERT INTO nano_agent_subagent_grants (grant_id, parent_session_id, payload)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (grant_id) DO UPDATE SET
+                    parent_session_id = EXCLUDED.parent_session_id,
+                    payload = EXCLUDED.payload",
+                &[&grant.grant_id, &grant.parent_session_id, &payload],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
+
+    async fn list_subagent_creation_grants(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubAgentCreationGrant>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_subagent_grants
+                 WHERE parent_session_id = $1 ORDER BY grant_id ASC",
+                &[&parent_session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn create_subagent_session(
+        &self,
+        record: SubAgentSessionRecord,
+        max_children: u32,
+    ) -> Result<SubAgentSessionRecord> {
+        validate_subagent_creation_record(&record)?;
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let exists = tx
+            .query_opt(
+                "SELECT session_id FROM nano_agent_subagent_sessions WHERE session_id = $1",
+                &[&record.session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        if exists.is_some() {
+            return Err(GraphError::Internal(format!(
+                "subagent session `{}` already exists",
+                record.session_id
+            )));
+        }
+        let grant_children: i64 = tx
+            .query_one(
+                "SELECT COUNT(*) FROM nano_agent_subagent_sessions WHERE grant_id = $1",
+                &[&record.grant_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        if grant_children >= i64::from(max_children) {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_children {max_children} exceeded for subagent creation grant `{}`",
+                record.grant_id
+            )));
+        }
+        let total: i64 = tx
+            .query_one(
+                "SELECT COUNT(*) FROM nano_agent_subagent_sessions WHERE root_session_id = $1",
+                &[&record.root_session_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        if total >= i64::from(record.budgets.max_total) {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_total {} exceeded for subagent tree `{}`",
+                record.budgets.max_total, record.root_session_id
+            )));
+        }
+        let concurrent: i64 = tx
+            .query_one(
+                "SELECT COUNT(*) FROM nano_agent_subagent_sessions
+                 WHERE root_session_id = $1 AND status IN ('active', 'running')",
+                &[&record.root_session_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        if concurrent >= i64::from(record.budgets.max_concurrent) {
+            return Err(GraphError::SubagentBudgetExceeded(format!(
+                "max_concurrent {} exceeded for subagent tree `{}`",
+                record.budgets.max_concurrent, record.root_session_id
+            )));
+        }
+        let payload = serde_json::to_string(&record)?;
+        let depth = i64::from(record.depth);
+        tx.execute(
+            "INSERT INTO nano_agent_subagent_sessions
+                (session_id, parent_session_id, root_session_id, status, depth, grant_id, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &record.session_id,
+                &record.parent_session_id,
+                &record.root_session_id,
+                &record.status.as_str(),
+                &depth,
+                &record.grant_id,
+                &payload,
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(record)
+    }
+
+    async fn get_subagent_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SubAgentSessionRecord>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM nano_agent_subagent_sessions WHERE session_id = $1",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let payload: String = row.get(0);
+            serde_json::from_str(&payload).map_err(Into::into)
+        })
+        .transpose()
+    }
+
+    async fn list_subagent_sessions(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SubAgentSessionRecord>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_subagent_sessions
+                 WHERE parent_session_id = $1",
+                &[&parent_session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        let mut sessions: Vec<SubAgentSessionRecord> = Vec::new();
+        for row in rows {
+            let payload: String = row.get(0);
+            sessions.push(serde_json::from_str(&payload)?);
+        }
+        sessions.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        Ok(sessions)
+    }
+
+    async fn reserve_subagent_model_call(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| {
+            reserve_subagent_call(record, true, now_ms)
+        })
+        .await
+    }
+
+    async fn reserve_subagent_tool_call(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| {
+            reserve_subagent_call(record, false, now_ms)
+        })
+        .await
+    }
+
+    async fn record_subagent_usage(
+        &self,
+        session_id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        usage_reported: bool,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| {
+            apply_subagent_usage(
+                record,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                usage_reported,
+                now_ms,
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn finish_subagent_run(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| {
+            finish_subagent_run_record(record, now_ms);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn cancel_subagent_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| cancel_subagent_record(record, now_ms))
+            .await
+    }
+
+    async fn close_subagent_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SubAgentSessionRecord> {
+        self.update_subagent_with(session_id, |record| close_subagent_record(record, now_ms))
+            .await
+    }
+
+    async fn append_subagent_inbox(
+        &self,
+        mut message: SubAgentInboxMessage,
+    ) -> Result<SubAgentInboxMessage> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let seq: i64 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM nano_agent_subagent_inbox
+                 WHERE session_id = $1",
+                &[&message.session_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        message.seq = u64::try_from(seq).unwrap_or(0);
+        let payload = serde_json::to_string(&message)?;
+        tx.execute(
+            "INSERT INTO nano_agent_subagent_inbox
+                (message_id, session_id, seq, status, payload)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &message.message_id,
+                &message.session_id,
+                &seq,
+                &message.status.as_str(),
+                &payload,
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(message)
+    }
+
+    async fn list_subagent_inbox(&self, session_id: &str) -> Result<Vec<SubAgentInboxMessage>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_subagent_inbox
+                 WHERE session_id = $1 ORDER BY seq ASC",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn update_subagent_inbox_status(
+        &self,
+        message_id: &str,
+        status: SubAgentInboxStatus,
+        now_ms: u64,
+    ) -> Result<()> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT payload FROM nano_agent_subagent_inbox
+                 WHERE message_id = $1 FOR UPDATE",
+                &[&message_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        let payload: String = row
+            .ok_or_else(|| {
+                GraphError::TaskNotFound(format!(
+                    "subagent inbox message `{message_id}` was not found"
+                ))
+            })?
+            .get(0);
+        let mut message: SubAgentInboxMessage = serde_json::from_str(&payload)?;
+        message.status = status;
+        match status {
+            SubAgentInboxStatus::Delivered => {
+                message.delivered_at_ms.get_or_insert(now_ms);
+            }
+            SubAgentInboxStatus::Consumed => {
+                message.delivered_at_ms.get_or_insert(now_ms);
+                message.consumed_at_ms.get_or_insert(now_ms);
+            }
+            SubAgentInboxStatus::Queued => {}
+        }
+        let payload = serde_json::to_string(&message)?;
+        tx.execute(
+            "UPDATE nano_agent_subagent_inbox SET status = $1, payload = $2
+             WHERE message_id = $3",
+            &[&message.status.as_str(), &payload, &message_id],
+        )
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(())
     }
 
     async fn hmac_key(&self) -> Result<Vec<u8>> {

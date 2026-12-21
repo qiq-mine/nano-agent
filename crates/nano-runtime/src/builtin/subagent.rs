@@ -3,45 +3,50 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_prebuilt::{
-    ChatModel, FnModel, Message, Tool, ToolContext, ToolDescriptor, ToolOutput, ToolRegistry,
-};
+use nano_prebuilt::{ChatModel, Tool, ToolContext, ToolDescriptor, ToolOutput};
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
+use crate::audit::AuditConfig;
 use crate::builtin::descriptors::descriptor_for;
+use crate::builtin::{PolicyEngine, Principal};
+use crate::clock::SystemClock;
+use crate::execution_store::MemoryExecutionStore;
 use crate::middleware::{HarnessContext, Middleware};
+use crate::subagent::SubAgentManager;
 
-/// Specification for one named sub-agent.
-#[derive(Clone)]
-pub struct SubAgentSpec {
-    /// Sub-agent name used as `subagent_type`.
-    pub name: String,
-    /// Description shown to the parent model.
-    pub description: String,
-    /// System prompt for the sub-agent.
-    pub system_prompt: String,
-    /// Tools available to the sub-agent.
-    pub tools: ToolRegistry,
-    /// Optional model override.
-    pub model: Option<Arc<dyn ChatModel>>,
-    /// Optional step limit.
-    pub max_steps: Option<usize>,
-}
+pub use crate::subagent::{SubAgentBudgets, SubAgentSpec};
 
-/// Middleware that exposes the `task` tool.
+/// Middleware that exposes the `task` tool backed by a [`SubAgentManager`].
 pub struct SubAgentMiddleware {
-    default_model: Arc<dyn ChatModel>,
-    specs: Vec<SubAgentSpec>,
+    manager: Arc<SubAgentManager>,
 }
 
 impl SubAgentMiddleware {
-    /// Creates sub-agent middleware.
+    /// Creates sub-agent middleware with an in-memory execution store.
     pub fn new(default_model: Arc<dyn ChatModel>, specs: Vec<SubAgentSpec>) -> Self {
-        Self {
+        let manager = Arc::new(SubAgentManager::new(
             default_model,
             specs,
-        }
+            PolicyEngine::default(),
+            Arc::new(MemoryExecutionStore::new()),
+            Arc::new(SystemClock),
+            Principal::default(),
+            Vec::new(),
+            AuditConfig::default(),
+            "nano-agent".into(),
+            "0.2.0".into(),
+        ));
+        Self { manager }
+    }
+
+    pub(crate) fn from_manager(manager: Arc<SubAgentManager>) -> Self {
+        Self { manager }
+    }
+
+    /// Returns the backing sub-agent manager.
+    pub fn manager(&self) -> &Arc<SubAgentManager> {
+        &self.manager
     }
 }
 
@@ -53,14 +58,14 @@ impl Middleware for SubAgentMiddleware {
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(TaskTool {
-            default_model: Arc::clone(&self.default_model),
-            specs: self.specs.clone(),
+            manager: Arc::clone(&self.manager),
         })]
     }
 
     fn system_prompt(&self, _ctx: &HarnessContext<'_>) -> Option<String> {
         let names = self
-            .specs
+            .manager
+            .specs()
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>()
@@ -72,8 +77,7 @@ impl Middleware for SubAgentMiddleware {
 }
 
 struct TaskTool {
-    default_model: Arc<dyn ChatModel>,
-    specs: Vec<SubAgentSpec>,
+    manager: Arc<SubAgentManager>,
 }
 
 #[async_trait]
@@ -127,24 +131,32 @@ impl TaskTool {
             .get("prompt")
             .and_then(Value::as_str)
             .ok_or_else(|| GraphError::InvalidGraph("task requires prompt".into()))?;
-        let spec = self.specs.iter().find(|spec| spec.name == kind);
-        let model = spec
-            .and_then(|spec| spec.model.clone())
-            .unwrap_or_else(|| Arc::clone(&self.default_model));
-        let system = spec
-            .map(|spec| spec.system_prompt.clone())
-            .unwrap_or_else(|| "You are a focused sub-agent.".into());
+        let parent_session_id = ctx
+            .and_then(|ctx| ctx.node_ctx.config().thread_id.clone())
+            .unwrap_or_else(|| "anonymous".to_owned());
+        let trace_parent = ctx.and_then(|ctx| {
+            self.manager
+                .take_pending_task_event(&parent_session_id, ctx.tool_call_id)
+        });
         if let Some(ctx) = ctx {
             ctx.node_ctx
                 .writer()
                 .with_namespace(format!("subagent:{kind}"))
                 .send_custom(json!({ "prompt": prompt }));
         }
-        let _ = spec.map(|spec| &spec.tools);
-        let message = model
-            .invoke(&[Message::system(system), Message::user(prompt.to_owned())])
+        let record = self
+            .manager
+            .create_subagent(&parent_session_id, kind, Some(prompt))
             .await?;
-        Ok(json!(message.text().unwrap_or_default()))
+        self.manager.clear_pending_task_event(
+            &parent_session_id,
+            ctx.map(|ctx| ctx.tool_call_id).unwrap_or_default(),
+        );
+        let result = self
+            .manager
+            .run_subagent_with_trace(&record.session_id, trace_parent)
+            .await?;
+        Ok(json!(result.response))
     }
 }
 
@@ -154,15 +166,20 @@ pub fn default_subagent_spec() -> SubAgentSpec {
         name: "general-purpose".into(),
         description: "General delegated work".into(),
         system_prompt: "Complete the delegated task and return a concise summary.".into(),
-        tools: ToolRegistry::new(),
-        model: Some(Arc::new(FnModel::new(|messages: &[Message]| {
-            let prompt = messages
-                .iter()
-                .rev()
-                .find_map(Message::text)
-                .unwrap_or_default();
-            Ok(Message::assistant(format!("subagent done: {prompt}")))
-        }))),
+        tools: nano_prebuilt::ToolRegistry::new(),
+        model: Some(Arc::new(nano_prebuilt::FnModel::new(
+            |messages: &[nano_prebuilt::Message]| {
+                let prompt = messages
+                    .iter()
+                    .rev()
+                    .find_map(nano_prebuilt::Message::text)
+                    .unwrap_or_default();
+                Ok(nano_prebuilt::Message::assistant(format!(
+                    "subagent done: {prompt}"
+                )))
+            },
+        ))),
         max_steps: Some(8),
+        budgets: SubAgentBudgets::default(),
     }
 }

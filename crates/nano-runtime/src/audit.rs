@@ -80,6 +80,16 @@ pub enum AuditEventKind {
     DefinitionMigrated,
     /// A trace append failed; the trace was degraded without blocking execution.
     TraceDegraded,
+    /// A sub-agent creation grant was issued.
+    SubAgentGrantIssued,
+    /// A sub-agent session was created.
+    SubAgentCreated,
+    /// A sub-agent session was cancelled.
+    SubAgentCancelled,
+    /// A sub-agent session was closed.
+    SubAgentClosed,
+    /// A sub-agent operation exceeded a configured budget.
+    SubAgentBudgetExceeded,
 }
 
 impl AuditEventKind {
@@ -101,6 +111,11 @@ impl AuditEventKind {
             Self::AuditDegraded => "audit_degraded",
             Self::DefinitionMigrated => "definition_migrated",
             Self::TraceDegraded => "trace_degraded",
+            Self::SubAgentGrantIssued => "subagent_grant_issued",
+            Self::SubAgentCreated => "subagent_created",
+            Self::SubAgentCancelled => "subagent_cancelled",
+            Self::SubAgentClosed => "subagent_closed",
+            Self::SubAgentBudgetExceeded => "subagent_budget_exceeded",
         }
     }
 }

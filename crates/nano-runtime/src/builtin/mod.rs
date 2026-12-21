@@ -16,6 +16,6 @@ pub use policy::{
     PolicyEvaluation, PolicyInput, PolicyMiddleware, PolicyOrigin, PolicyRule, PolicyRuleDecision,
     Principal, PrincipalKind,
 };
-pub use subagent::{SubAgentMiddleware, SubAgentSpec};
+pub use subagent::{SubAgentBudgets, SubAgentMiddleware, SubAgentSpec};
 pub use summarization::{SummarizationConfig, SummarizationMiddleware};
 pub use todo::TodoListMiddleware;
