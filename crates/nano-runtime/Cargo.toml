@@ -30,6 +30,7 @@ async-trait.workspace = true
 nano-checkpoint.workspace = true
 nano-engine.workspace = true
 nano-graph.workspace = true
+nano-prebuilt.workspace = true
 nano-types.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -8,6 +8,9 @@ use nano_types::{Command, Result, RunnableConfig, StateSnapshot};
 use serde_json::json;
 
 use crate::agent::DeepAgent;
+use crate::approval::{ApprovalResponse, PendingApproval};
+use crate::builtin::Principal;
+use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
 
 /// Creates and opens sessions for a compiled [`DeepAgent`].
@@ -61,6 +64,21 @@ impl Session {
     /// Sends a user message and runs the agent.
     pub async fn send(&self, user_text: impl Into<String>) -> Result<HarnessState> {
         let text = user_text.into();
+        let submission_id = format!(
+            "sub-{}",
+            crate::canonical::sha256_hex(
+                format!("{}:{}", self.id, crate::backend::now_ms_public()).as_bytes()
+            )
+        );
+        self.agent
+            .execution_store()
+            .put_session_binding(SessionBinding {
+                session_id: self.id.clone(),
+                definition_id: self.agent.definition_id().to_owned(),
+                definition_hash: self.agent.definition_hash().to_owned(),
+                submission_id: Some(submission_id.clone()),
+            })
+            .await?;
         let output = self
             .agent
             .graph()
@@ -69,7 +87,9 @@ impl Session {
                     "messages": [MessageRecord::new(
                         format!("user-{}", crate::backend::now_ms_public()),
                         nano_prebuilt::Message::user(text),
-                    ).with_source("user")]
+                    ).with_source("user")],
+                    "submission_id": submission_id,
+                    "definition_hash": self.agent.definition_hash(),
                 }),
                 &self.config(),
             )
@@ -141,6 +161,96 @@ impl Session {
     /// Returns compaction records.
     pub async fn compactions(&self) -> Result<Vec<CompactionRecord>> {
         Ok(self.state().await?.compactions)
+    }
+
+    /// Returns pending approval interactions for this session.
+    pub async fn pending(&self) -> Result<Vec<PendingApproval>> {
+        self.agent.execution_store().list_pending(&self.id).await
+    }
+
+    /// Resumes the session by answering `approval_id`.
+    pub async fn respond(
+        &self,
+        approval_id: &str,
+        mut response: ApprovalResponse,
+    ) -> Result<HarnessState> {
+        response.approval_id = approval_id.to_owned();
+        self.resume(Command::resume(nano_types::Resume::single(
+            serde_json::to_value(response)?,
+        )))
+        .await
+    }
+
+    /// Cancels a pending approval that has not started execution.
+    pub async fn cancel(&self, approval_id: &str) -> Result<()> {
+        let pending = self
+            .agent
+            .execution_store()
+            .get_pending(approval_id)
+            .await?
+            .ok_or_else(|| {
+                nano_types::GraphError::ApprovalMismatch(format!(
+                    "unknown approval `{approval_id}`"
+                ))
+            })?;
+        self.agent
+            .execution_store()
+            .cancel_pending(approval_id)
+            .await?;
+        if let Some(mut record) = self
+            .agent
+            .execution_store()
+            .get_execution(&pending.execution_id)
+            .await?
+            && matches!(
+                record.state,
+                ToolExecutionState::Proposed | ToolExecutionState::Approved
+            )
+        {
+            let from = record.state;
+            record.state = ToolExecutionState::Cancelled;
+            record.updated_at_ms = self.agent.clock().now_ms();
+            record.finished_at_ms = Some(record.updated_at_ms);
+            self.agent
+                .execution_store()
+                .transition_execution(&record.execution_id.clone(), from, record)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Returns unknown executions, converting leftover `started` records first.
+    pub async fn unknown_executions(&self) -> Result<Vec<ToolExecution>> {
+        self.agent
+            .execution_store()
+            .list_unknown(&self.id, self.agent.clock().now_ms())
+            .await
+    }
+
+    /// Reconciles an unknown execution. The model cannot call this path.
+    pub async fn reconcile(&self, request: ReconcileRequest) -> Result<ToolExecution> {
+        if request.actor.id == "model" {
+            return Err(nano_types::GraphError::ReconcileRejected(
+                "the model cannot reconcile an unknown execution".into(),
+            ));
+        }
+        self.agent
+            .execution_store()
+            .reconcile_execution(request, self.agent.clock().now_ms())
+            .await
+    }
+
+    /// Returns the session definition binding written at send time.
+    pub async fn binding(&self) -> Result<Option<SessionBinding>> {
+        self.agent
+            .execution_store()
+            .get_session_binding(&self.id)
+            .await
+    }
+
+    /// Returns the session principal used for reconcile authorization.
+    pub fn principal(&self) -> &Principal {
+        self.agent.principal()
     }
 }
 

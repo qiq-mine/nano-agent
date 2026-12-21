@@ -14,6 +14,8 @@ pub mod execution_store_postgres;
 pub mod execution_store_sqlite;
 pub mod grant;
 pub mod hard_floor;
+pub mod journal;
+pub mod journal_gate;
 pub mod memory;
 pub mod middleware;
 pub mod prompt;
@@ -46,6 +48,11 @@ pub use execution_store_postgres::PostgresExecutionStore;
 pub use execution_store_sqlite::SqliteExecutionStore;
 pub use grant::{DEFAULT_GRANT_TTL_MS, Grant, GrantScope, MAX_GRANT_TTL_MS, grant_matches};
 pub use hard_floor::{enforce_exec, enforce_write_path, path_hits_hard_floor};
+pub use journal::{
+    ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding, ToolExecution,
+    ToolExecutionState, execution_id,
+};
+pub use journal_gate::StoreToolJournal;
 pub use memory::MemoryMiddleware;
 pub use middleware::{
     HarnessContext, Middleware, MiddlewareStack, ModelCallRequest, StateUpdates, ToolGate,

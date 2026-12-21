@@ -1053,10 +1053,10 @@ impl PolicyMiddleware {
             approval_id: approval_id.clone(),
             execution_id: execution_id.to_owned(),
             session_id: turn.context.session_id.clone(),
-            submission_id: turn.context.session_id.clone(),
-            attempt_id: format!("attempt-{}", turn.ctx.node_ctx.attempt()),
+            submission_id: submission_id_for(turn.ctx, &turn.context.session_id),
+            attempt_id: attempt_id_for(turn.ctx),
             call_id: call.id.clone(),
-            tool_call_index: 0,
+            tool_call_index: turn.ctx.tool_call_index,
             tool_name: call.name.clone(),
             args_hash: args_hash.to_owned(),
             arguments_preview: redact_arguments(&call.arguments),
@@ -1283,15 +1283,26 @@ impl GrantMatcher for SnapshotGrantMatcher {
 }
 
 fn execution_id_for(ctx: &ToolContext<'_>, session_id: &str, call: &ToolCall) -> String {
-    sha256_hex(
-        format!(
-            "{session_id}|{}|{}|{}",
-            ctx.node_ctx.task_id(),
-            call.id,
-            call.name
-        )
-        .as_bytes(),
-    )
+    let _ = session_id;
+    crate::journal_gate::execution_id_for_call(ctx.node_ctx, call, ctx.tool_call_index)
+}
+
+fn submission_id_for(ctx: &ToolContext<'_>, session_id: &str) -> String {
+    ctx.node_ctx
+        .get("submission_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(session_id)
+        .to_owned()
+}
+
+fn attempt_id_for(ctx: &ToolContext<'_>) -> String {
+    ctx.node_ctx
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| ctx.node_ctx.task_id().to_owned())
 }
 
 fn new_id(prefix: &str) -> String {

@@ -95,6 +95,7 @@ async fn policy_deny_short_circuits_with_error() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let mut call = ToolCall::new("c1", "danger", json!({}));
                 match middleware.before_tool(&tool_ctx, &mut call).await.unwrap() {
@@ -141,6 +142,7 @@ async fn policy_ask_triggers_interrupt_and_resumes_approve_edit_reject() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let mut call = ToolCall::new("c1", "write_file", json!({ "path": "/a.txt" }));
                 match middleware.before_tool(&tool_ctx, &mut call).await {
@@ -200,6 +202,7 @@ async fn policy_writes_audit_record_to_store() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let mut call = ToolCall::new("c1", "ls", json!({}));
                 let _ = middleware.before_tool(&tool_ctx, &mut call).await.unwrap();

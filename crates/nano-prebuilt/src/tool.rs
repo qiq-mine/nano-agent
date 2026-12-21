@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::descriptor::ToolDescriptor;
+use crate::journal::{ToolJournal, ToolJournalLookup};
 use crate::message::{ChatState, Message, ToolCall};
 
 /// Serializable schema description of a registered tool.
@@ -106,6 +107,8 @@ pub struct ToolContext<'a> {
     pub node_ctx: &'a NodeContext,
     /// Remaining timeout budget for this call, when a timeout is configured.
     pub remaining_timeout: Option<Duration>,
+    /// Zero-based index of this call in the current model attempt.
+    pub tool_call_index: u32,
 }
 
 /// Structured result returned by a context-aware tool call.
@@ -297,6 +300,7 @@ pub struct ToolNode {
     registry: Arc<ToolRegistry>,
     concurrency: usize,
     tool_timeout: Option<Duration>,
+    journal: Option<Arc<dyn ToolJournal>>,
 }
 
 impl ToolNode {
@@ -311,7 +315,14 @@ impl ToolNode {
             registry,
             concurrency: 1,
             tool_timeout: None,
+            journal: None,
         }
+    }
+
+    /// Consults `journal` before executing each tool call.
+    pub fn with_journal(mut self, journal: Arc<dyn ToolJournal>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     /// Sets the maximum number of tool calls executed concurrently.
@@ -353,15 +364,25 @@ impl NodeFn for ToolNode {
             return Ok(NodeOutput::new());
         }
 
-        let results = execute_calls(
+        let outcome = execute_calls(
             Arc::clone(&self.registry),
             ctx,
             &calls,
             if ctx.resumed() { 1 } else { self.concurrency },
             self.tool_timeout,
+            self.journal.clone(),
         )
         .await?;
 
+        if !outcome.interrupts.is_empty() {
+            let mut node_output = NodeOutput::new();
+            for interrupt in outcome.interrupts {
+                node_output = node_output.with_interrupt(interrupt);
+            }
+            return Ok(node_output);
+        }
+
+        let results = outcome.results;
         let mut messages = Vec::with_capacity(results.len());
         let mut merged_updates: BTreeMap<String, Value> = BTreeMap::new();
         for (call, output) in calls.iter().zip(results) {
@@ -388,25 +409,40 @@ impl NodeFn for ToolNode {
     }
 }
 
+struct ExecuteOutcome {
+    results: Vec<ToolOutput>,
+    interrupts: Vec<nano_types::Interrupt>,
+}
+
 async fn execute_calls(
     registry: Arc<ToolRegistry>,
     ctx: &NodeContext,
     calls: &[ToolCall],
     concurrency: usize,
     tool_timeout: Option<Duration>,
-) -> NodeResult<Vec<ToolOutput>> {
+    journal: Option<Arc<dyn ToolJournal>>,
+) -> NodeResult<ExecuteOutcome> {
     let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut join_set = JoinSet::new();
     for (index, call) in calls.iter().cloned().enumerate() {
         let registry = Arc::clone(&registry);
         let ctx = ctx.clone();
         let semaphore = Arc::clone(&semaphore);
+        let journal = journal.clone();
         join_set.spawn(async move {
             let permit = semaphore
                 .acquire_owned()
                 .await
                 .map_err(|_| NodeError::failed("tool concurrency semaphore closed"))?;
-            let result = run_one_call(&registry, &ctx, &call, tool_timeout).await;
+            let result = run_one_call(
+                &registry,
+                &ctx,
+                &call,
+                index as u32,
+                tool_timeout,
+                journal.as_deref(),
+            )
+            .await;
             drop(permit);
             match result {
                 Ok(output) => Ok((index, Ok(output))),
@@ -437,22 +473,61 @@ async fn execute_calls(
             }
         }
     }
-    if let Some((_, interrupt)) = interrupts.into_iter().min_by_key(|(index, _)| *index) {
-        return Err(NodeError::Interrupted(interrupt));
+    if !interrupts.is_empty() {
+        interrupts.sort_by_key(|(index, _)| *index);
+        return Ok(ExecuteOutcome {
+            results: Vec::new(),
+            interrupts: interrupts
+                .into_iter()
+                .map(|(_, interrupt)| interrupt)
+                .collect(),
+        });
     }
 
-    ordered
+    let results = ordered
         .into_iter()
         .map(|output| output.ok_or_else(|| NodeError::failed("missing tool result")))
-        .collect()
+        .collect::<NodeResult<Vec<_>>>()?;
+    Ok(ExecuteOutcome {
+        results,
+        interrupts: Vec::new(),
+    })
 }
 
 async fn run_one_call(
     registry: &ToolRegistry,
     ctx: &NodeContext,
     call: &ToolCall,
+    tool_call_index: u32,
     tool_timeout: Option<Duration>,
+    journal: Option<&dyn ToolJournal>,
 ) -> NodeResult<ToolOutput> {
+    if let Some(journal) = journal {
+        match journal
+            .lookup(ctx, call, tool_call_index)
+            .await
+            .map_err(|error| NodeError::failed(error.to_string()))?
+        {
+            ToolJournalLookup::Replay(output) => return Ok(output),
+            ToolJournalLookup::Unknown { execution_id } => {
+                return Ok(ToolOutput {
+                    content: json!({
+                        "error": format!("unknown outcome for execution `{execution_id}`"),
+                        "error_code": "UNKNOWN_OUTCOME",
+                    }),
+                    artifacts: Vec::new(),
+                    state_updates: BTreeMap::new(),
+                    is_error: true,
+                });
+            }
+            ToolJournalLookup::Proceed => {
+                journal
+                    .mark_started(ctx, call, tool_call_index)
+                    .await
+                    .map_err(|error| NodeError::failed(error.to_string()))?;
+            }
+        }
+    }
     ctx.writer().send_tool(ToolStreamEvent::ToolStarted {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
@@ -465,6 +540,12 @@ async fn run_one_call(
             tool_call_id: call.id.clone(),
             message: format!("unknown tool `{}`", call.name),
         });
+        if let Some(journal) = journal {
+            journal
+                .mark_finished(ctx, call, tool_call_index, &output)
+                .await
+                .map_err(|error| NodeError::failed(error.to_string()))?;
+        }
         return Ok(output);
     };
 
@@ -473,6 +554,7 @@ async fn run_one_call(
         node: ctx.node(),
         node_ctx: ctx,
         remaining_timeout: tool_timeout,
+        tool_call_index,
     };
 
     let call_fut = tool.call_node(call.arguments.clone(), &tool_ctx);
@@ -485,6 +567,21 @@ async fn run_one_call(
                     tool_call_id: call.id.clone(),
                     message: message.clone(),
                 });
+                if let Some(journal) = journal {
+                    journal
+                        .mark_unknown(ctx, call, tool_call_index)
+                        .await
+                        .map_err(|error| NodeError::failed(error.to_string()))?;
+                    return Ok(ToolOutput {
+                        content: json!({
+                            "error": message,
+                            "error_code": "UNKNOWN_OUTCOME",
+                        }),
+                        artifacts: Vec::new(),
+                        state_updates: BTreeMap::new(),
+                        is_error: true,
+                    });
+                }
                 return Ok(ToolOutput::error(message));
             }
         }
@@ -494,6 +591,12 @@ async fn run_one_call(
 
     match result {
         Ok(output) => {
+            if let Some(journal) = journal {
+                journal
+                    .mark_finished(ctx, call, tool_call_index, &output)
+                    .await
+                    .map_err(|error| NodeError::failed(error.to_string()))?;
+            }
             if output.is_error {
                 let message = output
                     .content
@@ -520,7 +623,14 @@ async fn run_one_call(
                 tool_call_id: call.id.clone(),
                 message: message.clone(),
             });
-            Ok(ToolOutput::error(message))
+            let output = ToolOutput::error(message);
+            if let Some(journal) = journal {
+                journal
+                    .mark_finished(ctx, call, tool_call_index, &output)
+                    .await
+                    .map_err(|error| NodeError::failed(error.to_string()))?;
+            }
+            Ok(output)
         }
     }
 }
@@ -531,6 +641,7 @@ impl std::fmt::Debug for ToolNode {
             .field("tools", &self.registry.names().collect::<Vec<_>>())
             .field("concurrency", &self.concurrency)
             .field("tool_timeout", &self.tool_timeout)
+            .field("journal", &self.journal.is_some())
             .finish()
     }
 }

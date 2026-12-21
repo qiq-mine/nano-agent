@@ -38,6 +38,7 @@ async fn write_todos_updates_state_channel() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let output = tool
                     .call_with_context(
@@ -86,6 +87,7 @@ async fn filesystem_offloads_large_tool_output() {
                         node: ctx.node(),
                         node_ctx: &ctx,
                         remaining_timeout: None,
+                        tool_call_index: 0,
                     };
                     let call = ToolCall::new("call-large", "echo", json!({}));
                     let mut output = ToolOutput::ok(json!(large));
@@ -177,6 +179,7 @@ async fn filesystem_keeps_original_output_if_offload_write_fails() {
                     node: ctx.node(),
                     node_ctx: &ctx,
                     remaining_timeout: None,
+                    tool_call_index: 0,
                 };
                 let call = ToolCall::new("c1", "echo", json!({}));
                 let original = json!("abcdefghijklmnopqrstuvwxyz");

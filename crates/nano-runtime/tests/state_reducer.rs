@@ -79,6 +79,9 @@ fn harness_state_schema_roundtrip() {
             created_at_ms: 9,
         }],
         extra: BTreeMap::from([("flag".into(), json!(true))]),
+        submission_id: String::new(),
+        attempt_id: String::new(),
+        definition_hash: String::new(),
     };
 
     let encoded = serde_json::to_value(&state).expect("serialize");
@@ -92,5 +95,8 @@ fn harness_state_schema_roundtrip() {
     assert_eq!(restored.usage, state.usage);
     assert_eq!(restored.compactions, state.compactions);
     assert_eq!(restored.extra, state.extra);
-    assert_eq!(HarnessState::schema().channel_names().count(), 6);
+    assert_eq!(HarnessState::schema().channel_names().count(), 9);
+    assert_eq!(restored.submission_id, state.submission_id);
+    assert_eq!(restored.attempt_id, state.attempt_id);
+    assert_eq!(restored.definition_hash, state.definition_hash);
 }
