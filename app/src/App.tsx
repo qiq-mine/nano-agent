@@ -3,13 +3,10 @@ import { Footer } from './components/Footer';
 import { TopNav } from './components/TopNav';
 import { EvalA2uiDemoPage } from './pages/EvalA2uiDemoPage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
+import { readHashRoute } from './routes';
 
 function readRoute(): string {
-  const hash = window.location.hash.replace(/^#/, '');
-  if (!hash) {
-    return '/';
-  }
-  return hash;
+  return readHashRoute(window.location.hash);
 }
 
 export function App() {
