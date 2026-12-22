@@ -10,21 +10,6 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
-    <script>
-      /* 主题在首帧前应用，避免明暗切换闪烁（偏好存 localStorage）。 */
-      (function () {
-        try {
-          var pref = localStorage.getItem('nano-agent-theme') || 'system';
-          var dark =
-            pref === 'dark' ||
-            (pref === 'system' &&
-              window.matchMedia('(prefers-color-scheme: dark)').matches);
-          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-        } catch (e) {
-          /* localStorage 不可用时保持默认浅色 */
-        }
-      })();
-    </script>
   </head>
   <body class="antialiased">
     <div id="root"></div>
