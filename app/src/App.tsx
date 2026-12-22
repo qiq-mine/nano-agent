@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react';
 import { Footer } from './components/Footer';
 import { TopNav } from './components/TopNav';
 import { EvalA2uiDemoPage } from './pages/EvalA2uiDemoPage';
-import { WorkbenchPage } from './pages/WorkbenchPage';
-import { readHashRoute } from './routes';
+import { readHashRoute, routeRedirectTarget } from './routes';
 
 function readRoute(): string {
   return readHashRoute(window.location.hash);
@@ -19,24 +18,20 @@ export function App() {
     return () => window.removeEventListener('hashchange', sync);
   }, []);
 
-  /* Eval + A2UI 验证台保留为独立路由（Issue #34，不破坏既有测试） */
-  if (route.startsWith('/eval-a2ui-demo')) {
-    return (
-      <div className="min-h-screen bg-[#faf9f5] text-[#141413]">
-        <TopNav
-          principal={principal}
-          onPrincipalChange={setPrincipal}
-          activePath={route}
-        />
-        <EvalA2uiDemoPage principal={principal} />
-        <Footer />
-      </div>
-    );
-  }
+  /* 遗留工作台路由（Issue #95，非需求）与未知 hash 一律归一到验证台；
+   * 用 location.replace 重定向，不在历史里留下中间路由。 */
+  const redirect = routeRedirectTarget(route);
+  useEffect(() => {
+    if (redirect) window.location.replace(`#${redirect}`);
+  }, [redirect]);
 
-  /* 登录后主界面：governed agent 工作台（Issue #95） */
+  /* Eval + A2UI 验证台是应用内唯一视图（Issue #34） */
   return (
-    <WorkbenchPage route={route} principal={principal} onPrincipalChange={setPrincipal} />
+    <div className="min-h-screen bg-[#faf9f5] text-[#141413]">
+      <TopNav principal={principal} onPrincipalChange={setPrincipal} activePath={route} />
+      <EvalA2uiDemoPage principal={principal} />
+      <Footer />
+    </div>
   );
 }
 

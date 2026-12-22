@@ -21,14 +21,6 @@ export function TopNav({ principal, onPrincipalChange, activePath }: TopNavProps
 
           <nav className="hidden items-center gap-1 md:flex" aria-label="主导航">
             <a
-              href="#/"
-              className={`rounded-lg px-3.5 py-2 text-[14px] font-medium ${
-                activePath === '/' ? 'bg-[#efe9de] text-[#141413]' : 'text-[#6c6a64]'
-              }`}
-            >
-              工作台
-            </a>
-            <a
               href="#/eval-a2ui-demo"
               className={`rounded-lg px-3.5 py-2 text-[14px] font-medium ${
                 activePath === '/eval-a2ui-demo'
