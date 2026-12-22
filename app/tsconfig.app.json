@@ -18,5 +18,5 @@
     "noFallthroughCasesInSwitch": true,
     "resolveJsonModule": true
   },
-  "include": ["src", "../fixtures/intake/*.json"]
+  "include": ["src"]
 }

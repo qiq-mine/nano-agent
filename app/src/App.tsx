@@ -1,37 +1,16 @@
-import { useEffect, useState } from 'react';
-import { Footer } from './components/Footer';
-import { TopNav } from './components/TopNav';
-import { EvalA2uiDemoPage } from './pages/EvalA2uiDemoPage';
-import { readHashRoute, routeRedirectTarget } from './routes';
-
-function readRoute(): string {
-  return readHashRoute(window.location.hash);
-}
-
+/**
+ * 前端骨架：仅保留构建与挂载入口。
+ *
+ * nano-agent 的产品面是 governed runtime 与稳定的 HTTP/SSE 接口
+ * （见 docs/服务HTTP接口.md 与 sdk/typescript）。前端形态由使用方
+ * 自行实现；本目录只提供最小可运行骨架，不含任何业务实现与风格设计。
+ */
 export function App() {
-  const [principal, setPrincipal] = useState('reviewer@nano-agent');
-  const [route, setRoute] = useState<string>(() => readRoute());
-
-  useEffect(() => {
-    const sync = () => setRoute(readRoute());
-    window.addEventListener('hashchange', sync);
-    return () => window.removeEventListener('hashchange', sync);
-  }, []);
-
-  /* 遗留工作台路由（Issue #95，非需求）与未知 hash 一律归一到验证台；
-   * 用 location.replace 重定向，不在历史里留下中间路由。 */
-  const redirect = routeRedirectTarget(route);
-  useEffect(() => {
-    if (redirect) window.location.replace(`#${redirect}`);
-  }, [redirect]);
-
-  /* Eval + A2UI 验证台是应用内唯一视图（Issue #34） */
   return (
-    <div className="min-h-screen bg-[#faf9f5] text-[#141413]">
-      <TopNav principal={principal} onPrincipalChange={setPrincipal} activePath={route} />
-      <EvalA2uiDemoPage principal={principal} />
-      <Footer />
-    </div>
+    <main>
+      <h1>nano-agent</h1>
+      <p>前端骨架。运行时接入入口：nano_agent::service::http 与 sdk/typescript。</p>
+    </main>
   );
 }
 
