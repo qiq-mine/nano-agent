@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nano_prebuilt::{ChatModel, Tool, ToolContext, ToolDescriptor, ToolOutput};
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
@@ -116,6 +117,7 @@ impl Tool for TaskTool {
         arguments: Value,
         ctx: &ToolContext<'_>,
     ) -> Result<ToolOutput> {
+        ctx.ensure_active()?;
         let value = self.run(arguments, Some(ctx)).await?;
         Ok(ToolOutput::ok(value))
     }
@@ -123,6 +125,12 @@ impl Tool for TaskTool {
 
 impl TaskTool {
     async fn run(&self, arguments: Value, ctx: Option<&ToolContext<'_>>) -> Result<Value> {
+        let cancel = ctx.map(|ctx| ctx.cancel_token().clone());
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(GraphError::NodeCancelled {
+                node: "task".into(),
+            });
+        }
         let kind = arguments
             .get("subagent_type")
             .and_then(Value::as_str)
@@ -152,9 +160,15 @@ impl TaskTool {
             &parent_session_id,
             ctx.map(|ctx| ctx.tool_call_id).unwrap_or_default(),
         );
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let _ = self.manager.cancel(&record.session_id).await;
+            return Err(GraphError::NodeCancelled {
+                node: "task".into(),
+            });
+        }
         let result = self
             .manager
-            .run_subagent_with_trace(&record.session_id, trace_parent)
+            .run_subagent_with_trace_cancel(&record.session_id, trace_parent, cancel)
             .await?;
         Ok(json!(result.response))
     }

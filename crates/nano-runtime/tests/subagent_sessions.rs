@@ -906,12 +906,12 @@ async fn cancel_blocks_new_calls_and_started_tools_are_not_replayed() {
         .expect("cancel");
     assert_eq!(cancelled.status, SubAgentSessionStatus::Cancelled);
     assert!(cancelled.cancelled_at_ms.is_some());
-    release.wait().await;
-    let error = handle
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
         .await
+        .expect("cancel must stop awaited child future promptly")
         .expect("join")
         .expect_err("run stops after cancel");
-    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(error.error_code(), ErrorCode::NodeCancelled, "{error}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let follow = session
         .follow_up_subagent(&child.session_id, "later")

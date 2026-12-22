@@ -1082,6 +1082,21 @@ impl Session {
             .await
     }
 
+    /// Runs a child session owned by this session with a caller cancellation token.
+    ///
+    /// Cancelling the token cancels the child graph/model/tool work, marks the
+    /// child `cancelled`, and rejects later messages/runs.
+    pub async fn run_subagent_with_cancel(
+        &self,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<SubAgentRunResult> {
+        self.owned_subagent(session_id).await?;
+        self.subagent_manager_required()?
+            .run_subagent_with_cancel(session_id, cancel)
+            .await
+    }
+
     /// Cancels a child session owned by this session.
     pub async fn cancel_subagent(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
         self.owned_subagent(session_id).await?;

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use nano_engine::NodeResult;
 use nano_prebuilt::{ChatModel, Message, ModelOutput, ToolCall, ToolRegistry};
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result, RunnableConfig, constants::INTERRUPT};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,6 +26,7 @@ use crate::state::{HarnessState, MessageRecord, UsageTotals};
 use crate::trace::{TraceEvent, TraceEventKind, TraceStatus};
 
 static SUBAGENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static SUBAGENT_RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_AUTO_GRANT_TTL_MS: u64 = 60 * 60 * 1000;
 
 fn new_subagent_id(prefix: &str) -> String {
@@ -334,6 +336,14 @@ pub struct SubAgentManager {
     audit_identity: Arc<OnceLock<AuditIdentity>>,
     pending_task_events: Mutex<HashMap<(String, String), String>>,
     run_trace_parents: Mutex<HashMap<String, String>>,
+    active_runs: Mutex<HashMap<String, Vec<ActiveChildRun>>>,
+    cancel_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone)]
+struct ActiveChildRun {
+    run_id: u64,
+    token: CancellationToken,
 }
 
 impl SubAgentManager {
@@ -364,6 +374,8 @@ impl SubAgentManager {
             audit_identity: Arc::new(OnceLock::new()),
             pending_task_events: Mutex::new(HashMap::new()),
             run_trace_parents: Mutex::new(HashMap::new()),
+            active_runs: Mutex::new(HashMap::new()),
+            cancel_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -581,16 +593,38 @@ impl SubAgentManager {
 
     /// Runs one child session until the model produces a final answer.
     pub async fn run_subagent(self: &Arc<Self>, session_id: &str) -> Result<SubAgentRunResult> {
-        self.run_subagent_with_trace(session_id, None).await
+        self.run_subagent_with_trace_cancel(session_id, None, None)
+            .await
     }
 
-    pub(crate) async fn run_subagent_with_trace(
+    /// Runs one child session with a caller-owned cancellation token.
+    ///
+    /// Cancelling the token cancels the child graph/model/tool work, marks the
+    /// child session `cancelled`, and rejects later messages/runs. If the
+    /// token is already cancelled no child model or tool call starts.
+    pub async fn run_subagent_with_cancel(
+        self: &Arc<Self>,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<SubAgentRunResult> {
+        self.run_subagent_with_trace_cancel(session_id, None, Some(cancel))
+            .await
+    }
+
+    pub(crate) async fn run_subagent_with_trace_cancel(
         self: &Arc<Self>,
         session_id: &str,
         trace_parent: Option<String>,
+        cancel: Option<CancellationToken>,
     ) -> Result<SubAgentRunResult> {
         let record = self.require_record(session_id).await?;
         ensure_record_active(&record)?;
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let _ = self.cancel(session_id).await;
+            return Err(GraphError::NodeCancelled {
+                node: "subagent".into(),
+            });
+        }
         let spec = self.spec(&record.subagent_type).cloned().ok_or_else(|| {
             GraphError::InvalidGraph(format!("unknown subagent_type `{}`", record.subagent_type))
         })?;
@@ -620,8 +654,20 @@ impl SubAgentManager {
                 unknown.len()
             )));
         }
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let _ = self.cancel(session_id).await;
+            return Err(GraphError::NodeCancelled {
+                node: "subagent".into(),
+            });
+        }
         let mut inbox = self.execution_store.list_subagent_inbox(session_id).await?;
         for message in &mut inbox {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                let _ = self.cancel(session_id).await;
+                return Err(GraphError::NodeCancelled {
+                    node: "subagent".into(),
+                });
+            }
             if message.status == SubAgentInboxStatus::Queued {
                 self.execution_store
                     .update_subagent_inbox_status(
@@ -633,6 +679,14 @@ impl SubAgentManager {
                 message.status = SubAgentInboxStatus::Delivered;
                 message.delivered_at_ms = Some(now_ms);
             }
+        }
+        let current = self.require_record(session_id).await?;
+        ensure_record_active(&current)?;
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let _ = self.cancel(session_id).await;
+            return Err(GraphError::NodeCancelled {
+                node: "subagent".into(),
+            });
         }
         let history: Vec<Message> = inbox
             .iter()
@@ -650,14 +704,6 @@ impl SubAgentManager {
             )));
         }
         let child_agent = self.compile_child_agent(&spec, trace_parent.clone())?;
-        if trace_parent.is_some()
-            && let Ok(mut parents) = self.run_trace_parents.lock()
-        {
-            parents.insert(
-                session_id.to_owned(),
-                trace_parent.clone().unwrap_or_default(),
-            );
-        }
         let last_seq = inbox.last().map(|message| message.seq).unwrap_or(0);
         let run_id = format!(
             "run-{}",
@@ -684,87 +730,214 @@ impl SubAgentManager {
         let config = RunnableConfig::new()
             .with_thread_id(session_id.to_owned())
             .with_recursion_limit(spec.max_steps.unwrap_or(8));
-        let result = child_agent.graph().invoke(input, &config).await;
-        if let Ok(mut parents) = self.run_trace_parents.lock() {
-            parents.remove(session_id);
+        let run_token = CancellationToken::new();
+        let mut guard =
+            ActiveChildRunGuard::new(self, session_id, run_token.clone(), trace_parent.as_deref());
+        let current = self.require_record(session_id).await?;
+        if current.status == SubAgentSessionStatus::Cancelled
+            || cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            let _ = self.cancel(session_id).await;
+            guard.release();
+            return Err(GraphError::NodeCancelled {
+                node: "subagent".into(),
+            });
         }
-        let now_after = self.clock.now_ms();
-        match result {
-            Ok(value) => {
-                let mut value = value;
-                if let Some(object) = value.as_object_mut() {
-                    object.remove(INTERRUPT);
-                }
-                let state: HarnessState = serde_json::from_value(value)?;
-                let response = state
-                    .messages
-                    .iter()
-                    .rev()
-                    .find_map(|record| record.message.text().map(ToOwned::to_owned))
-                    .unwrap_or_default();
-                for message in &inbox {
-                    if message.status == SubAgentInboxStatus::Delivered {
-                        self.execution_store
-                            .update_subagent_inbox_status(
-                                &message.message_id,
-                                SubAgentInboxStatus::Consumed,
-                                now_after,
-                            )
-                            .await?;
+        let result = {
+            let graph_future = child_agent
+                .graph()
+                .invoke_with_cancel(input, &config, &run_token);
+            tokio::pin!(graph_future);
+            match cancel.as_ref() {
+                Some(parent_cancel) => {
+                    tokio::select! {
+                        biased;
+                        () = parent_cancel.cancelled() => {
+                            run_token.cancel();
+                            Err(GraphError::NodeCancelled {
+                                node: "subagent".into(),
+                            })
+                        }
+                        result = &mut graph_future => result,
                     }
                 }
-                let assistant = self
-                    .append_inbox_message(session_id, "assistant", &response, now_after)
-                    .await?;
+                None => graph_future.await,
+            }
+        };
+        let now_after = self.clock.now_ms();
+        let outcome = match result {
+            Ok(value) => match self
+                .finish_child_success(session_id, &inbox, value, now_after, &run_token)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    let error = self
+                        .fail_child_run(session_id, now_after, error, &run_token)
+                        .await;
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                let error = self
+                    .fail_child_run(session_id, now_after, error, &run_token)
+                    .await;
+                Err(error)
+            }
+        };
+        guard.release();
+        outcome
+    }
+
+    async fn finish_child_success(
+        &self,
+        session_id: &str,
+        inbox: &[SubAgentInboxMessage],
+        value: serde_json::Value,
+        now_after: u64,
+        run_token: &CancellationToken,
+    ) -> Result<SubAgentRunResult> {
+        let _cancel_guard = self.cancel_lock.lock().await;
+        let cancelled = |session_id: &str| GraphError::NodeCancelled {
+            node: format!("subagent `{session_id}`"),
+        };
+        if run_token.is_cancelled() {
+            return Err(cancelled(session_id));
+        }
+        let current = self.require_record(session_id).await?;
+        if current.status == SubAgentSessionStatus::Cancelled {
+            return Err(cancelled(session_id));
+        }
+        let mut value = value;
+        if let Some(object) = value.as_object_mut() {
+            object.remove(INTERRUPT);
+        }
+        let state: HarnessState = serde_json::from_value(value)?;
+        if run_token.is_cancelled() {
+            return Err(cancelled(session_id));
+        }
+        let response = state
+            .messages
+            .iter()
+            .rev()
+            .find_map(|record| record.message.text().map(ToOwned::to_owned))
+            .unwrap_or_default();
+        for message in inbox {
+            if message.status == SubAgentInboxStatus::Delivered {
                 self.execution_store
                     .update_subagent_inbox_status(
-                        &assistant.message_id,
+                        &message.message_id,
                         SubAgentInboxStatus::Consumed,
                         now_after,
                     )
                     .await?;
-                let updated = self
-                    .execution_store
-                    .finish_subagent_run(session_id, now_after)
-                    .await?;
-                Ok(SubAgentRunResult {
-                    session_id: session_id.to_owned(),
-                    response,
-                    usage: updated.usage.clone(),
-                    status: updated.status,
-                    record: updated,
-                })
             }
-            Err(error) => {
-                let _ = self
-                    .execution_store
-                    .finish_subagent_run(session_id, now_after)
-                    .await;
-                Err(error)
+        }
+        let assistant = self
+            .append_inbox_message(session_id, "assistant", &response, now_after)
+            .await?;
+        self.execution_store
+            .update_subagent_inbox_status(
+                &assistant.message_id,
+                SubAgentInboxStatus::Consumed,
+                now_after,
+            )
+            .await?;
+        let updated = self
+            .execution_store
+            .finish_subagent_run(session_id, now_after)
+            .await?;
+        Ok(SubAgentRunResult {
+            session_id: session_id.to_owned(),
+            response,
+            usage: updated.usage.clone(),
+            status: updated.status,
+            record: updated,
+        })
+    }
+
+    async fn fail_child_run(
+        &self,
+        session_id: &str,
+        now_after: u64,
+        error: GraphError,
+        run_token: &CancellationToken,
+    ) -> GraphError {
+        let cancelled =
+            matches!(error, GraphError::NodeCancelled { .. }) || run_token.is_cancelled();
+        if cancelled {
+            let _ = self.cancel(session_id).await;
+        }
+        let _ = self
+            .execution_store
+            .finish_subagent_run(session_id, now_after)
+            .await;
+        if cancelled {
+            GraphError::NodeCancelled {
+                node: "subagent".into(),
             }
+        } else {
+            error
         }
     }
 
-    /// Cancels a child session; later messages and model/tool calls are rejected.
+    fn release_active_run(&self, session_id: &str, run_id: u64, clear_trace_parent: bool) {
+        let mut no_active_runs = true;
+        if let Ok(mut runs) = self.active_runs.lock()
+            && let Some(active) = runs.get_mut(session_id)
+        {
+            active.retain(|run| run.run_id != run_id);
+            if active.is_empty() {
+                runs.remove(session_id);
+            } else {
+                no_active_runs = false;
+            }
+        }
+        if clear_trace_parent
+            && no_active_runs
+            && let Ok(mut parents) = self.run_trace_parents.lock()
+        {
+            parents.remove(session_id);
+        }
+    }
+
+    /// Cancels a child session; in-flight child graph/model/tool work is
+    /// cancelled and later messages and model/tool calls are rejected.
     pub async fn cancel(&self, session_id: &str) -> Result<SubAgentSessionRecord> {
+        let _guard = self.cancel_lock.lock().await;
         let now_ms = self.clock.now_ms();
+        let previous = self.require_record(session_id).await?;
+        let active_tokens: Vec<CancellationToken> = self
+            .active_runs
+            .lock()
+            .ok()
+            .and_then(|runs| {
+                runs.get(session_id)
+                    .map(|list| list.iter().map(|run| run.token.clone()).collect())
+            })
+            .unwrap_or_default();
+        for token in active_tokens {
+            token.cancel();
+        }
         let record = self
             .execution_store
             .cancel_subagent_session(session_id, now_ms)
             .await?;
-        let mut event = self.audit_event(
-            AuditEventKind::SubAgentCancelled,
-            &record.parent_session_id,
-            now_ms,
-            "cancel",
-            "subagent",
-        );
-        event.result_summary = Some(json!({
-            "subagent_session_id": session_id,
-            "parent_session_id": record.parent_session_id,
-            "subagent_type": record.subagent_type,
-        }));
-        self.execution_store.append_audit(event).await?;
+        if previous.status != SubAgentSessionStatus::Cancelled {
+            let mut event = self.audit_event(
+                AuditEventKind::SubAgentCancelled,
+                &record.parent_session_id,
+                now_ms,
+                "cancel",
+                "subagent",
+            );
+            event.result_summary = Some(json!({
+                "subagent_session_id": session_id,
+                "parent_session_id": record.parent_session_id,
+                "subagent_type": record.subagent_type,
+            }));
+            self.execution_store.append_audit(event).await?;
+        }
         Ok(record)
     }
 
@@ -1047,6 +1220,79 @@ impl SubAgentManager {
     }
 }
 
+struct ActiveChildRunGuard {
+    manager: Arc<SubAgentManager>,
+    session_id: String,
+    run_id: u64,
+    token: CancellationToken,
+    clear_trace_parent: bool,
+    released: bool,
+}
+
+impl ActiveChildRunGuard {
+    fn new(
+        manager: &Arc<SubAgentManager>,
+        session_id: &str,
+        token: CancellationToken,
+        trace_parent: Option<&str>,
+    ) -> Self {
+        let run_id = SUBAGENT_RUN_COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if let Ok(mut runs) = manager.active_runs.lock() {
+            runs.entry(session_id.to_owned())
+                .or_default()
+                .push(ActiveChildRun {
+                    run_id,
+                    token: token.clone(),
+                });
+        }
+        if let Some(parent) = trace_parent
+            && let Ok(mut parents) = manager.run_trace_parents.lock()
+        {
+            parents.insert(session_id.to_owned(), parent.to_owned());
+        }
+        Self {
+            manager: Arc::clone(manager),
+            session_id: session_id.to_owned(),
+            run_id,
+            token,
+            clear_trace_parent: trace_parent.is_some(),
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.manager
+            .release_active_run(&self.session_id, self.run_id, self.clear_trace_parent);
+    }
+}
+
+impl Drop for ActiveChildRunGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.token.cancel();
+        let manager = Arc::clone(&self.manager);
+        let session_id = self.session_id.clone();
+        let run_id = self.run_id;
+        let clear_trace_parent = self.clear_trace_parent;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = manager.cancel(&session_id).await;
+                manager.release_active_run(&session_id, run_id, clear_trace_parent);
+            });
+        } else {
+            manager.release_active_run(&session_id, run_id, clear_trace_parent);
+        }
+    }
+}
+
 struct SubAgentBudgetMiddleware {
     manager: Arc<SubAgentManager>,
 }
@@ -1322,4 +1568,96 @@ pub(crate) fn validate_subagent_creation_record(record: &SubAgentSessionRecord) 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::execution_store::MemoryExecutionStore;
+    use nano_prebuilt::FnModel;
+
+    #[tokio::test]
+    async fn active_child_run_guard_releases_registries_on_release_and_drop() {
+        let store = Arc::new(MemoryExecutionStore::new());
+        let manager = Arc::new(SubAgentManager::new(
+            Arc::new(FnModel::new(|_messages: &[Message]| {
+                Ok(Message::assistant("ok"))
+            })),
+            Vec::new(),
+            PolicyEngine::default(),
+            store,
+            Arc::new(ManualClock::new(1_000)),
+            Principal::default(),
+            Vec::new(),
+            AuditConfig::default(),
+            "test".into(),
+            "0.2.0".into(),
+        ));
+
+        let token = CancellationToken::new();
+        let mut guard = ActiveChildRunGuard::new(
+            &manager,
+            "child-release",
+            token.clone(),
+            Some("parent-event"),
+        );
+        assert!(
+            manager
+                .active_runs
+                .lock()
+                .expect("runs")
+                .contains_key("child-release")
+        );
+        assert_eq!(
+            manager
+                .run_trace_parents
+                .lock()
+                .expect("parents")
+                .get("child-release")
+                .map(String::as_str),
+            Some("parent-event")
+        );
+        guard.release();
+        assert!(
+            !manager
+                .active_runs
+                .lock()
+                .expect("runs")
+                .contains_key("child-release")
+        );
+        assert!(
+            !manager
+                .run_trace_parents
+                .lock()
+                .expect("parents")
+                .contains_key("child-release")
+        );
+
+        let drop_token = CancellationToken::new();
+        let guard = ActiveChildRunGuard::new(
+            &manager,
+            "child-drop",
+            drop_token.clone(),
+            Some("parent-event-drop"),
+        );
+        drop(guard);
+        assert!(drop_token.is_cancelled());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let released = {
+                let runs = manager.active_runs.lock().expect("runs");
+                let parents = manager.run_trace_parents.lock().expect("parents");
+                !runs.contains_key("child-drop") && !parents.contains_key("child-drop")
+            };
+            if released {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "drop guard must release registries after cancellation cleanup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }

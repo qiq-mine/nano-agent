@@ -215,7 +215,7 @@ match outcome {
 
 - 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
 - 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
-- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b），sandbox 取消见 §5（R05c）；子 Agent 取消仍由 R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b），sandbox 取消见 §5（R05c），子 Agent 取消见 §6（R05d）；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
 
 ### 3.5 普通 tool 与 HostExec 取消（R05a）
 
@@ -223,7 +223,7 @@ match outcome {
 - runtime `call_tools` 与 `ToolNode` 都有 commit guard：未 `started` 前取消把 journal 记为 `cancelled` 且不运行工具；已 `started` 后取消/lease 丢失把 journal 记为 `unknown`，不把结果写入 state/checkpoint，后续不会自动重放 `unknown`。已提交的 journal 结果不回滚。`ToolJournal::mark_cancelled` 是带默认 no-op 的兼容新增方法，`StoreToolJournal` 已实现。
 - `HostExecBackend::execute_with_cancel(req, &token)` 是取消感知入口；`LocalFsBackend` 已实现：取消前不 spawn，运行中取消或调用方 future 被 drop 会 kill 并 `wait` 回收子进程、清理 pipe，避免 zombie。`FilesystemMiddleware` 的 `execute`/文件写工具会把取消传到 boundary；自定义 HostExec backend 若自行 spawn 进程应覆盖 `execute_with_cancel` 做同样的 kill/reap。
 - 服务 worker 的 job token 与心跳共享：续租发现 stale lease 时先取消 token 再广播 `LeaseLost`，正在执行的 model/tool/HostExec 被取消并停止新的副作用；可用 `Session::start_send_with_identity_from_with_cancel`、`resume_with_cancel`、`respond_with_cancel` 传入自己的 token（已取消时不会启动工作）。旧 `send*`/`resume`/`respond` 签名保持。
-- 边界：MCP 取消与资源回收见 §5（R05b），sandbox 取消/超时清理与环境级销毁见 §5（R05c）；子 Agent 取消与资源回收仍由 R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
+- 边界：MCP 取消与资源回收见 §5（R05b），sandbox 取消/超时清理与环境级销毁见 §5（R05c），子 Agent 取消与父子状态见 §6（R05d）；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
 
 ## 4. Provider 与凭据
 
@@ -320,6 +320,7 @@ session.grant_subagent_creation(SubAgentCreationGrant::new(
 ```
 
 父模型通过 `task` 工具委派（参数 `subagent_type`/`prompt`）。只有 active creation grant 允许的类型才能创建；普通 grant 不继承，子会话工具目录受限。预算包含并发、总数、深度、模型调用、工具调用、可选 token 与墙钟；设置了 `max_tokens` 而 provider 未报告 usage 时 fail-closed 标记 `usage_unknown`。子会话与 inbox/grants 在 memory/SQLite/Postgres execution store 中持久化，`Session::subagent_inbox`、`list_subagents`、`subagent_trace` 可查询；`trace_tree()` 把子事件挂在父 `task` 下。子会话中 `started`/`unknown` 工具不自动重放，恢复走 reconcile。默认 `general-purpose` spec 在父会话无 grant 时自动签发受限 grant。
+- 取消（R05d）：通过 runtime 执行 `task` 时，父 run 的取消 token 经 `TaskTool::call_with_context` 传到 child graph/model/tool 与嵌套子 Agent；`Session::cancel_subagent`/`SubAgentManager::cancel`、父 run 取消或父 `task` future 被 drop 都会取消正在 await 的 child future，完成清理后才释放 active run/trace parent 调用链。已取消 child 状态保持 `cancelled`，拒绝 `follow_up_subagent` 和新的 `run_subagent*`；运行中取消不把 inbox 消息标为 `consumed`，也不追加 assistant 完成消息；已消耗 budget 不回滚。可直接调用 `Session::run_subagent_with_cancel`/`SubAgentManager::run_subagent_with_cancel` 传入调用方 token；预取消不会启动模型/工具，也不会把消息标为 `delivered`。父 `task` 与 child 已 started 工具按 R05a 记 journal `unknown`，父 turn 不写 `completed_turns`。旧 `run_subagent` 与无 context `TaskTool::call` 保持兼容。
 
 ## 7. Skills 治理
 
