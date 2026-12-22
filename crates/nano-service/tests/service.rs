@@ -1636,3 +1636,242 @@ async fn postgres_concurrent_claims_keep_same_session_single_flight() {
         .expect("complete second");
     drop_postgres_test_schema(&base_url, &schema).await;
 }
+
+fn blocking_turn_sessions(
+    clock: Arc<ManualClock>,
+    started: Arc<tokio::sync::Semaphore>,
+    release_rx: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    calls: Arc<AtomicUsize>,
+) -> (SessionManager, Arc<MemoryExecutionStore>) {
+    let store = Arc::new(MemoryExecutionStore::new());
+    let model = FnModel::new(move |_messages: &[Message]| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        started.add_permits(1);
+        release_rx
+            .lock()
+            .expect("release receiver lock")
+            .recv()
+            .expect("release signal");
+        Ok(Message::assistant("slow-done"))
+    });
+    let agent = create_deep_agent(Arc::new(model))
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
+        .clock(clock)
+        .compile()
+        .expect("compile");
+    (SessionManager::new(agent, None), store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_heartbeat_renews_default_ttl_lease_across_slow_model() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (sessions, _) = blocking_turn_sessions(
+        clock.clone(),
+        Arc::clone(&started),
+        Arc::new(std::sync::Mutex::new(release_rx)),
+        Arc::clone(&calls),
+    );
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    api.assign_session_owner("heartbeat-session", alice())
+        .await
+        .expect("owner");
+    let job = api
+        .submit_turn(&alice(), "heartbeat-session", "slow")
+        .await
+        .expect("job");
+    let worker = ServiceWorker::new(
+        "heartbeat-worker",
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+        sessions,
+    )
+    .with_heartbeat_interval_ms(5);
+    assert_eq!(
+        worker.lease_ms(),
+        nano_service::DEFAULT_WORKER_LEASE_MS,
+        "test must exercise the default lease TTL"
+    );
+    let mut lost_rx = worker.subscribe_lease_lost();
+    let worker_task = tokio::spawn(async move { worker.process_next_job().await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.acquire())
+        .await
+        .expect("model started")
+        .expect("started permit")
+        .forget();
+
+    let initial = service_store
+        .get_job(&job.job_id)
+        .await
+        .expect("get job")
+        .expect("job");
+    assert_eq!(
+        initial.lease_expires_at_ms,
+        Some(1_000 + nano_service::DEFAULT_WORKER_LEASE_MS)
+    );
+
+    // Jump past the default TTL. The wall-clock heartbeat must renew using
+    // the controllable clock before another worker can reclaim the job.
+    clock.advance(nano_service::DEFAULT_WORKER_LEASE_MS + 5_000);
+    let expected_expiry = clock.now_ms() + nano_service::DEFAULT_WORKER_LEASE_MS;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let current = service_store
+                .get_job(&job.job_id)
+                .await
+                .expect("get job")
+                .expect("job");
+            if current.lease_expires_at_ms == Some(expected_expiry) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("heartbeat renewed lease at advanced clock");
+
+    let duplicate = service_store
+        .claim_job(
+            "other-worker",
+            nano_service::DEFAULT_WORKER_LEASE_MS,
+            clock.now_ms(),
+        )
+        .await
+        .expect("claim attempt");
+    assert!(
+        duplicate.is_none(),
+        "heartbeat renewal must prevent duplicate claim across TTL"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        lost_rx.try_recv().is_err(),
+        "healthy renewal must not notify loss"
+    );
+
+    release_tx.send(()).expect("release model");
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(2), worker_task)
+        .await
+        .expect("worker join")
+        .expect("worker task")
+        .expect("process")
+        .expect("completed job");
+    assert_eq!(completed.job_id, job.job_id);
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        lost_rx.try_recv().is_err(),
+        "heartbeat must stop cleanly before completion"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_worker_receives_lease_lost_and_cannot_complete() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (sessions, _) = blocking_turn_sessions(
+        clock.clone(),
+        Arc::clone(&started),
+        Arc::new(std::sync::Mutex::new(release_rx)),
+        Arc::clone(&calls),
+    );
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    api.assign_session_owner("stale-session", alice())
+        .await
+        .expect("owner");
+    let job = api
+        .submit_turn(&alice(), "stale-session", "slow")
+        .await
+        .expect("job");
+    let worker = ServiceWorker::new(
+        "stale-worker",
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+        sessions,
+    )
+    .with_lease_ms(100)
+    .with_heartbeat_interval_ms(80);
+    let mut lost_rx = worker.subscribe_lease_lost();
+    let worker_task = tokio::spawn(async move { worker.process_next_job().await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.acquire())
+        .await
+        .expect("model started")
+        .expect("started permit")
+        .forget();
+
+    let thief = service_store
+        .claim_job("thief-worker", 100, 1_101)
+        .await
+        .expect("reclaim")
+        .expect("expired lease is reclaimable");
+    assert_eq!(thief.job_id, job.job_id);
+    assert_eq!(thief.fencing_token, 2);
+    clock.set(1_101);
+
+    let lost = tokio::time::timeout(std::time::Duration::from_secs(2), lost_rx.recv())
+        .await
+        .expect("lease-lost notification")
+        .expect("notification event");
+    assert_eq!(lost.job_id, job.job_id);
+    assert_eq!(lost.worker_id, "stale-worker");
+    assert_eq!(lost.fencing_token, 1);
+    assert!(lost.reason.contains("token 2"), "{}", lost.reason);
+
+    let stale_renew = service_store
+        .renew_job_lease(&job.job_id, 1, 100, 1_101)
+        .await
+        .expect_err("old fencing token cannot renew");
+    assert!(matches!(
+        stale_renew,
+        ServiceError::StaleLease {
+            presented: 1,
+            current: 2,
+            ..
+        }
+    ));
+
+    release_tx.send(()).expect("release model");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), worker_task)
+        .await
+        .expect("worker join")
+        .expect("worker task");
+    let error = result.expect_err("stale worker must not complete the job");
+    assert!(matches!(
+        error,
+        ServiceError::StaleLease {
+            presented: 1,
+            current: 2,
+            ..
+        }
+    ));
+    let stored = service_store
+        .get_job(&job.job_id)
+        .await
+        .expect("get job")
+        .expect("job");
+    assert_eq!(stored.status, JobStatus::Leased);
+    assert_eq!(stored.fencing_token, 2);
+    assert_eq!(stored.lease_owner.as_deref(), Some("thief-worker"));
+    assert!(stored.result.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let completed = service_store
+        .complete_job(&job.job_id, 2, json!({"ok": true}), 1_101)
+        .await
+        .expect("thief completes");
+    assert_eq!(completed.status, JobStatus::Completed);
+}

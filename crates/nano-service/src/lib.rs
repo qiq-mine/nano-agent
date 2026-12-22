@@ -26,7 +26,7 @@ pub use store::{
     IdempotencyClaim, IdempotencyRecord, MemoryServiceStore, PostgresServiceStore, ServiceStore,
     TurnJobOutcome,
 };
-pub use worker::{DEFAULT_WORKER_LEASE_MS, ServiceWorker};
+pub use worker::{DEFAULT_WORKER_LEASE_MS, LeaseLost, ServiceWorker};
 
 /// Alias for [`ServiceApi`].
 pub type ApiService = ServiceApi;
