@@ -1,9 +1,9 @@
 //! Minimal read-only evidence HTTP API over [`SessionManager`].
 //!
-//! This is the P0 query surface used by the Protocol Inspector before the
-//! full `nano-service` HTTP/SSE server lands. It exposes the runtime session
-//! evidence chain (audit, trace, eval) and can trigger the 20-case intake eval
-//! against a real session so every eval row is linked to runtime trace events.
+//! This is the P0 query surface ahead of the full `nano-service` HTTP/SSE
+//! server. It exposes the runtime session evidence chain (audit, trace, eval)
+//! and can trigger the 20-case intake eval against a real session so every
+//! eval row is linked to runtime trace events.
 
 use std::net::SocketAddr;
 

@@ -209,9 +209,9 @@ data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-..
   submission / execution / interaction / approval / call / tool / args_hash /
   nonce / effects / expires_at_ms / status / edit_rounds 等来源标识）。
 
-前端 Protocol Inspector 直接渲染 `a2ui` surface，并将 renderer action 映射为
+前端消费方按本节 API 直接渲染 `a2ui` surface，并将 renderer action 映射为
 `POST /respond` 的扁平请求；diff、风险、参数、grant range 与来源标识均来自 runtime
-下发的 pending 数据，不在浏览器端伪造。取消 pending 使用 `POST /cancel`。
+下发的 pending 数据，不在客户端伪造。取消 pending 使用 `POST /cancel`。
 
 #### `POST /sessions/:id/respond`
 
