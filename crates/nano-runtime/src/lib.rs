@@ -7,6 +7,7 @@ pub mod agent;
 pub mod approval;
 pub mod audit;
 pub mod backend;
+pub mod batch_checkpoint;
 pub mod builtin;
 pub mod canonical;
 pub mod clock;
@@ -53,6 +54,7 @@ pub use backend::{
     HostExecBackend, LocalFsBackend, ReadResult, SandboxBackend, StateBackend, StoreBackend,
     WriteResult, normalize_virtual_path,
 };
+pub use batch_checkpoint::ExecutionCheckpointSaver;
 pub use builtin::patch::patch_messages;
 pub use builtin::{
     Attendance, FilesystemMiddleware, GrantMatcher, PatchToolCallsMiddleware, PolicyContext,
@@ -64,7 +66,7 @@ pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use commit::{
     CommitOutcome, CommitResolution, ExecutionCommitter, FaultInjectingCommitter, FaultMode,
-    resolve_commit,
+    StoreCommitter, resolve_commit,
 };
 pub use definition::{
     AgentDefinition, AgentDefinitionInput, AgentDefinitionModel, DEFAULT_DEFINITION_ID,

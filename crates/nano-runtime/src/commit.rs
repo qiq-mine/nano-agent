@@ -12,6 +12,8 @@
 //! commit, and partially applied writes (journal-only / checkpoint-only).
 //! [`resolve_commit`] reads durable state back after an unknown outcome.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use nano_types::Result;
 
@@ -65,6 +67,37 @@ pub trait ExecutionCommitter: Send + Sync {
 impl<T: ExecutionStore + ?Sized> ExecutionCommitter for T {
     async fn commit(&self, batch: ExecutionBatch) -> CommitOutcome {
         match self.commit_batch(batch).await {
+            Ok(()) => CommitOutcome::Committed,
+            Err(error) => CommitOutcome::RolledBack {
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+/// Adapts a shared [`ExecutionStore`] handle as an [`ExecutionCommitter`] so
+/// decorators (for example [`FaultInjectingCommitter`]) can wrap it.
+#[derive(Clone)]
+pub struct StoreCommitter {
+    store: Arc<dyn ExecutionStore>,
+}
+
+impl StoreCommitter {
+    /// Creates a committer backed by `store`.
+    pub fn new(store: Arc<dyn ExecutionStore>) -> Self {
+        Self { store }
+    }
+
+    /// Returns the wrapped store.
+    pub fn store(&self) -> &Arc<dyn ExecutionStore> {
+        &self.store
+    }
+}
+
+#[async_trait]
+impl ExecutionCommitter for StoreCommitter {
+    async fn commit(&self, batch: ExecutionBatch) -> CommitOutcome {
+        match self.store.commit_batch(batch).await {
             Ok(()) => CommitOutcome::Committed,
             Err(error) => CommitOutcome::RolledBack {
                 reason: error.to_string(),

@@ -1287,6 +1287,37 @@ impl ExecutionStore for SqliteExecutionStore {
         tx.commit().map_err(db_error)?;
         Ok(())
     }
+
+    async fn get_checkpoint(
+        &self,
+        thread_id: &str,
+        checkpoint_ns: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointWrite>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                    type_tag, checkpoint, metadata_type_tag, metadata, created_at
+             FROM nano_agent_checkpoints
+             WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND checkpoint_id = ?3",
+            params![thread_id, checkpoint_ns, checkpoint_id],
+            |row| {
+                Ok(CheckpointWrite {
+                    thread_id: row.get(0)?,
+                    checkpoint_ns: row.get(1)?,
+                    checkpoint_id: row.get(2)?,
+                    parent_checkpoint_id: row.get(3)?,
+                    type_tag: row.get(4)?,
+                    checkpoint: row.get(5)?,
+                    metadata_type_tag: row.get(6)?,
+                    metadata: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_error)
+    }
 }
 
 fn load_execution(conn: &Connection, execution_id: &str) -> Result<Option<ToolExecution>> {
