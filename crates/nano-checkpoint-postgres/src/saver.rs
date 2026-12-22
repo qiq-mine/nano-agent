@@ -86,6 +86,21 @@ struct ScopedStored {
 pub struct PostgresSaver<S = JsonSerializer> {
     serializer: S,
     pool: Pool,
+    identity: String,
+}
+
+fn postgres_identity(config: &tokio_postgres::Config) -> String {
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
+        #[cfg(unix)]
+        Some(tokio_postgres::config::Host::Unix(path)) => path.to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let user = config.get_user().unwrap_or("");
+    let dbname = config.get_dbname().unwrap_or("");
+    let options = config.get_options().unwrap_or("");
+    format!("postgres://{user}@{host}:{port}/{dbname}?options={options}")
 }
 
 impl PostgresSaver<JsonSerializer> {
@@ -99,6 +114,7 @@ impl<S> PostgresSaver<S> {
     /// Connects with a custom serializer and applies pending migrations.
     pub async fn connect_with_serializer(url: &str, serializer: S) -> Result<Self> {
         let config: tokio_postgres::Config = url.parse().map_err(pg_error)?;
+        let identity = postgres_identity(&config);
         let manager = Manager::new(config, tokio_postgres::NoTls);
         let pool = Pool::builder(manager)
             .max_size(16)
@@ -107,7 +123,11 @@ impl<S> PostgresSaver<S> {
                 GraphError::Internal(format!("postgres checkpoint pool error: {error}"))
             })?;
         migrate(&pool).await?;
-        Ok(Self { serializer, pool })
+        Ok(Self {
+            serializer,
+            pool,
+            identity,
+        })
     }
 
     /// Returns a shared reference to the serializer.
@@ -522,5 +542,9 @@ impl<S: Serializer> CheckpointSaver for PostgresSaver<S> {
         }
         tx.commit().await.map_err(pg_error)?;
         Ok(())
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 }

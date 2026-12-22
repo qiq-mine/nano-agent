@@ -1,6 +1,7 @@
 //! SQLite execution store for grants, pending approvals, journal, and audit.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -188,19 +189,41 @@ CREATE TABLE IF NOT EXISTS nano_agent_skills (
 );
 "#;
 
+static MEMORY_SQLITE_EXECUTION_STORE_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn sqlite_identity(path: &Path) -> String {
+    if path == Path::new(":memory:") {
+        let id = MEMORY_SQLITE_EXECUTION_STORE_IDS.fetch_add(1, Ordering::Relaxed);
+        return format!("sqlite:memory:{}:{id}", std::process::id());
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    format!("sqlite:{}", resolved.display())
+}
+
 /// SQLite-backed [`ExecutionStore`] that can share a checkpoint database file.
 pub struct SqliteExecutionStore {
     conn: Mutex<Connection>,
+    identity: String,
 }
 
 impl SqliteExecutionStore {
     /// Opens (or creates) a database file and applies the grant schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let conn = Connection::open(path).map_err(db_error)?;
         configure(&conn, true)?;
         conn.execute_batch(SCHEMA).map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            identity: sqlite_identity(path),
         })
     }
 
@@ -209,9 +232,16 @@ impl SqliteExecutionStore {
         let conn = Connection::open_in_memory().map_err(db_error)?;
         configure(&conn, false)?;
         conn.execute_batch(SCHEMA).map_err(db_error)?;
+        let id = MEMORY_SQLITE_EXECUTION_STORE_IDS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             conn: Mutex::new(conn),
+            identity: format!("sqlite:memory:{}:{id}", std::process::id()),
         })
+    }
+
+    /// Returns the stable identity of the underlying SQLite database file.
+    pub fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -1317,6 +1347,10 @@ impl ExecutionStore for SqliteExecutionStore {
         )
         .optional()
         .map_err(db_error)
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 }
 

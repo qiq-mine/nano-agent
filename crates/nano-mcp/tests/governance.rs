@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{MockHttpServer, mock_stdio_transport};
-use nano_checkpoint::MemorySaver;
 use nano_mcp::{
     MapCredentialResolver, McpClient, McpCredentialRef, McpHttpConfig, McpServerConfig,
     McpTransport,
@@ -170,8 +169,7 @@ async fn mcp_middleware_tools_flow_through_policy_journal_audit_and_trace() {
     let agent = create_deep_agent(Arc::new(model))
         .middleware(middleware)
         .policy(policy)
-        .execution_store(Arc::clone(&store) as Arc<_>)
-        .checkpointer(Arc::new(MemorySaver::new()))
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     let session = SessionManager::new(agent, None).create("mcp-session");
@@ -279,8 +277,7 @@ async fn http_mcp_middleware_flows_through_policy_journal_audit_and_trace() {
     let agent = create_deep_agent(Arc::new(model))
         .middleware(middleware)
         .policy(policy)
-        .execution_store(Arc::clone(&store) as Arc<_>)
-        .checkpointer(Arc::new(MemorySaver::new()))
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     let session = SessionManager::new(agent, None).create("mcp-http-session");

@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nano_types::{GraphError, Result};
+use nano_checkpoint::{
+    Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointTuple, ListOpts, PendingWrite,
+    Serializer,
+};
+use nano_types::{GraphError, Result, RunnableConfig};
 
 use crate::approval::{
     PendingApproval, PendingInteraction, PendingQuestion, PendingStatus, QuestionResponse,
@@ -415,6 +419,13 @@ pub trait ExecutionStore: Send + Sync {
             "execution store does not support checkpoint readback".into(),
         ))
     }
+
+    /// Returns a stable identity for the physical storage backing this store,
+    /// when known. Builders compare this with the checkpoint reader identity
+    /// to reject mismatched atomic backends.
+    fn backend_identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// In-memory execution store used when no persistent store is configured.
@@ -422,6 +433,10 @@ pub trait ExecutionStore: Send + Sync {
 pub struct MemoryExecutionStore {
     inner: Arc<Mutex<MemoryState>>,
 }
+
+type CheckpointRowKey = (String, String, String);
+type PendingWriteRowKey = (String, usize);
+type CheckpointPendingWrites = BTreeMap<PendingWriteRowKey, PendingWrite>;
 
 #[derive(Clone, Default)]
 struct MemoryState {
@@ -434,7 +449,8 @@ struct MemoryState {
     traces: BTreeMap<String, Vec<TraceEvent>>,
     eval_results: Vec<EvalCaseResult>,
     hmac_key: Option<Vec<u8>>,
-    checkpoints: BTreeMap<(String, String, String), crate::execution_batch::CheckpointWrite>,
+    checkpoints: BTreeMap<CheckpointRowKey, crate::execution_batch::CheckpointWrite>,
+    checkpoint_writes: BTreeMap<CheckpointRowKey, CheckpointPendingWrites>,
     subagent_sessions: BTreeMap<String, SubAgentSessionRecord>,
     subagent_inbox: BTreeMap<String, Vec<SubAgentInboxMessage>>,
     subagent_grants: BTreeMap<String, SubAgentCreationGrant>,
@@ -445,6 +461,268 @@ impl MemoryExecutionStore {
     /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a checkpoint reader backed by this store's checkpoint rows.
+    ///
+    /// Pass this reader to [`crate::DeepAgentBuilder::atomic_backend`] together
+    /// with the store so graph checkpoints and journal/audit writes share the
+    /// same in-memory atomic backend.
+    pub fn checkpoint_reader(self: &Arc<Self>) -> Arc<dyn CheckpointSaver> {
+        Arc::new(MemoryCheckpointReader {
+            store: Arc::clone(self),
+        })
+    }
+
+    fn identity(&self) -> String {
+        format!("memory:execution:{:p}", Arc::as_ptr(&self.inner))
+    }
+}
+
+/// Read side of an in-memory atomic backend.
+///
+/// Writes with side effects must go through [`crate::ExecutionCheckpointSaver`]
+/// so they commit through the execution store's batch transaction; this reader
+/// serves `get_tuple`, `list`, and graph `put_writes` requests from the shared
+/// in-memory state.
+struct MemoryCheckpointReader {
+    store: Arc<MemoryExecutionStore>,
+}
+
+impl MemoryCheckpointReader {
+    fn materialize(
+        &self,
+        base: &RunnableConfig,
+        state: &MemoryState,
+        write: &crate::execution_batch::CheckpointWrite,
+    ) -> Result<CheckpointTuple> {
+        let serializer = nano_checkpoint::JsonSerializer::new();
+        let mut checkpoint: Checkpoint =
+            serializer.loads_typed(&(write.type_tag.clone(), write.checkpoint.clone()))?;
+        let metadata: CheckpointMetadata =
+            serializer.loads_typed(&(write.metadata_type_tag.clone(), write.metadata.clone()))?;
+        checkpoint.id = write.checkpoint_id.clone();
+
+        let pending_writes = state
+            .checkpoint_writes
+            .get(&(
+                write.thread_id.clone(),
+                write.checkpoint_ns.clone(),
+                write.checkpoint_id.clone(),
+            ))
+            .map(|by_order| {
+                by_order
+                    .iter()
+                    .map(|((task_id, _), write)| PendingWrite {
+                        task_id: task_id.clone(),
+                        channel: write.channel.clone(),
+                        value: write.value.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let parent_config = write.parent_checkpoint_id.as_ref().map(|parent_id| {
+            let mut config = RunnableConfig::new().with_thread_id(write.thread_id.clone());
+            if !write.checkpoint_ns.is_empty() {
+                config = config.with_checkpoint_ns(write.checkpoint_ns.clone());
+            }
+            config.with_checkpoint_id(parent_id.clone())
+        });
+        let mut config = base.clone();
+        config.thread_id = Some(write.thread_id.clone());
+        config.checkpoint_ns = if write.checkpoint_ns.is_empty() {
+            None
+        } else {
+            Some(write.checkpoint_ns.clone())
+        };
+        config.checkpoint_id = Some(write.checkpoint_id.clone());
+        Ok(CheckpointTuple {
+            config,
+            checkpoint,
+            metadata,
+            parent_config,
+            pending_writes,
+        })
+    }
+}
+
+fn metadata_matches(
+    metadata: &CheckpointMetadata,
+    filter: &BTreeMap<String, serde_json::Value>,
+) -> Result<bool> {
+    if filter.is_empty() {
+        return Ok(true);
+    }
+    let value = serde_json::to_value(metadata)?;
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    Ok(filter
+        .iter()
+        .all(|(key, expected)| object.get(key) == Some(expected)))
+}
+
+#[async_trait]
+impl CheckpointSaver for MemoryCheckpointReader {
+    async fn get_tuple(&self, config: &RunnableConfig) -> Result<Option<CheckpointTuple>> {
+        let Some(thread_id) = config
+            .thread_id
+            .as_deref()
+            .filter(|thread_id| !thread_id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let checkpoint_ns = config.checkpoint_ns();
+        let state = self.store.lock()?;
+        let checkpoint_id = match config
+            .checkpoint_id
+            .as_deref()
+            .filter(|checkpoint_id| !checkpoint_id.is_empty())
+        {
+            Some(checkpoint_id) => checkpoint_id.to_owned(),
+            None => match state
+                .checkpoints
+                .iter()
+                .rfind(|((thread, ns, _), _)| thread == thread_id && ns == checkpoint_ns)
+            {
+                Some(((_, _, checkpoint_id), _)) => checkpoint_id.clone(),
+                None => return Ok(None),
+            },
+        };
+        let Some(write) = state.checkpoints.get(&(
+            thread_id.to_owned(),
+            checkpoint_ns.to_owned(),
+            checkpoint_id,
+        )) else {
+            return Ok(None);
+        };
+        self.materialize(config, &state, write).map(Some)
+    }
+
+    async fn list(&self, config: &RunnableConfig, opts: ListOpts) -> Result<Vec<CheckpointTuple>> {
+        let limit = opts.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let thread_filter = config.thread_id.as_deref();
+        let ns_filter = match thread_filter {
+            Some(_) => Some(config.checkpoint_ns()),
+            None => config.checkpoint_ns.as_deref(),
+        };
+        let id_filter = config.checkpoint_id.as_deref();
+        let before_id = opts
+            .before
+            .as_ref()
+            .and_then(|before| before.checkpoint_id.as_deref());
+        let state = self.store.lock()?;
+        let mut keys: Vec<&CheckpointRowKey> = state
+            .checkpoints
+            .keys()
+            .filter(|(thread_id, checkpoint_ns, checkpoint_id)| {
+                if let Some(thread) = thread_filter
+                    && thread_id != thread
+                {
+                    return false;
+                }
+                if let Some(namespace) = ns_filter
+                    && checkpoint_ns != namespace
+                {
+                    return false;
+                }
+                if let Some(id) = id_filter
+                    && checkpoint_id != id
+                {
+                    return false;
+                }
+                if let Some(before) = before_id
+                    && checkpoint_id.as_str() >= before
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        keys.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| right.2.cmp(&left.2))
+        });
+        let mut results = Vec::new();
+        for key in keys {
+            let Some(write) = state.checkpoints.get(key) else {
+                continue;
+            };
+            let serializer = nano_checkpoint::JsonSerializer::new();
+            let metadata: CheckpointMetadata = serializer
+                .loads_typed(&(write.metadata_type_tag.clone(), write.metadata.clone()))?;
+            if !metadata_matches(&metadata, &opts.filter)? {
+                continue;
+            }
+            results.push(self.materialize(config, &state, write)?);
+            if results.len() >= limit {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    async fn put(
+        &self,
+        _config: &RunnableConfig,
+        _checkpoint: Checkpoint,
+        _metadata: CheckpointMetadata,
+        _new_versions: nano_checkpoint::ChannelVersions,
+    ) -> Result<RunnableConfig> {
+        Err(GraphError::Internal(
+            "memory checkpoint reader is read-only; write through ExecutionCheckpointSaver".into(),
+        ))
+    }
+
+    async fn put_writes(
+        &self,
+        config: &RunnableConfig,
+        writes: &[PendingWrite],
+        task_id: &str,
+    ) -> Result<()> {
+        let Some(thread_id) = config
+            .thread_id
+            .as_deref()
+            .filter(|thread_id| !thread_id.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(GraphError::InvalidUpdate(
+                "thread_id is required to store pending writes".into(),
+            ));
+        };
+        let Some(checkpoint_id) = config
+            .checkpoint_id
+            .as_deref()
+            .filter(|checkpoint_id| !checkpoint_id.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(GraphError::InvalidUpdate(
+                "checkpoint_id is required to store pending writes".into(),
+            ));
+        };
+        let key = (thread_id, config.checkpoint_ns().to_owned(), checkpoint_id);
+        let mut state = self.store.lock()?;
+        let by_order = state.checkpoint_writes.entry(key).or_default();
+        for (idx, write) in writes.iter().enumerate() {
+            by_order
+                .entry((task_id.to_owned(), idx))
+                .or_insert_with(|| PendingWrite {
+                    task_id: task_id.to_owned(),
+                    channel: write.channel.clone(),
+                    value: write.value.clone(),
+                });
+        }
+        Ok(())
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.store.identity())
     }
 }
 
@@ -1112,6 +1390,10 @@ impl ExecutionStore for MemoryExecutionStore {
                 checkpoint_id.to_owned(),
             ))
             .cloned())
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity())
     }
 }
 

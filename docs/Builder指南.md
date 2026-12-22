@@ -70,7 +70,6 @@ Provider 的 provider/model/pin 会进入 `AgentDefinition` 与定义哈希。An
 ```rust
 use std::sync::Arc;
 
-use nano_agent::checkpoint::MemorySaver;
 use nano_agent::runtime::{
     ExecutionStore, MemoryExecutionStore, PolicyEngine, Principal, PrincipalKind,
     SessionManager, create_deep_agent,
@@ -81,13 +80,13 @@ let principal = Principal {
     kind: PrincipalKind::User,
     display_name: Some("Alice".into()),
 };
-let store: Arc<dyn ExecutionStore> = Arc::new(MemoryExecutionStore::new());
+let store_impl = Arc::new(MemoryExecutionStore::new());
+let store: Arc<dyn ExecutionStore> = Arc::clone(&store_impl) as Arc<dyn ExecutionStore>;
 let agent = create_deep_agent(model)
     .principal(principal)
     .workspace_roots(vec!["/workspace".into()])
     .policy(PolicyEngine::new())
-    .checkpointer(Arc::new(MemorySaver::new()))
-    .execution_store(Arc::clone(&store))
+    .atomic_backend(Arc::clone(&store), store_impl.checkpoint_reader())
     .with_defaults()
     .compile()?;
 
@@ -97,7 +96,7 @@ let state = session.send("hello").await?;
 println!("{:?}", state.messages.last());
 ```
 
-生产环境将 `MemoryExecutionStore`/`MemorySaver` 换成 SQLite 或 Postgres（见 [兼容性矩阵.md](兼容性矩阵.md) 的存储表）。session 首次开始后记录 `definition_id` + `definition_hash`；修改 instructions、model、tools、policy、middleware、runtime profile 或 specialist manifest 都会改变 hash，旧 session 会返回 `SESSION_EXECUTION_MISMATCH`，必须先调用 `Session::migrate`（见 [故障排查.md](故障排查.md)）。
+生产环境将 `MemoryExecutionStore` 换成 `SqliteExecutionStore` 或 `PostgresExecutionStore`，并用 `.atomic_backend(store, reader)` 传入指向同一物理数据库的 checkpoint reader（SQLite 用同一路径的 `SqliteSaver`，Postgres 用同一数据库/schema 的 `PostgresSaver`；见 [兼容性矩阵.md](兼容性矩阵.md) 的存储表）。`.atomic_backend` 会构造 `ExecutionCheckpointSaver`，让 graph checkpoint 与 journal/pending/audit 走同一个 `commit_batch`。单独 `.checkpointer(Arc::new(MemorySaver::new()))` 或 reader 指向不同 SQLite 文件/Postgres schema 的配置会在 `compile()` 前失败，返回以 `ATOMIC_BACKEND_PAIRING` 开头的 `GraphError::InvalidGraph`；仅使用 `.execution_store(...)` 而不挂 checkpointer 的 journal-only 配置仍受支持。自定义 committer 故障测试可显式构造 `ExecutionCheckpointSaver::with_committer(...)`，但 reader/store 身份仍必须匹配。session 首次开始后记录 `definition_id` + `definition_hash`；修改 instructions、model、tools、policy、middleware、runtime profile 或 specialist manifest 都会改变 hash，旧 session 会返回 `SESSION_EXECUTION_MISMATCH`，必须先调用 `Session::migrate`（见 [故障排查.md](故障排查.md)）。
 
 ## 3. 治理配置：Policy、审批与审计
 
@@ -378,6 +377,7 @@ for await (const envelope of client.streamMessage("session-1", "stream me")) {
 - `RuntimeProfile` 只是声明，不是执行环境；只有 `EnvironmentManager` provision 成功且 `isolation: "sandbox"` 的环境才能作为 sandbox。memory provisioner 即使 ready 也标记 `isolation: "none"`，不能冒充隔离。
 - Postgres execution store 与 checkpoint 可在同库，service 表为 `nano_agent_jobs` / `nano_agent_session_owners` / `nano_agent_environments`；`NANO_AGENT_TEST_POSTGRES_URL` 设置时 CI 会运行 Postgres 用例。
 - Postgres execution store 连接时会事务化运行 schema migration（`nano_agent_execution_migrations` + advisory lock）；旧的无版本 `nano_agent_*` 库会补齐缺失表并保留数据，0.1.x `nano_harness_*` 表在无同名新表时自动重命名升级。与 execution store 配对的 `PostgresSaver` 必须连接同一数据库/schema；升级 0.1.x 旧库时先连接 `PostgresExecutionStore` 再连接 `PostgresSaver`，发现新旧表并存会 fail-closed 并要求人工处理。
+- `compile()` 会校验 atomic backend 配对：execution store 与 checkpoint reader 必须报告相同身份（内存 store 共享同一实例；SQLite 为规范化文件路径；Postgres 为 user/host/port/dbname/options，包含 schema `search_path`），且 checkpointer 必须通过该 execution store 提交。身份未知、plain saver 或身份不一致都返回稳定的 `ATOMIC_BACKEND_PAIRING` 错误，且不会执行模型或工具。
 - Docker/Podman 隔离在独立 crate `nano-sandbox-docker`，默认无 secret、网络 none/allowlist；不要把它和 HostExec 混写。
 
 ## 9. 完整示例：`full_app`

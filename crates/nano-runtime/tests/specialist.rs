@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{ChatModel, FnTool, Message, ToolRegistry};
 use nano_runtime::{
     AgentDefinitionModel, DefinitionMigration, EvalSuiteRef, PolicyEngine, PolicyRule,
@@ -358,14 +357,12 @@ fn instantiation_validates_tool_subset_and_model_pin() {
 
 #[tokio::test]
 async fn specialist_definition_binds_manifest_hash_and_requires_migration() {
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(nano_runtime::MemoryExecutionStore::new());
     let model = Arc::new(PinnedModel::security_reviewer());
     let manifest = security_reviewer_manifest().expect("manifest");
     let builder = create_deep_agent(Arc::clone(&model) as Arc<dyn ChatModel>)
         .tools(reviewer_registry())
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>);
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader());
     let specialist =
         Specialist::instantiate(builder, Arc::clone(&model) as Arc<dyn ChatModel>, manifest)
             .expect("instantiate");
@@ -420,8 +417,7 @@ async fn specialist_definition_binds_manifest_hash_and_requires_migration() {
     let changed_manifest = security_reviewer_manifest_changed();
     let changed_builder = create_deep_agent(Arc::clone(&model) as Arc<dyn ChatModel>)
         .tools(reviewer_registry())
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>);
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader());
     let changed = Specialist::instantiate(
         changed_builder,
         Arc::clone(&model) as Arc<dyn ChatModel>,

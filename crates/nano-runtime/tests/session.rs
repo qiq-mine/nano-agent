@@ -1,9 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, Message};
-use nano_runtime::{SessionManager, create_deep_agent};
+use nano_runtime::{MemoryExecutionStore, SessionManager, create_deep_agent};
 use nano_store::MemoryStore;
 
 #[tokio::test]
@@ -21,10 +20,11 @@ async fn session_send_history_and_fork_branch() {
             Ok(Message::assistant(format!("turn{n}:{last}")))
         }
     });
-    let saver = Arc::new(MemorySaver::new());
+    let execution_store = Arc::new(MemoryExecutionStore::new());
+    let execution_reader = execution_store.checkpoint_reader();
     let store = Arc::new(MemoryStore::new());
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
+        .atomic_backend(execution_store, execution_reader)
         .store(Arc::clone(&store) as Arc<_>)
         .compile()
         .expect("compile");

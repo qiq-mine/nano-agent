@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
+use nano_checkpoint::CheckpointSaver;
+use nano_checkpoint_sqlite::SqliteSaver;
 use nano_prebuilt::{
     ChatModel, Effect, FnModel, FnTool, Message, Tool, ToolCall, ToolDescriptor, ToolRegistry,
 };
@@ -39,14 +40,14 @@ fn parent_model() -> Arc<dyn ChatModel> {
 fn compile_agent(
     model: Arc<dyn ChatModel>,
     store: Arc<dyn ExecutionStore>,
+    reader: Arc<dyn CheckpointSaver>,
     clock: Arc<dyn Clock>,
     policy: PolicyEngine,
     unattended: bool,
     specs: Vec<SubAgentSpec>,
 ) -> DeepAgent {
     let mut builder = create_deep_agent(model)
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(store)
+        .atomic_backend(store, reader)
         .clock(clock)
         .policy(policy);
     if unattended {
@@ -146,6 +147,7 @@ async fn persistent_sessions_and_inbox_survive_sqlite_restart() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        Arc::new(SqliteSaver::open(&path).expect("checkpoint reader")),
         Arc::new(ManualClock::new(1_000)),
         PolicyEngine::new(),
         false,
@@ -191,6 +193,7 @@ async fn persistent_sessions_and_inbox_survive_sqlite_restart() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&reopened) as Arc<dyn ExecutionStore>,
+        Arc::new(SqliteSaver::open(&path).expect("checkpoint reader")),
         Arc::new(ManualClock::new(2_000)),
         PolicyEngine::new(),
         false,
@@ -276,6 +279,7 @@ async fn creation_grant_is_required_and_grant_caps_are_enforced() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock.clone(),
         PolicyEngine::new(),
         false,
@@ -390,8 +394,10 @@ async fn restricted_catalog_and_parent_grant_isolation_apply_to_children() {
     }));
     let agent = create_deep_agent(parent_model())
         .tools(ToolRegistry::new().with_tool(parent_tool))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<dyn ExecutionStore>)
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
         .clock(clock.clone())
         .policy(allow_tool("parent_only"))
         .with_defaults()
@@ -483,6 +489,7 @@ async fn restricted_catalog_and_parent_grant_isolation_apply_to_children() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         policy,
         true,
@@ -552,6 +559,7 @@ async fn budgets_cover_concurrency_total_and_plan_ceilings() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         PolicyEngine::new(),
         false,
@@ -639,6 +647,7 @@ async fn model_call_budget_is_audited_and_traced() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         PolicyEngine::new(),
         false,
@@ -712,6 +721,7 @@ async fn usage_unknown_and_wall_time_budgets_fail_closed() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock.clone(),
         PolicyEngine::new(),
         false,
@@ -770,6 +780,7 @@ async fn usage_unknown_and_wall_time_budgets_fail_closed() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&wall_store) as Arc<dyn ExecutionStore>,
+        wall_store.checkpoint_reader(),
         wall_clock.clone(),
         PolicyEngine::new(),
         false,
@@ -859,6 +870,7 @@ async fn cancel_blocks_new_calls_and_started_tools_are_not_replayed() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         PolicyEngine::new(),
         false,
@@ -967,6 +979,7 @@ async fn started_child_tool_blocks_replay_until_reconciled() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         PolicyEngine::new(),
         false,
@@ -1055,6 +1068,7 @@ async fn tool_call_budget_is_audited_and_traced() {
     let agent = compile_agent(
         parent_model(),
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         PolicyEngine::new(),
         false,
@@ -1142,6 +1156,7 @@ async fn parent_child_trace_includes_child_model_and_tool_events() {
     let agent = compile_agent(
         parent_model,
         Arc::clone(&store) as Arc<dyn ExecutionStore>,
+        store.checkpoint_reader(),
         clock,
         policy,
         false,

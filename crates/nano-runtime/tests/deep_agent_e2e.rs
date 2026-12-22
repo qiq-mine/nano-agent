@@ -1,11 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, Message, ToolCall};
 use nano_runtime::{
-    Backend, CompositeBackend, HarnessState, LocalFsBackend, PolicyEngine, PolicyRule,
-    PolicyRuleDecision, StateBackend, create_deep_agent,
+    Backend, CompositeBackend, HarnessState, LocalFsBackend, MemoryExecutionStore, PolicyEngine,
+    PolicyRule, PolicyRuleDecision, StateBackend, create_deep_agent,
 };
 use nano_store::MemoryStore;
 use nano_types::{Command, Resume, RunnableConfig};
@@ -74,7 +73,8 @@ async fn deep_agent_end_to_end_workflow() {
         }
     });
 
-    let saver = Arc::new(MemorySaver::new());
+    let execution_store = Arc::new(MemoryExecutionStore::new());
+    let execution_reader = execution_store.checkpoint_reader();
     let store = Arc::new(MemoryStore::new());
     let agent = create_deep_agent(Arc::new(model))
         .backend(Arc::new(composite))
@@ -119,7 +119,7 @@ async fn deep_agent_end_to_end_workflow() {
                     },
                 }),
         )
-        .checkpointer(saver)
+        .atomic_backend(execution_store, execution_reader)
         .store(store)
         .with_defaults()
         .compile()

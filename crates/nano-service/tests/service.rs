@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, FnTool, Message, ToolCall, ToolRegistry};
 use nano_runtime::{
     ApprovalAction, ApprovalResponse, Clock, Environment, EnvironmentProvisioner, EnvironmentState,
@@ -172,8 +171,10 @@ fn turn_sessions(clock: Arc<ManualClock>) -> (SessionManager, Arc<MemoryExecutio
     let store = Arc::new(MemoryExecutionStore::new());
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("pong")));
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<dyn ExecutionStore>)
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
         .clock(clock)
         .compile()
         .expect("compile");
@@ -301,8 +302,10 @@ async fn worker_executes_approval_cancel_and_reconcile_jobs() {
     let agent = create_deep_agent(Arc::new(model))
         .tools(ToolRegistry::new().with_tool(tool))
         .policy(policy)
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&runtime_store) as Arc<dyn ExecutionStore>)
+        .atomic_backend(
+            Arc::clone(&runtime_store) as Arc<dyn ExecutionStore>,
+            runtime_store.checkpoint_reader(),
+        )
         .clock(clock.clone())
         .compile()
         .expect("compile");

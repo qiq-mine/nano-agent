@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{
     ChatModel, FnModel, Message, ModelContext, ModelOutput, ModelUsage, ProviderDiagnostics,
     ProviderUsageState, ToolCall, ToolRegistry,
@@ -133,8 +132,7 @@ fn worker_spec() -> SubAgentSpec {
 async fn session_trace_records_model_tool_and_subagent_with_tree_and_filters() {
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(TraceModel::new()))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .policy(allow_task())
         .with_defaults()
         .subagent(worker_spec())

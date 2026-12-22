@@ -35,4 +35,22 @@ pub trait CheckpointSaver: Send + Sync {
         writes: &[PendingWrite],
         task_id: &str,
     ) -> Result<()>;
+
+    /// Returns a stable identity for the physical checkpoint storage when the
+    /// saver can provide one. Builders compare it with
+    /// [`Self::atomic_store_identity`] and the execution store identity to
+    /// reject mismatched deployments.
+    fn backend_identity(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns the identity of the execution store that commits this saver's
+    /// checkpoint rows when the saver is an atomic execution-store saver.
+    ///
+    /// Plain checkpoint savers return `None`; builders reject them because
+    /// checkpoint writes would not share a transaction with journal and audit
+    /// writes.
+    fn atomic_store_identity(&self) -> Option<String> {
+        None
+    }
 }

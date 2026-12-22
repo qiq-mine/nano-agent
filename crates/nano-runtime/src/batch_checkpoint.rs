@@ -56,6 +56,16 @@ impl ExecutionCheckpointSaver {
             serializer: JsonSerializer::new(),
         }
     }
+
+    /// Returns the identity reported by the wrapped execution store.
+    pub fn store_identity(&self) -> Option<String> {
+        self.store.backend_identity()
+    }
+
+    /// Returns the identity reported by the wrapped checkpoint reader.
+    pub fn reader_identity(&self) -> Option<String> {
+        self.reader.backend_identity()
+    }
 }
 
 #[async_trait]
@@ -150,6 +160,14 @@ impl CheckpointSaver for ExecutionCheckpointSaver {
         task_id: &str,
     ) -> Result<()> {
         self.reader.put_writes(config, writes, task_id).await
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        self.reader.backend_identity()
+    }
+
+    fn atomic_store_identity(&self) -> Option<String> {
+        self.store.backend_identity()
     }
 }
 

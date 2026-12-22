@@ -77,7 +77,6 @@ async fn committed_readback_does_not_rerun_prior_tool_after_interrupt() {
             })
         }
     });
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(model))
         .tools(
@@ -94,8 +93,7 @@ async fn committed_readback_does_not_rerun_prior_tool_after_interrupt() {
                 }),
         )
         .policy(PolicyEngine::new())
-        .execution_store(Arc::clone(&store) as Arc<_>)
-        .checkpointer(saver)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     let config = RunnableConfig::new().with_thread_id("journal-replay");

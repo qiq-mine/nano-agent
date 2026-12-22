@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_agent::checkpoint::MemorySaver;
 use nano_agent::mcp::{
     MapCredentialResolver, McpClient, McpCredentialRef, McpHttpConfig, McpServerConfig,
     McpTransport,
@@ -94,7 +93,9 @@ async fn run_in_workspace(workspace: std::path::PathBuf) -> AppResult<()> {
     }
 
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_000));
-    let execution_store: Arc<dyn ExecutionStore> = Arc::new(MemoryExecutionStore::new());
+    let execution_store_impl = Arc::new(MemoryExecutionStore::new());
+    let execution_store: Arc<dyn ExecutionStore> = execution_store_impl.clone();
+    let execution_checkpoint_reader = execution_store_impl.checkpoint_reader();
     let alice = alice();
 
     // Governed skill installation: request, explicit approval, registry record.
@@ -254,8 +255,7 @@ async fn run_in_workspace(workspace: std::path::PathBuf) -> AppResult<()> {
         .principal(alice.clone())
         .workspace_roots(vec![workspace.to_string_lossy().into_owned()])
         .policy(policy)
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&execution_store))
+        .atomic_backend(Arc::clone(&execution_store), execution_checkpoint_reader)
         .clock(Arc::clone(&clock))
         .middleware(mcp_middleware)
         .middleware(skills_middleware)

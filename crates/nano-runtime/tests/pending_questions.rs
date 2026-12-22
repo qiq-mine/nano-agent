@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, Message};
 use nano_runtime::{
     AuditEventKind, Clock, ExecutionStore, ManualClock, MemoryExecutionStore, PendingInteraction,
@@ -30,8 +29,7 @@ fn setup() -> Setup {
     };
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("ok")));
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .principal(principal.clone())
         .compile()

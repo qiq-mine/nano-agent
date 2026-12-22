@@ -261,14 +261,31 @@ CREATE TABLE IF NOT EXISTS nano_agent_skills (
 
 const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1)];
 
+fn postgres_identity(config: &tokio_postgres::Config) -> String {
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
+        #[cfg(unix)]
+        Some(tokio_postgres::config::Host::Unix(path)) => path.to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let user = config.get_user().unwrap_or("");
+    let dbname = config.get_dbname().unwrap_or("");
+    let options = config.get_options().unwrap_or("");
+    format!("postgres://{user}@{host}:{port}/{dbname}?options={options}")
+}
+
 /// Postgres-backed [`ExecutionStore`] that can share a checkpoint database.
 pub struct PostgresExecutionStore {
     client: Mutex<Client>,
+    identity: String,
 }
 
 impl PostgresExecutionStore {
     /// Connects to `url` and applies pending schema migrations.
     pub async fn connect(url: &str) -> Result<Self> {
+        let config: tokio_postgres::Config = url.parse().map_err(pg_error)?;
+        let identity = postgres_identity(&config);
         let (mut client, connection) = tokio_postgres::connect(url, NoTls)
             .await
             .map_err(pg_error)?;
@@ -278,7 +295,13 @@ impl PostgresExecutionStore {
         migrate(&mut client).await?;
         Ok(Self {
             client: Mutex::new(client),
+            identity,
         })
+    }
+
+    /// Returns the stable identity of the underlying Postgres database/schema.
+    pub fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 
     /// Returns the applied execution-store schema version.
@@ -1403,6 +1426,10 @@ impl ExecutionStore for PostgresExecutionStore {
             })
         })
         .transpose()
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 }
 

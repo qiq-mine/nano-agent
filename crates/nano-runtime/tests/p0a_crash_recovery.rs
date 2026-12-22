@@ -249,12 +249,10 @@ async fn committed_write_is_replayed_from_journal_after_later_interrupt() {
             Message::assistant("done")
         })
     });
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(model))
         .backend(backend)
-        .execution_store(Arc::clone(&store) as Arc<_>)
-        .checkpointer(saver)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .with_defaults()
         .compile()
         .expect("compile");
@@ -316,12 +314,10 @@ async fn expired_approval_does_not_write_on_local_fs() {
     let backend = Arc::new(LocalFsBackend::new(&root).expect("backend"));
     let clock = Arc::new(ManualClock::new(1_000));
     let store = Arc::new(MemoryExecutionStore::new());
-    let saver = Arc::new(MemorySaver::new());
     let agent = create_deep_agent(Arc::new(write_model("/note.txt", "secret")))
         .backend(backend)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .clock(Arc::clone(&clock) as Arc<dyn Clock>)
-        .checkpointer(saver)
         .with_defaults()
         .compile()
         .expect("compile");
@@ -484,7 +480,7 @@ async fn grants_survive_sqlite_reopen_and_stay_bound() {
             .await
             .expect("put");
     }
-    let reopened = SqliteExecutionStore::open(&path).expect("reopen");
+    let reopened = Arc::new(SqliteExecutionStore::open(&path).expect("reopen"));
     let loaded = reopened
         .list_grants("grant-session")
         .await
@@ -536,10 +532,10 @@ async fn grants_survive_sqlite_reopen_and_stay_bound() {
 
     let root = temp_dir("grant-agent");
     let backend = Arc::new(LocalFsBackend::new(&root).expect("backend"));
+    let reopened_reader = Arc::new(SqliteSaver::open(&path).expect("checkpoint reader"));
     let agent = create_deep_agent(Arc::new(write_model("/notes.txt", "one")))
         .backend(backend)
-        .execution_store(Arc::new(reopened) as Arc<_>)
-        .checkpointer(Arc::new(MemorySaver::new()))
+        .atomic_backend(Arc::clone(&reopened) as Arc<_>, reopened_reader)
         .with_defaults()
         .compile()
         .expect("compile");
@@ -562,10 +558,21 @@ async fn grants_survive_sqlite_reopen_and_stay_bound() {
 
     let other_root = temp_dir("grant-other");
     let other_backend = Arc::new(LocalFsBackend::new(&other_root).expect("backend"));
-    let other_agent = create_deep_agent(Arc::new(write_model("/other.txt", "two")))
+    let other_store = Arc::new(SqliteExecutionStore::open(&path).expect("store"));
+    let other_reader = Arc::new(SqliteSaver::open(&path).expect("checkpoint reader"));
+    let other_model = FnModel::new(|_messages: &[Message]| {
+        Ok(Message::assistant_with_tool_calls(
+            "",
+            vec![ToolCall::new(
+                "t-other",
+                "write_file",
+                json!({ "path": "/other.txt", "content": "two" }),
+            )],
+        ))
+    });
+    let other_agent = create_deep_agent(Arc::new(other_model))
         .backend(other_backend)
-        .execution_store(Arc::new(SqliteExecutionStore::open(&path).expect("store")) as Arc<_>)
-        .checkpointer(Arc::new(MemorySaver::new()))
+        .atomic_backend(Arc::clone(&other_store) as Arc<_>, other_reader)
         .with_defaults()
         .compile()
         .expect("compile");
@@ -703,13 +710,12 @@ impl nano_runtime::GrantMatcher for AlwaysGrant {
 async fn sqlite_execution_store_shares_checkpoint_schema_and_rolls_back() {
     let path = sqlite_path("same-store");
     {
-        let store = SqliteExecutionStore::open(&path).expect("execution store first");
+        let store = Arc::new(SqliteExecutionStore::open(&path).expect("execution store first"));
         let saver = SqliteSaver::open(&path).expect("saver after execution store");
         let agent = create_deep_agent(Arc::new(FnModel::new(|_messages: &[Message]| {
             Ok(Message::assistant("done"))
         })))
-        .execution_store(Arc::new(store) as Arc<_>)
-        .checkpointer(Arc::new(saver))
+        .atomic_backend(Arc::clone(&store) as Arc<_>, Arc::new(saver))
         .compile()
         .expect("compile");
         agent
@@ -1346,6 +1352,102 @@ fn host_exec_crash_does_not_replay_write_and_unknown_can_reconcile() {
     );
     let (kind, payload) = finish(&mut child);
     assert_eq!(kind, "RECONCILED", "{payload}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn killed_process_does_not_replay_committed_tool_result_after_missing_checkpoint() {
+    let bin = example_bin();
+    let dir = temp_dir("committed-kill");
+    let db = dir.join("runtime.sqlite");
+    let workspace = dir.join("workspace");
+    let effects = dir.join("effects.log");
+    let crash_marker = dir.join("crash.marker");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let thread = unique("committed-kill-thread");
+    let db_s = db.to_str().unwrap();
+    let workspace_s = workspace.to_str().unwrap();
+    let effects_s = effects.to_str().unwrap();
+    let marker_s = crash_marker.to_str().unwrap();
+
+    // The child exits the HostExec tool (so the journal records `committed`),
+    // then parks before writing the next graph checkpoint. The parent kills
+    // it with SIGKILL in that window.
+    let mut child = spawn_crash(
+        &bin,
+        &[
+            "--db",
+            db_s,
+            "--workspace",
+            workspace_s,
+            "--effects",
+            effects_s,
+            "--thread",
+            &thread,
+            "--action",
+            "start",
+            "--delay-secs",
+            "0",
+            "--crash-marker",
+            marker_s,
+        ],
+    );
+    assert!(
+        wait_for_line(&crash_marker, "ready"),
+        "child did not reach the committed-before-checkpoint crash point"
+    );
+    kill9(&child);
+    let _ = child.wait();
+    assert_eq!(count_writes(&effects), 1);
+
+    let mut child = spawn_crash(
+        &bin,
+        &[
+            "--db",
+            db_s,
+            "--workspace",
+            workspace_s,
+            "--effects",
+            effects_s,
+            "--thread",
+            &thread,
+            "--action",
+            "continue",
+        ],
+    );
+    let (kind, payload) = finish(&mut child);
+    assert_eq!(kind, "DONE", "{payload}");
+    assert_eq!(
+        count_writes(&effects),
+        1,
+        "committed tool result must be read back from the journal, not replayed"
+    );
+
+    let mut child = spawn_crash(
+        &bin,
+        &[
+            "--db",
+            db_s,
+            "--workspace",
+            workspace_s,
+            "--effects",
+            effects_s,
+            "--thread",
+            &thread,
+            "--action",
+            "inspect",
+        ],
+    );
+    let (kind, payload) = finish(&mut child);
+    assert_eq!(kind, "INSPECT", "{payload}");
+    let inspect: Value = serde_json::from_str(&payload).expect("inspect json");
+    let executions = inspect["executions"].as_array().expect("executions");
+    assert_eq!(executions.len(), 1, "{inspect}");
+    assert_eq!(executions[0]["state"], "committed", "{inspect}");
+    assert!(
+        inspect["unknown"].as_array().expect("unknown").is_empty(),
+        "{inspect}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

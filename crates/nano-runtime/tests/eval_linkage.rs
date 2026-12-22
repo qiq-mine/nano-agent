@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_checkpoint::MemorySaver;
+use nano_checkpoint_sqlite::SqliteSaver;
 use nano_prebuilt::{FnModel, Message};
 use nano_runtime::{
     EvidenceApi, ExecutionStore, IntakeVerdict, MemoryExecutionStore, SessionManager,
@@ -15,8 +15,7 @@ fn manager_with_memory_store() -> (Arc<MemoryExecutionStore>, SessionManager) {
     let store = Arc::new(MemoryExecutionStore::new());
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("ok")));
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     (store, SessionManager::new(agent, None))
@@ -25,9 +24,9 @@ fn manager_with_memory_store() -> (Arc<MemoryExecutionStore>, SessionManager) {
 fn manager_with_sqlite_store(path: &std::path::Path) -> SessionManager {
     let store = Arc::new(SqliteExecutionStore::open(path).expect("open sqlite"));
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("ok")));
+    let reader = Arc::new(SqliteSaver::open(path).expect("open checkpoint sqlite"));
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(store as Arc<_>)
+        .atomic_backend(store as Arc<_>, reader)
         .compile()
         .expect("compile");
     SessionManager::new(agent, None)

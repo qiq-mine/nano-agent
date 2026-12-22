@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{FnModel, FnTool, Message, ToolCall, ToolRegistry};
 use nano_runtime::{
     Environment, EnvironmentProvisioner, ExecutionIdentity, ExecutionStore, IsolationBoundary,
@@ -142,8 +141,10 @@ async fn start_fixture(with_environments: bool) -> Fixture {
     let agent = create_deep_agent(Arc::new(model))
         .tools(ToolRegistry::new().with_tool(tool))
         .policy(policy)
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&execution_store) as Arc<dyn ExecutionStore>)
+        .atomic_backend(
+            Arc::clone(&execution_store) as Arc<dyn ExecutionStore>,
+            execution_store.checkpoint_reader(),
+        )
         .clock(clock.clone())
         .compile()
         .expect("compile");

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -35,9 +36,29 @@ struct ScopedStored {
 /// The saver keeps one connection guarded by a mutex. Schema creation and
 /// migrations run when the saver is opened; checkpoint headers, channel blobs,
 /// and pending writes are stored in separate tables.
+static MEMORY_SQLITE_SAVER_IDS: AtomicU64 = AtomicU64::new(0);
+
 pub struct SqliteSaver<S = JsonSerializer> {
     serializer: S,
     conn: Mutex<Connection>,
+    identity: String,
+}
+
+fn sqlite_identity(path: &Path) -> String {
+    if path == Path::new(":memory:") {
+        let id = MEMORY_SQLITE_SAVER_IDS.fetch_add(1, Ordering::Relaxed);
+        return format!("sqlite:memory:{}:{id}", std::process::id());
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    format!("sqlite:{}", resolved.display())
 }
 
 impl SqliteSaver<JsonSerializer> {
@@ -55,12 +76,14 @@ impl SqliteSaver<JsonSerializer> {
 impl<S> SqliteSaver<S> {
     /// Opens (or creates) a database file with a custom serializer.
     pub fn with_serializer(path: impl AsRef<Path>, serializer: S) -> Result<Self> {
+        let path = path.as_ref();
         let mut conn = Connection::open(path).map_err(db_error)?;
         configure(&conn, true)?;
         migrate(&mut conn)?;
         Ok(Self {
             serializer,
             conn: Mutex::new(conn),
+            identity: sqlite_identity(path),
         })
     }
 
@@ -69,9 +92,11 @@ impl<S> SqliteSaver<S> {
         let mut conn = Connection::open_in_memory().map_err(db_error)?;
         configure(&conn, false)?;
         migrate(&mut conn)?;
+        let id = MEMORY_SQLITE_SAVER_IDS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             serializer,
             conn: Mutex::new(conn),
+            identity: format!("sqlite:memory:{}:{id}", std::process::id()),
         })
     }
 
@@ -530,5 +555,9 @@ impl<S: Serializer> CheckpointSaver for SqliteSaver<S> {
         }
         tx.commit().map_err(db_error)?;
         Ok(())
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 }

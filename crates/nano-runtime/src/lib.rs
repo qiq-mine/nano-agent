@@ -40,7 +40,7 @@ pub mod state;
 pub mod subagent;
 pub mod trace;
 
-pub use agent::{DeepAgent, DeepAgentBuilder, create_deep_agent};
+pub use agent::{ATOMIC_BACKEND_PAIRING_ERROR, DeepAgent, DeepAgentBuilder, create_deep_agent};
 pub use approval::{
     ApprovalAction, ApprovalRequest, ApprovalResponse, DEFAULT_APPROVAL_TTL_MS,
     DEFAULT_QUESTION_TTL_MS, PendingApproval, PendingInteraction, PendingQuestion, PendingStatus,

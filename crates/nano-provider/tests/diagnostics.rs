@@ -3,7 +3,6 @@ mod common;
 use std::sync::Arc;
 
 use common::{MockResponse, MockServer};
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::ProviderUsageState;
 use nano_provider::{
     AnthropicChatModel, CredentialRef, GeminiChatModel, LocalChatModel, MemoryCredentialResolver,
@@ -61,8 +60,7 @@ async fn provider_retry_and_zero_usage_enter_runtime_trace() {
 
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .policy(PolicyEngine::new())
         .compile()
         .expect("compile");
@@ -110,8 +108,7 @@ async fn provider_missing_usage_stays_unknown_in_runtime_trace() {
     let model = AnthropicChatModel::new(config, resolver).expect("model");
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(Arc::new(MemorySaver::new()))
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .policy(PolicyEngine::new())
         .compile()
         .expect("compile");

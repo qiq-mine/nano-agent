@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{Effect, FnModel, FnTool, Message, ToolCall, ToolDescriptor, ToolRegistry};
 use nano_runtime::{
-    Attendance, Backend, LocalFsBackend, PolicyContext, PolicyEngine, PolicyOrigin, PolicyRule,
-    PolicyRuleDecision, canonicalize_arguments, create_deep_agent, path_hits_hard_floor,
+    Attendance, Backend, LocalFsBackend, MemoryExecutionStore, PolicyContext, PolicyEngine,
+    PolicyOrigin, PolicyRule, PolicyRuleDecision, canonicalize_arguments, create_deep_agent,
+    path_hits_hard_floor,
 };
 use nano_types::{ErrorCode, RunnableConfig};
 use serde_json::json;
@@ -187,10 +187,11 @@ async fn unconfigured_policy_does_not_allow_writes() {
             })
         }
     });
-    let saver = Arc::new(MemorySaver::new());
+    let execution_store = Arc::new(MemoryExecutionStore::new());
+    let execution_reader = execution_store.checkpoint_reader();
     let agent = create_deep_agent(Arc::new(model))
         .backend(backend)
-        .checkpointer(saver)
+        .atomic_backend(execution_store, execution_reader)
         .with_defaults()
         .compile()
         .expect("compile");

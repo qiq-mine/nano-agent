@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use nano_checkpoint::MemorySaver;
+use nano_checkpoint_sqlite::SqliteSaver;
 use nano_prebuilt::{Effect, FnModel, FnTool, Message, ToolDescriptor, ToolRegistry};
 use nano_runtime::{
     AgentDefinitionModel, AuditEventKind, DefinitionMigration, HarnessContext,
     MemoryExecutionStore, Middleware, PolicyEngine, PolicyRule, PolicyRuleDecision, RuntimeProfile,
-    SessionManager, create_deep_agent,
+    SessionManager, SqliteExecutionStore, create_deep_agent,
 };
 use nano_types::{ErrorCode, RunnableConfig};
 use serde_json::json;
@@ -127,11 +127,9 @@ fn definition_hash_covers_frozen_fields() {
 
 #[tokio::test]
 async fn matching_hash_restores_and_continues() {
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(idle_model()))
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     let session = SessionManager::new(agent.clone(), None).create("compat");
@@ -156,13 +154,11 @@ async fn opened_hash(store: &MemoryExecutionStore, session_id: &str) -> String {
 
 #[tokio::test]
 async fn changed_definition_returns_mismatch_and_does_not_run_tools() {
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let original = create_deep_agent(Arc::new(counting_model(Arc::clone(&calls))))
         .system_prompt("help")
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("original");
     SessionManager::new(original, None)
@@ -174,8 +170,7 @@ async fn changed_definition_returns_mismatch_and_does_not_run_tools() {
 
     let changed = create_deep_agent(Arc::new(counting_model(Arc::clone(&calls))))
         .system_prompt("changed")
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("changed");
     let session = SessionManager::new(changed, None).open("mismatch");
@@ -188,12 +183,10 @@ async fn changed_definition_returns_mismatch_and_does_not_run_tools() {
 
 #[tokio::test]
 async fn explicit_migration_rebinds_and_writes_audit() {
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let original = create_deep_agent(Arc::new(idle_model()))
         .system_prompt("help")
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("original");
     let old_hash = original.definition_hash().to_owned();
@@ -205,8 +198,7 @@ async fn explicit_migration_rebinds_and_writes_audit() {
 
     let changed = create_deep_agent(Arc::new(idle_model()))
         .system_prompt("changed")
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("changed");
     let session = SessionManager::new(changed.clone(), None).open("migrate");
@@ -232,11 +224,18 @@ async fn explicit_migration_rebinds_and_writes_audit() {
 
 #[tokio::test]
 async fn unhashed_legacy_session_is_incompatible_until_migrated() {
-    let saver = Arc::new(MemorySaver::new());
-    let store = Arc::new(MemoryExecutionStore::new());
+    let path = std::env::temp_dir().join(format!(
+        "nano-definition-legacy-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    let store = Arc::new(SqliteExecutionStore::open(&path).expect("open store"));
+    let reader = Arc::new(SqliteSaver::open(&path).expect("open reader"));
     let agent = create_deep_agent(Arc::new(idle_model()))
-        .checkpointer(Arc::clone(&saver) as Arc<_>)
-        .execution_store(Arc::clone(&store) as Arc<_>)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, Arc::clone(&reader) as Arc<_>)
         .compile()
         .expect("compile");
     let session = SessionManager::new(agent.clone(), None).create("legacy");
@@ -249,11 +248,18 @@ async fn unhashed_legacy_session_is_incompatible_until_migrated() {
         )
         .await
         .expect("clear hash");
+    // 0.1.x sessions had no execution-store binding; remove the 0.2 binding so
+    // restore must read the legacy unhashed checkpoint state instead.
+    let conn = rusqlite::Connection::open(&path).expect("open raw sqlite");
+    conn.execute(
+        "DELETE FROM nano_agent_session_bindings WHERE session_id = ?1",
+        ["legacy"],
+    )
+    .expect("delete legacy binding");
+    drop(conn);
 
-    let legacy_store = Arc::new(MemoryExecutionStore::new());
     let restored_agent = create_deep_agent(Arc::new(idle_model()))
-        .checkpointer(saver)
-        .execution_store(legacy_store)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, reader)
         .compile()
         .expect("restore agent");
     let restored = SessionManager::new(restored_agent, None).open("legacy");
@@ -271,6 +277,9 @@ async fn unhashed_legacy_session_is_incompatible_until_migrated() {
             .iter()
             .any(|event| event.kind == AuditEventKind::DefinitionMigrated)
     );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
 #[tokio::test]

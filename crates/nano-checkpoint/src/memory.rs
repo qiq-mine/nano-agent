@@ -1,6 +1,7 @@
 //! In-memory checkpoint saver backed by typed serialization.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -60,9 +61,12 @@ struct MemoryState {
 /// process memory. Operations are synchronous inside the async interface and
 /// protected by a mutex, so values are fully serialized before the store is
 /// mutated.
+static MEMORY_SAVER_IDS: AtomicU64 = AtomicU64::new(0);
+
 pub struct MemorySaver<S = JsonSerializer> {
     serializer: S,
     state: Mutex<MemoryState>,
+    identity: String,
 }
 
 impl MemorySaver<JsonSerializer> {
@@ -81,9 +85,11 @@ impl Default for MemorySaver<JsonSerializer> {
 impl<S> MemorySaver<S> {
     /// Creates an empty saver with a custom serializer.
     pub fn with_serializer(serializer: S) -> Self {
+        let id = MEMORY_SAVER_IDS.fetch_add(1, Ordering::Relaxed);
         Self {
             serializer,
             state: Mutex::new(MemoryState::default()),
+            identity: format!("memory:saver:{}:{id}", std::process::id()),
         }
     }
 
@@ -391,5 +397,9 @@ impl<S: Serializer> CheckpointSaver for MemorySaver<S> {
                 .or_insert(StoredWrite { channel, value });
         }
         Ok(())
+    }
+
+    fn backend_identity(&self) -> Option<String> {
+        Some(self.identity.clone())
     }
 }

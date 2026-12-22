@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_checkpoint::MemorySaver;
 use nano_prebuilt::{Effect, FnModel, FnTool, Message, ToolCall, ToolDescriptor, ToolRegistry};
 use nano_runtime::{
     Attendance, ContentSource, GrantMatcher, GuardrailMiddleware, HarnessState, LocalFsBackend,
@@ -237,10 +236,11 @@ async fn runtime_allow_rule_still_asks_when_write_args_come_from_tool_output() {
             })
         }
     });
-    let saver = Arc::new(MemorySaver::new());
+    let execution_store = Arc::new(MemoryExecutionStore::new());
+    let execution_reader = execution_store.checkpoint_reader();
     let agent = create_deep_agent(Arc::new(model))
         .backend(backend)
-        .checkpointer(saver)
+        .atomic_backend(execution_store, execution_reader)
         .with_defaults()
         .policy(PolicyEngine::new().with_rule(PolicyRule {
             tool: "write_file".into(),
@@ -270,11 +270,9 @@ async fn runtime_allow_rule_still_asks_when_write_args_come_from_tool_output() {
 #[tokio::test]
 async fn session_stream_emits_envelopes_with_seq_and_commit_flags() {
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("hello")));
-    let saver = Arc::new(MemorySaver::new());
     let store = Arc::new(MemoryExecutionStore::new());
     let agent = create_deep_agent(Arc::new(model))
-        .checkpointer(saver)
-        .execution_store(store)
+        .atomic_backend(Arc::clone(&store) as Arc<_>, store.checkpoint_reader())
         .compile()
         .expect("compile");
     let sessions = SessionManager::new(agent, None);

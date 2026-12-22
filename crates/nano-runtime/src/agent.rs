@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::audit::{AuditConfig, AuditEvent, AuditEventKind, AuditIdentity, audit_write_failed};
 use crate::backend::{Backend, HostExecBackend, SandboxBackend, StateBackend};
+use crate::batch_checkpoint::ExecutionCheckpointSaver;
 use crate::builtin::{
     Attendance, FilesystemMiddleware, PatchToolCallsMiddleware, PolicyContext, PolicyEngine,
     PolicyMiddleware, Principal, SubAgentMiddleware, SubAgentSpec, SummarizationConfig,
@@ -291,8 +292,32 @@ impl DeepAgentBuilder {
     }
 
     /// Attaches a checkpointer.
+    ///
+    /// A checkpointer is accepted only when it commits through the configured
+    /// execution store and its reader addresses the same physical backend.
+    /// Prefer [`Self::atomic_backend`], which constructs that pair and fails at
+    /// compile time with `ATOMIC_BACKEND_PAIRING` when the identities differ.
     pub fn checkpointer(mut self, saver: Arc<dyn CheckpointSaver>) -> Self {
         self.checkpointer = Some(saver);
+        self
+    }
+
+    /// Attaches `store` and a checkpoint `reader` as one atomic backend.
+    ///
+    /// Checkpoint writes from the graph are routed through
+    /// [`ExecutionCheckpointSaver`] so they share [`ExecutionStore::commit_batch`]
+    /// with journal, pending, and audit writes. `reader` or the execution store
+    /// must address the same SQLite file, Postgres database/schema, or shared
+    /// in-memory store; `compile` rejects unknown or mismatched identities with
+    /// a stable `ATOMIC_BACKEND_PAIRING` error.
+    pub fn atomic_backend(
+        mut self,
+        store: Arc<dyn ExecutionStore>,
+        reader: Arc<dyn CheckpointSaver>,
+    ) -> Self {
+        let checkpointer = Arc::new(ExecutionCheckpointSaver::new(Arc::clone(&store), reader));
+        self.execution_store = Some(store);
+        self.checkpointer = Some(checkpointer);
         self
     }
 
@@ -352,6 +377,9 @@ impl DeepAgentBuilder {
             .execution_store
             .clone()
             .unwrap_or_else(|| Arc::new(MemoryExecutionStore::new()) as Arc<dyn ExecutionStore>);
+        if let Some(checkpointer) = &self.checkpointer {
+            validate_atomic_backend_pairing(&execution_store, checkpointer)?;
+        }
         let clock = self
             .clock
             .clone()
@@ -699,6 +727,49 @@ impl DeepAgent {
         };
         self.stack.on_event(&ctx, event).await
     }
+}
+
+/// Stable error-code prefix for an unsupported checkpointer/execution-store
+/// pairing detected by [`DeepAgentBuilder::compile`].
+pub const ATOMIC_BACKEND_PAIRING_ERROR: &str = "ATOMIC_BACKEND_PAIRING";
+
+fn atomic_backend_pairing_error(detail: impl Into<String>) -> nano_types::GraphError {
+    nano_types::GraphError::InvalidGraph(format!(
+        "{ATOMIC_BACKEND_PAIRING_ERROR}: {}",
+        detail.into()
+    ))
+}
+
+fn validate_atomic_backend_pairing(
+    store: &Arc<dyn ExecutionStore>,
+    saver: &Arc<dyn CheckpointSaver>,
+) -> Result<()> {
+    let Some(store_id) = store.backend_identity() else {
+        return Err(atomic_backend_pairing_error(
+            "execution store does not report a backend identity",
+        ));
+    };
+    let Some(saver_store_id) = saver.atomic_store_identity() else {
+        return Err(atomic_backend_pairing_error(
+            "checkpointer does not commit through the execution store; use DeepAgentBuilder::atomic_backend",
+        ));
+    };
+    if saver_store_id != store_id {
+        return Err(atomic_backend_pairing_error(format!(
+            "checkpointer commits through `{saver_store_id}` but execution_store is `{store_id}`"
+        )));
+    }
+    let Some(reader_id) = saver.backend_identity() else {
+        return Err(atomic_backend_pairing_error(
+            "checkpoint reader does not report a backend identity",
+        ));
+    };
+    if reader_id != store_id {
+        return Err(atomic_backend_pairing_error(format!(
+            "checkpoint reader is `{reader_id}` but execution_store is `{store_id}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Creates a [`DeepAgentBuilder`].
