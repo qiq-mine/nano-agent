@@ -156,6 +156,15 @@ npm run typecheck
 npm test
 ```
 
+仓库内 `app/` 只是前端最小骨架（React + Vite 构建入口，无业务实现与风格设计）：
+
+```bash
+cd app
+npm ci
+npm run typecheck
+npm run build
+```
+
 HTTP/SSE 集成测试在 `crates/nano-service/tests/http.rs`；TS 客户端类型与 SSE parser 测试在 `sdk/typescript/test/client.test.mjs`。
 
 完整示例（local provider + policy/approval + MCP + subagent + skill + service HTTP）不依赖外部网络：
@@ -194,4 +203,5 @@ cargo test -p nano-agent --test full_app --locked
 | `nano-openai` | OpenAI 兼容 HTTP/SSE 客户端（chat、embeddings、models） |
 | `nano-provider` | Provider/credential 抽象：memory/env/keychain/secret-manager/file resolver、Anthropic/Gemini/local/OpenAI-compatible 适配与重试诊断 |
 | `nano-a2ui` | A2UI v1.0 协议类型、catalog、构建器、注册表与流/中断桥接 |
+| `app/` | 前端最小骨架（React + Vite 构建入口；前端形态由使用方按 service HTTP/SSE 自建，不在 Cargo workspace 内） |
 | `sdk/typescript` | 零运行时依赖 TypeScript 客户端与 SSE 解析器（不在 Cargo workspace 内） |
