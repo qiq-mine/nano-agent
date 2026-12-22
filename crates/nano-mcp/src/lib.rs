@@ -5,8 +5,8 @@
 //! allowlist, applies safe descriptor overrides, and resolves credentials
 //! out-of-band before spawning a server or opening a network connection.
 //!
-//! The crate depends on `nano-prebuilt` and `nano-types` only. It is not a
-//! dependency of `nano-engine` or `nano-graph`.
+//! The crate depends on `nano-prebuilt`, `nano-stream`, and `nano-types` only.
+//! It is not a dependency of `nano-engine` or `nano-graph`.
 
 #![warn(missing_docs)]
 

@@ -20,6 +20,10 @@ pub struct MockHttpServer {
 
 impl MockHttpServer {
     pub async fn start(expected_auth: Option<&str>) -> Self {
+        Self::start_with_env(expected_auth, &[]).await
+    }
+
+    pub async fn start_with_env(expected_auth: Option<&str>, envs: &[(&str, &str)]) -> Self {
         let mut command = Command::new(MOCK_SERVER_BIN);
         command
             .arg("--http")
@@ -29,6 +33,9 @@ impl MockHttpServer {
             .kill_on_drop(true);
         if let Some(expected_auth) = expected_auth {
             command.env("NANO_MCP_MOCK_EXPECTED_AUTH", expected_auth);
+        }
+        for (key, value) in envs {
+            command.env(key, value);
         }
         let mut child = command.spawn().expect("spawn mock http server");
         let stdout = child.stdout.take().expect("mock stdout");

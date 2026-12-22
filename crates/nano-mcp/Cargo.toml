@@ -12,6 +12,7 @@ categories = ["asynchronous", "web-programming::http-client"]
 [dependencies]
 async-trait.workspace = true
 nano-prebuilt.workspace = true
+nano-stream.workspace = true
 nano-types.workspace = true
 reqwest.workspace = true
 serde.workspace = true

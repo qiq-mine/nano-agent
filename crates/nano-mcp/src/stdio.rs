@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nano_types::{GraphError, Result};
@@ -203,7 +204,13 @@ impl Transport for StdioTransport {
                 "reason": reason,
             })),
         );
-        self.write_message(&payload).await
+        match tokio::time::timeout(Duration::from_secs(1), self.write_message(&payload)).await {
+            Ok(result) => result,
+            Err(_) => Err(GraphError::Internal(format!(
+                "mcp `{}` stdio cancel notification timed out",
+                self.server_name
+            ))),
+        }
     }
 
     async fn close(&self) -> Result<()> {
@@ -238,6 +245,13 @@ impl Drop for StdioTransport {
             && let Some(mut child) = child.take()
         {
             let _ = child.start_kill();
+            // Reap the killed child asynchronously so dropping a transport does
+            // not leave a zombie behind.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
         }
     }
 }

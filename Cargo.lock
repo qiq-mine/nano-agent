@@ -831,6 +831,7 @@ dependencies = [
  "nano-checkpoint",
  "nano-prebuilt",
  "nano-runtime",
+ "nano-stream",
  "nano-types",
  "reqwest",
  "serde",

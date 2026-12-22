@@ -3,6 +3,7 @@
 //! Runs JSON-RPC over stdio by default, or over HTTP with `--http [addr]`.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -53,6 +54,7 @@ fn serve_stdio() -> io::Result<()> {
                 continue;
             }
         };
+        record_cancellation(&request);
         if let Some(response) = handle_rpc(request, None) {
             serde_json::to_writer(&mut writer, &response)?;
             writer.write_all(b"\n")?;
@@ -131,6 +133,7 @@ fn handle_http_connection(mut stream: TcpStream) -> io::Result<()> {
             return write_http(&mut stream, 400, "Bad Request", &response.to_string());
         }
     };
+    record_cancellation(&request);
     match handle_rpc(request, Some(&headers)) {
         Some(response) => write_http(&mut stream, 200, "OK", &response.to_string()),
         None => write_http_empty(&mut stream, 202, "Accepted"),
@@ -157,6 +160,19 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+fn record_cancellation(request: &Value) {
+    if request.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        return;
+    }
+    let Some(path) = std::env::var_os("NANO_MCP_MOCK_CANCEL_LOG") else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let _ = writeln!(file, "{params}");
+    }
 }
 
 fn handle_rpc(request: Value, headers: Option<&BTreeMap<String, String>>) -> Option<Value> {

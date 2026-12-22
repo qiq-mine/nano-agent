@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
@@ -20,6 +22,7 @@ pub(crate) struct HttpTransport {
     headers: HeaderMap,
     session_id: Mutex<Option<String>>,
     secrets: Vec<String>,
+    closed: CancellationToken,
 }
 
 impl HttpTransport {
@@ -74,6 +77,7 @@ impl HttpTransport {
             headers,
             session_id: Mutex::new(None),
             secrets,
+            closed: CancellationToken::new(),
         })
     }
 
@@ -110,9 +114,8 @@ impl HttpTransport {
     }
 }
 
-#[async_trait]
-impl Transport for HttpTransport {
-    async fn request(&self, id: u64, method: &str, params: Value) -> Result<Value> {
+impl HttpTransport {
+    async fn request_inner(&self, id: u64, method: &str, params: Value) -> Result<Value> {
         let payload = rpc_request(id, method, params);
         let response = self
             .request_builder()
@@ -150,7 +153,7 @@ impl Transport for HttpTransport {
             .map_err(|error| self.sanitize_error(error))
     }
 
-    async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+    async fn notify_inner(&self, method: &str, params: Option<Value>) -> Result<()> {
         let payload = rpc_notification(method, params);
         let response = self
             .request_builder()
@@ -175,19 +178,67 @@ impl Transport for HttpTransport {
         }
         Ok(())
     }
+}
+
+#[async_trait]
+impl Transport for HttpTransport {
+    async fn request(&self, id: u64, method: &str, params: Value) -> Result<Value> {
+        if self.closed.is_cancelled() {
+            return Err(GraphError::Internal(format!(
+                "mcp `{}` http transport is closed",
+                self.server_name
+            )));
+        }
+        let inner = self.request_inner(id, method, params);
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(GraphError::Internal(format!(
+                "mcp `{}` http transport closed before `{method}` completed",
+                self.server_name
+            ))),
+            result = &mut inner => result,
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        if self.closed.is_cancelled() {
+            return Err(GraphError::Internal(format!(
+                "mcp `{}` http transport is closed",
+                self.server_name
+            )));
+        }
+        let inner = self.notify_inner(method, params);
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(GraphError::Internal(format!(
+                "mcp `{}` http transport closed before `{method}` completed",
+                self.server_name
+            ))),
+            result = &mut inner => result,
+        }
+    }
 
     async fn cancel(&self, id: u64, reason: &str) -> Result<()> {
-        self.notify(
+        let notify = self.notify(
             "notifications/cancelled",
             Some(serde_json::json!({
                 "requestId": id,
                 "reason": reason,
             })),
-        )
-        .await
+        );
+        match tokio::time::timeout(Duration::from_secs(1), notify).await {
+            Ok(result) => result,
+            Err(_) => Err(GraphError::Internal(format!(
+                "mcp `{}` http cancel notification timed out",
+                self.server_name
+            ))),
+        }
     }
 
     async fn close(&self) -> Result<()> {
+        self.closed.cancel();
         Ok(())
     }
 }

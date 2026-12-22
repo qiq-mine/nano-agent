@@ -215,7 +215,7 @@ match outcome {
 
 - 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
 - 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
-- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a）；MCP、sandbox、子 Agent 取消仍由 R05b—R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b）；sandbox、子 Agent 取消仍由 R05c/R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
 
 ### 3.5 普通 tool 与 HostExec 取消（R05a）
 
@@ -223,7 +223,7 @@ match outcome {
 - runtime `call_tools` 与 `ToolNode` 都有 commit guard：未 `started` 前取消把 journal 记为 `cancelled` 且不运行工具；已 `started` 后取消/lease 丢失把 journal 记为 `unknown`，不把结果写入 state/checkpoint，后续不会自动重放 `unknown`。已提交的 journal 结果不回滚。`ToolJournal::mark_cancelled` 是带默认 no-op 的兼容新增方法，`StoreToolJournal` 已实现。
 - `HostExecBackend::execute_with_cancel(req, &token)` 是取消感知入口；`LocalFsBackend` 已实现：取消前不 spawn，运行中取消或调用方 future 被 drop 会 kill 并 `wait` 回收子进程、清理 pipe，避免 zombie。`FilesystemMiddleware` 的 `execute`/文件写工具会把取消传到 boundary；自定义 HostExec backend 若自行 spawn 进程应覆盖 `execute_with_cancel` 做同样的 kill/reap。
 - 服务 worker 的 job token 与心跳共享：续租发现 stale lease 时先取消 token 再广播 `LeaseLost`，正在执行的 model/tool/HostExec 被取消并停止新的副作用；可用 `Session::start_send_with_identity_from_with_cancel`、`resume_with_cancel`、`respond_with_cancel` 传入自己的 token（已取消时不会启动工作）。旧 `send*`/`resume`/`respond` 签名保持。
-- 边界：MCP、sandbox、子 Agent 取消与资源回收仍分别由 R05b/R05c/R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
+- 边界：MCP 取消与资源回收见 §5（R05b）；sandbox、子 Agent 取消与资源回收仍分别由 R05c/R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
 
 ## 4. Provider 与凭据
 
@@ -268,6 +268,7 @@ let agent = create_deep_agent(model)
 - stdio 在宿主机启动子进程（`ExecutionLocation::McpStdio` + `[Exec]`）；HTTP 受 `network_allowlist` 约束（`ExecutionLocation::McpHttp` + `[Egress]`）。二者默认效果都是 ask，unattended 下 deny。
 - 凭据必须在启动进程或发起网络请求前解析；缺失即失败，且不启动 stdio server。工具结果、错误、trace、audit 中的凭据会被脱敏。
 - 本地调试可使用 mock stdio/HTTP server（`crates/nano-mcp/src/bin/nano-mcp-mock-server.rs`）；`full_app` 内置一个最小本地 HTTP mock，不依赖外部网络。
+- 取消（R05b）：通过 `McpMiddleware`/runtime 执行 MCP 工具时，`ToolContext` 的取消 token 会传到 JSON-RPC 请求；取消或 `timeout_ms` 超时会从 pending 表移除请求并发送 `notifications/cancelled`（`cancelled`/`timeout`），迟到响应按 id 丢弃；直接 `Tool::call` 无 run context，不会取消。已 `started` 的 MCP 工具取消按 R05a 记为 journal `unknown`，不自动重放。`McpToolset::close()` 会中止在途请求：stdio 中止 reader 并 kill+wait 回收子进程，HTTP 触发 closed token 中止 socket 并让后续请求 fail-closed；drop transport 也会 kill 并异步 wait 回收 stdio 子进程。
 
 ## 6. 子 Agent
 
