@@ -25,7 +25,103 @@ use crate::subagent::{
 };
 use crate::trace::TraceEvent;
 
-const SCHEMA: &str = r#"
+/// Current PostgreSQL execution-store schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Advisory lock key shared with `nano-checkpoint-postgres` migrations so
+/// schema changes to the shared `nano_agent_checkpoints` table serialize.
+const MIGRATION_LOCK_KEY: i64 = 0x6e61_6e6f_6167_656e_i64;
+
+const LEGACY_TABLE_PAIRS: &[(&str, &str)] = &[
+    ("nano_harness_grants", "nano_agent_grants"),
+    (
+        "nano_harness_pending_interactions",
+        "nano_agent_pending_interactions",
+    ),
+    (
+        "nano_harness_pending_questions",
+        "nano_agent_pending_questions",
+    ),
+    ("nano_harness_tool_executions", "nano_agent_tool_executions"),
+    (
+        "nano_harness_session_bindings",
+        "nano_agent_session_bindings",
+    ),
+    ("nano_harness_audit_events", "nano_agent_audit_events"),
+    ("nano_harness_audit_meta", "nano_agent_audit_meta"),
+    ("nano_harness_trace_events", "nano_agent_trace_events"),
+    ("nano_harness_eval_results", "nano_agent_eval_results"),
+    ("nano_harness_checkpoints", "nano_agent_checkpoints"),
+    (
+        "nano_harness_checkpoint_blobs",
+        "nano_agent_checkpoint_blobs",
+    ),
+    (
+        "nano_harness_checkpoint_writes",
+        "nano_agent_checkpoint_writes",
+    ),
+    (
+        "nano_harness_checkpoint_migrations",
+        "nano_agent_checkpoint_migrations",
+    ),
+    (
+        "nano_harness_subagent_sessions",
+        "nano_agent_subagent_sessions",
+    ),
+    ("nano_harness_subagent_inbox", "nano_agent_subagent_inbox"),
+    ("nano_harness_subagent_grants", "nano_agent_subagent_grants"),
+    ("nano_harness_skills", "nano_agent_skills"),
+];
+
+const LEGACY_INDEX_PAIRS: &[(&str, &str)] = &[
+    ("nano_harness_grants_session", "nano_agent_grants_session"),
+    (
+        "nano_harness_pending_execution",
+        "nano_agent_pending_execution",
+    ),
+    (
+        "nano_harness_pending_questions_session",
+        "nano_agent_pending_questions_session",
+    ),
+    (
+        "nano_harness_tool_executions_session",
+        "nano_agent_tool_executions_session",
+    ),
+    (
+        "nano_harness_audit_events_session",
+        "nano_agent_audit_events_session",
+    ),
+    (
+        "nano_harness_trace_events_session",
+        "nano_agent_trace_events_session",
+    ),
+    (
+        "nano_harness_eval_results_session",
+        "nano_agent_eval_results_session",
+    ),
+    (
+        "nano_harness_eval_results_turn",
+        "nano_agent_eval_results_turn",
+    ),
+    (
+        "nano_harness_subagent_sessions_parent",
+        "nano_agent_subagent_sessions_parent",
+    ),
+    (
+        "nano_harness_subagent_sessions_root",
+        "nano_agent_subagent_sessions_root",
+    ),
+    (
+        "nano_harness_subagent_inbox_session",
+        "nano_agent_subagent_inbox_session",
+    ),
+    (
+        "nano_harness_subagent_grants_parent",
+        "nano_agent_subagent_grants_parent",
+    ),
+];
+
+const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS nano_agent_grants (
     grant_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -163,23 +259,43 @@ CREATE TABLE IF NOT EXISTS nano_agent_skills (
 );
 "#;
 
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1)];
+
 /// Postgres-backed [`ExecutionStore`] that can share a checkpoint database.
 pub struct PostgresExecutionStore {
     client: Mutex<Client>,
 }
 
 impl PostgresExecutionStore {
-    /// Connects to `url` and applies the grant schema.
+    /// Connects to `url` and applies pending schema migrations.
     pub async fn connect(url: &str) -> Result<Self> {
-        let (client, connection) = tokio_postgres::connect(url, NoTls)
+        let (mut client, connection) = tokio_postgres::connect(url, NoTls)
             .await
             .map_err(pg_error)?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        client.batch_execute(SCHEMA).await.map_err(pg_error)?;
+        migrate(&mut client).await?;
         Ok(Self {
             client: Mutex::new(client),
+        })
+    }
+
+    /// Returns the applied execution-store schema version.
+    pub async fn schema_version(&self) -> Result<u32> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_one(
+                "SELECT COALESCE(MAX(version), 0) FROM nano_agent_execution_migrations",
+                &[],
+            )
+            .await
+            .map_err(pg_error)?;
+        let version: i32 = row.try_get(0).map_err(pg_error)?;
+        u32::try_from(version).map_err(|_| {
+            GraphError::Internal(format!(
+                "postgres execution schema version {version} is out of range"
+            ))
         })
     }
 
@@ -1254,6 +1370,129 @@ impl ExecutionStore for PostgresExecutionStore {
         tx.commit().await.map_err(pg_error)?;
         Ok(())
     }
+
+    async fn get_checkpoint(
+        &self,
+        thread_id: &str,
+        checkpoint_ns: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointWrite>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                        type_tag, checkpoint, metadata_type_tag, metadata,
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                 FROM nano_agent_checkpoints
+                 WHERE thread_id = $1 AND checkpoint_ns = $2 AND checkpoint_id = $3",
+                &[&thread_id, &checkpoint_ns, &checkpoint_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            Ok(CheckpointWrite {
+                thread_id: row.try_get(0).map_err(pg_error)?,
+                checkpoint_ns: row.try_get(1).map_err(pg_error)?,
+                checkpoint_id: row.try_get(2).map_err(pg_error)?,
+                parent_checkpoint_id: row.try_get(3).map_err(pg_error)?,
+                type_tag: row.try_get(4).map_err(pg_error)?,
+                checkpoint: row.try_get(5).map_err(pg_error)?,
+                metadata_type_tag: row.try_get(6).map_err(pg_error)?,
+                metadata: row.try_get(7).map_err(pg_error)?,
+                created_at: row.try_get(8).map_err(pg_error)?,
+            })
+        })
+        .transpose()
+    }
+}
+
+async fn migrate(client: &mut Client) -> Result<()> {
+    let tx = client.transaction().await.map_err(pg_error)?;
+    let lock_sql = format!("SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})");
+    tx.batch_execute(&lock_sql).await.map_err(pg_error)?;
+    rename_legacy_tables(&tx).await?;
+    tx.batch_execute(
+        "CREATE TABLE IF NOT EXISTS nano_agent_execution_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+    )
+    .await
+    .map_err(pg_error)?;
+    let row = tx
+        .query_one(
+            "SELECT COALESCE(MAX(version), 0) FROM nano_agent_execution_migrations",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let current: i32 = row.try_get(0).map_err(pg_error)?;
+    let latest = i32::try_from(SCHEMA_VERSION).map_err(|_| {
+        GraphError::Internal(format!(
+            "invalid postgres execution schema version {SCHEMA_VERSION}"
+        ))
+    })?;
+    if current > latest {
+        return Err(GraphError::Internal(format!(
+            "postgres execution schema version {current} is newer than supported version {SCHEMA_VERSION}"
+        )));
+    }
+    for (version, sql) in MIGRATIONS {
+        let version_i32 = i32::try_from(*version).map_err(|_| {
+            GraphError::Internal(format!(
+                "invalid postgres execution migration version {version}"
+            ))
+        })?;
+        if version_i32 > current {
+            tx.batch_execute(sql).await.map_err(pg_error)?;
+            tx.execute(
+                "INSERT INTO nano_agent_execution_migrations (version, applied_at) VALUES ($1, NOW())",
+                &[&version_i32],
+            )
+            .await
+            .map_err(pg_error)?;
+        }
+    }
+    tx.commit().await.map_err(pg_error)
+}
+
+async fn rename_legacy_tables(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
+    let mut renames = Vec::new();
+    for (old, new) in LEGACY_TABLE_PAIRS {
+        if !pg_object_exists(tx, old).await? {
+            continue;
+        }
+        if pg_object_exists(tx, new).await? {
+            return Err(GraphError::Internal(format!(
+                "postgres execution schema migration found both legacy table `{old}` and current table `{new}`; resolve the conflict manually before connecting"
+            )));
+        }
+        renames.push((*old, *new));
+    }
+    for (old, new) in renames {
+        tx.batch_execute(&format!("ALTER TABLE {old} RENAME TO {new}"))
+            .await
+            .map_err(pg_error)?;
+    }
+    for (old, new) in LEGACY_INDEX_PAIRS {
+        if !pg_object_exists(tx, old).await? {
+            continue;
+        }
+        if !pg_object_exists(tx, new).await? {
+            tx.batch_execute(&format!("ALTER INDEX {old} RENAME TO {new}"))
+                .await
+                .map_err(pg_error)?;
+        }
+    }
+    Ok(())
+}
+
+async fn pg_object_exists(tx: &tokio_postgres::Transaction<'_>, name: &str) -> Result<bool> {
+    let row = tx
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+        .await
+        .map_err(pg_error)?;
+    row.try_get(0).map_err(pg_error)
 }
 
 async fn load_execution(client: &Client, execution_id: &str) -> Result<Option<ToolExecution>> {

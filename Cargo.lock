@@ -895,6 +895,7 @@ dependencies = [
  "async-trait",
  "nano-a2ui",
  "nano-checkpoint",
+ "nano-checkpoint-postgres",
  "nano-checkpoint-sqlite",
  "nano-engine",
  "nano-graph",

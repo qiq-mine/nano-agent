@@ -377,6 +377,7 @@ for await (const envelope of client.streamMessage("session-1", "stream me")) {
 
 - `RuntimeProfile` 只是声明，不是执行环境；只有 `EnvironmentManager` provision 成功且 `isolation: "sandbox"` 的环境才能作为 sandbox。memory provisioner 即使 ready 也标记 `isolation: "none"`，不能冒充隔离。
 - Postgres execution store 与 checkpoint 可在同库，service 表为 `nano_agent_jobs` / `nano_agent_session_owners` / `nano_agent_environments`；`NANO_AGENT_TEST_POSTGRES_URL` 设置时 CI 会运行 Postgres 用例。
+- Postgres execution store 连接时会事务化运行 schema migration（`nano_agent_execution_migrations` + advisory lock）；旧的无版本 `nano_agent_*` 库会补齐缺失表并保留数据，0.1.x `nano_harness_*` 表在无同名新表时自动重命名升级。与 execution store 配对的 `PostgresSaver` 必须连接同一数据库/schema；升级 0.1.x 旧库时先连接 `PostgresExecutionStore` 再连接 `PostgresSaver`，发现新旧表并存会 fail-closed 并要求人工处理。
 - Docker/Podman 隔离在独立 crate `nano-sandbox-docker`，默认无 secret、网络 none/allowlist；不要把它和 HostExec 混写。
 
 ## 9. 完整示例：`full_app`
