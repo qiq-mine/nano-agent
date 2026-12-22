@@ -271,10 +271,13 @@ impl HttpApi {
                     };
                     let session = self.sessions.open(session_id.to_owned());
                     let identity = turn.identity();
+                    let mut release_guard =
+                        PendingHttpTurnRelease::new(&turn, self.api.store().clone());
                     let state = match session.send_with_identity(request.text, identity).await {
                         Ok(state) => state,
                         Err(error) => {
                             turn.release(self.api.store()).await;
+                            release_guard.disarm();
                             return Err(HttpFailure::from_graph(error));
                         }
                     };
@@ -288,6 +291,7 @@ impl HttpApi {
                     turn.complete(self.api.store(), response_body.clone())
                         .await
                         .map_err(HttpFailure::from_service)?;
+                    release_guard.disarm();
                     let response = json_response(StatusCode::OK, response_body);
                     Ok(with_run_id_header(response, &turn.run_id))
                 }
@@ -331,6 +335,8 @@ impl HttpApi {
                     };
                     let session = self.sessions.open(session_id.to_owned());
                     let identity = turn.identity();
+                    let mut release_guard =
+                        PendingHttpTurnRelease::new(&turn, self.api.store().clone());
                     let stream = match session
                         .stream_with_identity(request.text, modes, identity)
                         .await
@@ -338,6 +344,7 @@ impl HttpApi {
                         Ok(stream) => stream,
                         Err(error) => {
                             turn.release(self.api.store()).await;
+                            release_guard.disarm();
                             return Err(HttpFailure::from_graph(error));
                         }
                     };
@@ -347,6 +354,7 @@ impl HttpApi {
                     )
                     .await
                     .map_err(HttpFailure::from_service)?;
+                    release_guard.disarm();
                     Ok(sse_response(session, stream))
                 }
                 "pending" => {
@@ -383,20 +391,38 @@ impl HttpApi {
                     let principal = require_principal(headers)?;
                     self.require_session_owner(&principal, session_id).await?;
                     let request: CancelRequest = parse_json(body)?;
-                    validate_non_empty("interaction_id", &request.interaction_id)?;
+                    let interaction_id = normalize_optional_identity(
+                        "interaction_id",
+                        request.interaction_id.as_deref(),
+                    )?;
+                    let run_id = normalize_optional_identity("run_id", request.run_id.as_deref())?;
                     let session = self.sessions.open(session_id.to_owned());
-                    session
-                        .cancel_interaction(&request.interaction_id)
-                        .await
-                        .map_err(HttpFailure::from_graph)?;
-                    Ok(json_response(
-                        StatusCode::OK,
-                        json!({
-                            "session_id": session_id,
-                            "interaction_id": request.interaction_id,
-                            "cancelled": true,
-                        }),
-                    ))
+                    let cancelled_interaction = if let Some(interaction_id) = &interaction_id {
+                        session
+                            .cancel_interaction(interaction_id)
+                            .await
+                            .map_err(HttpFailure::from_graph)?;
+                        true
+                    } else {
+                        false
+                    };
+                    let active_runs_cancelled = if run_id.is_some() || interaction_id.is_none() {
+                        session.cancel_active_runs(run_id.as_deref())
+                    } else {
+                        0
+                    };
+                    let mut response = json!({
+                        "session_id": session_id,
+                        "cancelled": cancelled_interaction || active_runs_cancelled > 0,
+                        "active_runs_cancelled": active_runs_cancelled,
+                    });
+                    if let Some(interaction_id) = interaction_id {
+                        response["interaction_id"] = json!(interaction_id);
+                    }
+                    if let Some(run_id) = run_id {
+                        response["run_id"] = json!(run_id);
+                    }
+                    Ok(json_response(StatusCode::OK, response))
                 }
                 "audit" => {
                     if method != Method::GET {
@@ -817,6 +843,53 @@ impl PendingHttpTurn {
     }
 }
 
+struct PendingHttpTurnRelease {
+    store: Arc<dyn ServiceStore>,
+    scope: &'static str,
+    owner_id: String,
+    session_id: String,
+    run_id: String,
+    active: bool,
+}
+
+impl PendingHttpTurnRelease {
+    fn new(turn: &PendingHttpTurn, store: Arc<dyn ServiceStore>) -> Self {
+        Self {
+            store,
+            scope: turn.scope,
+            owner_id: turn.owner_id.clone(),
+            session_id: turn.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            active: turn.tracked,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingHttpTurnRelease {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let scope = self.scope;
+        let owner_id = std::mem::take(&mut self.owner_id);
+        let session_id = std::mem::take(&mut self.session_id);
+        let run_id = std::mem::take(&mut self.run_id);
+        runtime.spawn(async move {
+            let _ = store
+                .release_idempotency(scope, &owner_id, &session_id, &run_id)
+                .await;
+        });
+    }
+}
+
 fn normalize_optional_identity(
     field: &str,
     value: Option<&str>,
@@ -925,8 +998,10 @@ struct RespondRequest {
 
 #[derive(Debug, Deserialize)]
 struct CancelRequest {
-    #[serde(alias = "approval_id", alias = "question_id")]
-    interaction_id: String,
+    #[serde(default, alias = "approval_id", alias = "question_id")]
+    interaction_id: Option<String>,
+    #[serde(default, alias = "runId")]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1358,10 +1433,24 @@ fn sse_response(session: Session, mut stream: EnvelopeStream) -> Response<HttpBo
     let run_id = stream.run_id().map(ToOwned::to_owned);
     let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_BUFFER);
     tokio::spawn(async move {
-        while let Some(event) = stream.next().await {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = sender.closed() => {
+                    stream.cancel();
+                    break;
+                }
+                event = stream.next() => event,
+            };
+            let Some(event) = event else {
+                break;
+            };
             let payload = match serde_json::to_string(&event) {
                 Ok(payload) => payload,
-                Err(_) => break,
+                Err(_) => {
+                    stream.cancel();
+                    break;
+                }
             };
             let frame = format!(
                 "event: StreamEnvelope\nid: {}\ndata: {payload}\n\n",
@@ -1372,12 +1461,17 @@ fn sse_response(session: Session, mut stream: EnvelopeStream) -> Response<HttpBo
                 .await
                 .is_err()
             {
+                stream.cancel();
                 break;
             }
             if session.record_stream_seq(event.seq).await.is_err() {
+                stream.cancel();
                 break;
             }
         }
+        // Drain the terminal state so cancellation/failure restores the
+        // session binding and successful runs record the completed turn.
+        let _ = stream.finish().await;
     });
     let body_stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use nano_stream::CancellationToken;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::Value;
@@ -46,9 +47,26 @@ pub(crate) fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-async fn read_bounded(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, reqwest::Error> {
+async fn read_bounded_with_cancel(
+    provider: &str,
+    mut response: Response,
+    max_bytes: usize,
+    secrets: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ProviderError> {
     let mut buffer = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            chunk = response.chunk() => chunk.map_err(|error| transport_error(provider, &error, secrets))?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         if buffer.len().saturating_add(chunk.len()) > max_bytes {
             return Ok(Vec::new());
         }
@@ -81,18 +99,29 @@ fn extract_error_message(bytes: &[u8]) -> String {
     }
 }
 
-pub(crate) async fn response_json(
+pub(crate) async fn response_json_with_cancel(
     provider: &str,
     response: Response,
     secrets: &[String],
+    cancel: &CancellationToken,
 ) -> Result<JsonResponse, ProviderError> {
     let status = response.status();
     let request_id =
         request_id_from_headers(response.headers()).map(|value| redact_text(&value, secrets));
     if !status.is_success() {
-        let bytes = read_bounded(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
+        let bytes = match read_bounded_with_cancel(
+            provider,
+            response,
+            MAX_ERROR_BODY_BYTES,
+            secrets,
+            cancel,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+            Err(_) => Vec::new(),
+        };
         let message = redact_text(&extract_error_message(&bytes), secrets);
         return Err(ProviderError::Http {
             provider: provider.to_owned(),
@@ -101,9 +130,9 @@ pub(crate) async fn response_json(
             retryable: is_retryable_status(status.as_u16()),
         });
     }
-    let bytes = read_bounded(response, MAX_RESPONSE_BODY_BYTES)
-        .await
-        .map_err(|error| transport_error(provider, &error, secrets))?;
+    let bytes =
+        read_bounded_with_cancel(provider, response, MAX_RESPONSE_BODY_BYTES, secrets, cancel)
+            .await?;
     if bytes.is_empty() {
         return Err(ProviderError::EmptyResponse(format!(
             "provider `{provider}` returned an empty body"
@@ -130,16 +159,21 @@ pub(crate) fn transport_error(
     }
 }
 
-pub(crate) async fn send_for_json(
+pub(crate) async fn send_for_json_with_cancel(
     provider: &str,
     request: RequestBuilder,
     secrets: &[String],
+    cancel: &CancellationToken,
 ) -> Result<JsonResponse, ProviderError> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| transport_error(provider, &error, secrets))?;
-    response_json(provider, response, secrets).await
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        response = request.send() => response.map_err(|error| transport_error(provider, &error, secrets))?,
+    };
+    response_json_with_cancel(provider, response, secrets, cancel).await
 }
 
 pub(crate) fn sensitive_header(value: &str) -> Result<HeaderValue, ProviderError> {

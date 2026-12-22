@@ -290,6 +290,33 @@ impl ServiceApi {
         .await
     }
 
+    /// Enqueues a job that cancels active runs for `session_id`.
+    ///
+    /// `run_id = Some(..)` cancels only that stable run id; `None` cancels all
+    /// active runs currently registered for the session. The job is not a
+    /// session write and is not blocked by an in-flight turn.
+    pub async fn submit_cancel_run(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        run_id: Option<&str>,
+    ) -> ServiceResult<Job> {
+        self.require_owner(principal, session_id).await?;
+        if run_id.is_some_and(|value| value.trim().is_empty()) {
+            return Err(ServiceError::InvalidRequest(
+                "run_id must not be empty when provided".into(),
+            ));
+        }
+        self.enqueue(
+            principal.clone(),
+            JobRequest::CancelRun {
+                session_id: session_id.to_owned(),
+                run_id: run_id.map(ToOwned::to_owned),
+            },
+        )
+        .await
+    }
+
     /// Enqueues an unknown-outcome reconcile job, binding the actor to the verified principal.
     pub async fn submit_reconcile(
         &self,

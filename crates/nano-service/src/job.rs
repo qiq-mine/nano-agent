@@ -16,6 +16,8 @@ pub enum JobKind {
     ApprovalResponse,
     /// Cancel a pending approval or question interaction.
     Cancel,
+    /// Cancel active runs for a session (all or one stable run id).
+    CancelRun,
     /// Reconcile an unknown tool execution.
     Reconcile,
     /// Provision a managed environment from its bound profile.
@@ -31,6 +33,7 @@ impl JobKind {
             Self::Turn => "turn",
             Self::ApprovalResponse => "approval_response",
             Self::Cancel => "cancel",
+            Self::CancelRun => "cancel_run",
             Self::Reconcile => "reconcile",
             Self::EnvironmentProvision => "environment_provision",
             Self::EnvironmentStop => "environment_stop",
@@ -100,6 +103,14 @@ pub enum JobRequest {
         /// Pending interaction identifier.
         interaction_id: String,
     },
+    /// Cancel active runs for a session.
+    CancelRun {
+        /// Target session id.
+        session_id: String,
+        /// Specific run id to cancel; omitted cancels all active runs of the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
     /// Reconcile an unknown tool execution.
     Reconcile {
         /// Target session id.
@@ -126,6 +137,7 @@ impl JobRequest {
             Self::Turn { .. } => JobKind::Turn,
             Self::ApprovalResponse { .. } => JobKind::ApprovalResponse,
             Self::Cancel { .. } => JobKind::Cancel,
+            Self::CancelRun { .. } => JobKind::CancelRun,
             Self::Reconcile { .. } => JobKind::Reconcile,
             Self::EnvironmentProvision { .. } => JobKind::EnvironmentProvision,
             Self::EnvironmentStop { .. } => JobKind::EnvironmentStop,
@@ -138,6 +150,7 @@ impl JobRequest {
             Self::Turn { session_id, .. }
             | Self::ApprovalResponse { session_id, .. }
             | Self::Cancel { session_id, .. }
+            | Self::CancelRun { session_id, .. }
             | Self::Reconcile { session_id, .. } => Some(session_id),
             Self::EnvironmentProvision { .. } | Self::EnvironmentStop { .. } => None,
         }
@@ -235,6 +248,21 @@ impl JobRequest {
                 if session_id.trim().is_empty() || interaction_id.trim().is_empty() {
                     return Err(ServiceError::InvalidRequest(
                         "cancel job requires session_id and interaction_id".into(),
+                    ));
+                }
+            }
+            Self::CancelRun { session_id, run_id } => {
+                if session_id.trim().is_empty() {
+                    return Err(ServiceError::InvalidRequest(
+                        "cancel_run job requires non-empty session_id".into(),
+                    ));
+                }
+                if run_id
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err(ServiceError::InvalidRequest(
+                        "cancel_run job run_id must not be empty when provided".into(),
                     ));
                 }
             }

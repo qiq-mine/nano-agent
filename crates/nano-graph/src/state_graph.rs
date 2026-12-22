@@ -13,7 +13,7 @@ use nano_engine::{
     is_internal_channel,
 };
 use nano_store::Store;
-use nano_stream::{StreamHandle, StreamModes};
+use nano_stream::{CancellationToken, StreamHandle, StreamModes};
 use nano_types::constants::{END, INTERRUPT, START, is_reserved_node_name};
 use nano_types::{Goto, GraphError, NodeId, Result, RunnableConfig, StateSnapshot};
 use serde_json::Value;
@@ -596,7 +596,21 @@ impl<S> CompiledGraph<S> {
         self.engine.invoke(input, config).await
     }
 
+    /// Invokes the graph with an explicit cancellation token.
+    pub async fn invoke_with_cancel(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        cancel_token: &CancellationToken,
+    ) -> Result<Value> {
+        self.engine
+            .invoke_with_cancel(input, config, cancel_token)
+            .await
+    }
+
     /// Invokes the graph while emitting stream events through `writer`.
+    ///
+    /// Cancellation is controlled by the writer's [`CancellationToken`].
     pub async fn invoke_with_writer(
         &self,
         input: impl Into<GraphInput>,
@@ -607,6 +621,8 @@ impl<S> CompiledGraph<S> {
     }
 
     /// Streams mode-filtered events for a compiled graph run.
+    ///
+    /// Dropping or cancelling the returned [`StreamHandle`] cancels the run.
     pub async fn stream(
         &self,
         input: impl Into<GraphInput>,
@@ -614,6 +630,19 @@ impl<S> CompiledGraph<S> {
         modes: impl Into<StreamModes>,
     ) -> Result<StreamHandle> {
         self.engine.stream(input, config, modes).await
+    }
+
+    /// Streams a graph run sharing an explicit cancellation token.
+    pub async fn stream_with_cancel(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        modes: impl Into<StreamModes>,
+        cancel_token: &CancellationToken,
+    ) -> Result<StreamHandle> {
+        self.engine
+            .stream_with_cancel(input, config, modes, cancel_token)
+            .await
     }
 
     /// Fetches the latest (or configured) state snapshot.

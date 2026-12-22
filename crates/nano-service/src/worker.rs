@@ -306,6 +306,14 @@ impl ServiceWorker {
                 session.cancel_interaction(interaction_id).await?;
                 Ok(json!({ "cancelled": interaction_id }))
             }
+            JobRequest::CancelRun { session_id, run_id } => {
+                let session = self.sessions.open(session_id.clone());
+                let cancelled_runs = session.cancel_active_runs(run_id.as_deref());
+                Ok(json!({
+                    "cancelled_runs": cancelled_runs,
+                    "run_id": run_id,
+                }))
+            }
             JobRequest::Reconcile {
                 session_id,
                 request,

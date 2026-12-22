@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nano_cache::Cache;
 use nano_checkpoint::CheckpointSaver;
 use nano_store::Store;
-use nano_stream::StreamWriter;
+use nano_stream::{CancellationToken, StreamWriter};
 use nano_types::{Interrupt, NodeId, RunnableConfig};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -47,6 +47,7 @@ pub struct NodeContext {
     pub(crate) send_arg: Option<Value>,
     pub(crate) resumed: bool,
     pub(crate) writer: StreamWriter,
+    pub(crate) cancel_token: CancellationToken,
     pub(crate) heartbeat: Heartbeat,
     pub(crate) resume_values: Arc<Vec<Value>>,
     pub(crate) interrupt_calls: Arc<AtomicUsize>,
@@ -182,9 +183,20 @@ impl NodeContext {
     /// Returns the stream writer scoped to this node execution.
     ///
     /// Writes made with [`StreamWriter::send`] are emitted in `custom` mode
-    /// when enabled for the run.
+    /// when enabled for the run. The writer also carries the run's
+    /// [`CancellationToken`] for model/client cancellation.
     pub fn writer(&self) -> &StreamWriter {
         &self.writer
+    }
+
+    /// Returns the cancellation token shared by this graph run.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    /// Returns `true` once cancellation has been requested for this run.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
     }
 
     /// Signals liveness so that an idle timeout can be refreshed.
@@ -202,6 +214,7 @@ impl fmt::Debug for NodeContext {
             .field("state_channels", &self.state.len())
             .field("resumed", &self.resumed)
             .field("has_store", &self.store.is_some())
+            .field("cancelled", &self.cancel_token.is_cancelled())
             .finish_non_exhaustive()
     }
 }

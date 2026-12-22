@@ -30,7 +30,7 @@ use std::fmt;
 
 use nano_types::{GraphError, Interrupt, Result};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub use nano_types::{
@@ -186,6 +186,65 @@ impl Extend<StreamMode> for StreamModes {
     }
 }
 
+/// Cloneable cancellation signal shared between a run and its tasks.
+///
+/// A token starts uncancelled. Calling [`cancel`](Self::cancel) flips every
+/// clone to cancelled and wakes all tasks awaiting [`cancelled`](Self::cancelled).
+/// Cancellation is cooperative: callers must drop or stop work they own.
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    inner: std::sync::Arc<watch::Sender<bool>>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    /// Creates a new uncancelled token.
+    pub fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self {
+            inner: std::sync::Arc::new(sender),
+        }
+    }
+
+    /// Requests cancellation, returning `true` when this call transitioned the
+    /// token from uncancelled to cancelled.
+    pub fn cancel(&self) -> bool {
+        if *self.inner.borrow() {
+            return false;
+        }
+        self.inner.send_replace(true);
+        true
+    }
+
+    /// Returns `true` when cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        *self.inner.borrow()
+    }
+
+    /// Resolves once cancellation has been requested.
+    ///
+    /// If the token is already cancelled this returns immediately.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut receiver = self.inner.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow() {
+                return;
+            }
+        }
+    }
+}
+
 /// Error returned when polling a stream without awaiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TryStreamError {
@@ -233,6 +292,7 @@ pub struct StreamWriter {
     sender: Option<mpsc::Sender<StreamPart>>,
     modes: StreamModes,
     namespace: Vec<String>,
+    cancel_token: CancellationToken,
 }
 
 impl fmt::Debug for StreamWriter {
@@ -241,6 +301,7 @@ impl fmt::Debug for StreamWriter {
             .field("active", &self.sender.is_some())
             .field("modes", &self.modes)
             .field("namespace", &self.namespace)
+            .field("cancelled", &self.cancel_token.is_cancelled())
             .finish()
     }
 }
@@ -252,6 +313,7 @@ impl StreamWriter {
             sender: None,
             modes: StreamModes::none(),
             namespace: Vec::new(),
+            cancel_token: CancellationToken::new(),
         }
     }
 
@@ -264,6 +326,7 @@ impl StreamWriter {
             sender: Some(sender),
             modes,
             namespace,
+            cancel_token: CancellationToken::new(),
         }
     }
 
@@ -282,6 +345,21 @@ impl StreamWriter {
         &self.namespace
     }
 
+    /// Returns the cancellation token associated with this stream writer.
+    ///
+    /// Model providers read this token so in-flight HTTP requests and retry
+    /// delays can stop when the graph run is cancelled.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    /// Returns a writer that shares the stream settings with a new cancellation
+    /// token.
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
     /// Returns `true` when the given mode is enabled and connected.
     pub fn enabled(&self, mode: StreamMode) -> bool {
         self.sender.is_some() && self.modes.contains(mode)
@@ -295,6 +373,7 @@ impl StreamWriter {
             sender: self.sender.clone(),
             modes: self.modes,
             namespace,
+            cancel_token: self.cancel_token.clone(),
         }
     }
 
@@ -506,6 +585,7 @@ pub fn stream_channel_with_capacity(
 pub struct StreamHandle {
     receiver: StreamReceiver,
     completion: Option<JoinHandle<Result<Value>>>,
+    cancel_token: CancellationToken,
 }
 
 impl fmt::Debug for StreamHandle {
@@ -513,6 +593,7 @@ impl fmt::Debug for StreamHandle {
         f.debug_struct("StreamHandle")
             .field("receiver", &self.receiver)
             .field("finished", &self.completion.is_none())
+            .field("cancelled", &self.cancel_token.is_cancelled())
             .finish()
     }
 }
@@ -520,10 +601,39 @@ impl fmt::Debug for StreamHandle {
 impl StreamHandle {
     /// Creates a handle from a receiver and the background run handle.
     pub fn new(receiver: StreamReceiver, completion: JoinHandle<Result<Value>>) -> Self {
+        Self::new_with_cancel(receiver, completion, CancellationToken::new())
+    }
+
+    /// Creates a handle whose background run shares `cancel_token`.
+    pub fn new_with_cancel(
+        receiver: StreamReceiver,
+        completion: JoinHandle<Result<Value>>,
+        cancel_token: CancellationToken,
+    ) -> Self {
         Self {
             receiver,
             completion: Some(completion),
+            cancel_token,
         }
+    }
+
+    /// Requests cancellation of the background graph run.
+    ///
+    /// The run stops at the next cooperative cancellation point and completes
+    /// with [`GraphError::NodeCancelled`]. Dropping the handle also requests
+    /// cancellation when the run has not been awaited.
+    pub fn cancel(&self) -> bool {
+        self.cancel_token.cancel()
+    }
+
+    /// Returns the cancellation token shared with the background run.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    /// Returns `true` when cancellation has been requested for this stream.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
     }
 
     /// Awaits the next stream part.
@@ -548,12 +658,22 @@ impl StreamHandle {
 
     /// Discards remaining stream parts and waits for the run to finish.
     pub async fn finish(mut self) -> Result<Value> {
+        self.finish_in_place().await
+    }
+
+    /// Closes the receiver, drains buffered parts, and awaits completion
+    /// without consuming the handle.
+    pub async fn finish_in_place(&mut self) -> Result<Value> {
         self.receiver.close();
         while self.receiver.recv().await.is_some() {}
         self.await_completion().await
     }
 
-    async fn await_completion(&mut self) -> Result<Value> {
+    /// Waits for the background run to finish and returns its final state.
+    ///
+    /// After [`next`](Self::next) returns `None`, callers can use this to
+    /// observe whether the run finished, was cancelled, or failed.
+    pub async fn await_completion(&mut self) -> Result<Value> {
         let Some(completion) = self.completion.take() else {
             return Err(GraphError::Internal(
                 "stream completion handle already consumed".into(),
@@ -564,6 +684,14 @@ impl StreamHandle {
             Err(error) => Err(GraphError::Internal(format!(
                 "stream task join error: {error}"
             ))),
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        if self.completion.is_some() {
+            self.cancel_token.cancel();
         }
     }
 }
@@ -728,6 +856,58 @@ mod tests {
             receiver.try_recv().expect("third event").mode(),
             StreamMode::Custom
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_wakes_all_clones() {
+        let token = CancellationToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        let waiter = tokio::spawn(async move {
+            clone.cancelled().await;
+            clone.is_cancelled()
+        });
+        tokio::task::yield_now().await;
+        assert!(token.cancel());
+        assert!(!token.cancel(), "second cancel is not a new transition");
+        assert!(waiter.await.expect("waiter"));
+        token.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn stream_handle_cancel_and_drop_cancel_background_run() {
+        let token = CancellationToken::new();
+        let (writer, receiver) = stream_channel([StreamMode::Custom]);
+        let task_writer = writer.with_cancel_token(token.clone());
+        let task_token = token.clone();
+        let completion = tokio::spawn(async move {
+            task_token.cancelled().await;
+            drop(task_writer);
+            Err(GraphError::NodeCancelled {
+                node: "slow".into(),
+            })
+        });
+        let handle = StreamHandle::new_with_cancel(receiver, completion, token);
+        assert!(handle.cancel());
+        assert!(handle.is_cancelled());
+        let error = handle.finish().await.expect_err("cancelled stream");
+        assert_eq!(error.error_code(), nano_types::ErrorCode::NodeCancelled);
+
+        let drop_token = CancellationToken::new();
+        let (writer, receiver) = stream_channel([StreamMode::Custom]);
+        let task_writer = writer.with_cancel_token(drop_token.clone());
+        let completion = tokio::spawn(async move {
+            task_writer.cancel_token().cancelled().await;
+            drop(task_writer);
+            Err(GraphError::NodeCancelled {
+                node: "dropped".into(),
+            })
+        });
+        let handle = StreamHandle::new_with_cancel(receiver, completion, drop_token.clone());
+        drop(handle);
+        tokio::time::timeout(std::time::Duration::from_secs(1), drop_token.cancelled())
+            .await
+            .expect("drop cancels background token");
     }
 
     #[tokio::test]

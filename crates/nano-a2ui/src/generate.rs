@@ -96,7 +96,7 @@ where
     ) -> GraphResult<Message> {
         // Forward node metadata and tool schemas, but suppress raw unvalidated
         // token streaming until parse_agent_messages has verified the output.
-        let noop = StreamWriter::noop();
+        let noop = StreamWriter::noop().with_cancel_token(ctx.writer.cancel_token().clone());
         let inner_ctx = ModelContext {
             node: ctx.node,
             tools: ctx.tools,

@@ -13,6 +13,7 @@ categories = ["asynchronous", "web-programming::http-client"]
 async-trait.workspace = true
 nano-openai.workspace = true
 nano-prebuilt.workspace = true
+nano-stream.workspace = true
 nano-types.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -23,7 +24,6 @@ tokio.workspace = true
 [dev-dependencies]
 nano-checkpoint.workspace = true
 nano-runtime.workspace = true
-nano-stream.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]

@@ -139,7 +139,10 @@ impl std::fmt::Debug for AgentTool {
 
 /// Maps a node-facing nested invoke failure onto [`NodeError`].
 pub fn nested_node_error(error: GraphError) -> NodeError {
-    NodeError::failed(error.to_string())
+    match error {
+        GraphError::NodeCancelled { .. } => NodeError::Cancelled,
+        other => NodeError::failed(other.to_string()),
+    }
 }
 
 fn default_parameters() -> Value {

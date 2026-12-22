@@ -1,10 +1,25 @@
 //! Session stream envelopes with monotonic seq and provisional/committed flags.
 
-use nano_stream::{StreamHandle, StreamPart};
+use nano_stream::{CancellationToken, StreamHandle, StreamPart};
 use nano_types::{Result, StreamEnvelope};
+use serde_json::Value;
 
 use crate::canonical::sha256_hex;
 use crate::clock::Clock;
+use crate::journal::SessionBinding;
+use crate::run::ActiveRunGuard;
+use crate::session::Session;
+
+pub(crate) struct StreamTurnCompletion {
+    pub(crate) session: Session,
+    pub(crate) tracked: bool,
+    pub(crate) run_id: String,
+    pub(crate) submission_id: String,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) request_hash: String,
+    pub(crate) previous_binding: Option<SessionBinding>,
+    pub(crate) guard: ActiveRunGuard,
+}
 
 /// Wraps graph [`StreamPart`] values in [`StreamEnvelope`] records.
 pub struct EnvelopeStream {
@@ -15,6 +30,9 @@ pub struct EnvelopeStream {
     attempt_id: Option<String>,
     next_seq: u64,
     clock_now_ms: u64,
+    completion: Option<StreamTurnCompletion>,
+    finalized: bool,
+    terminal: Option<Result<Value>>,
 }
 
 impl EnvelopeStream {
@@ -35,12 +53,20 @@ impl EnvelopeStream {
             attempt_id,
             next_seq: last_seq.saturating_add(1),
             clock_now_ms: clock.now_ms(),
+            completion: None,
+            finalized: false,
+            terminal: None,
         }
     }
 
     /// Attaches the stable public run identifier to every emitted envelope.
     pub fn with_run_id(mut self, run_id: Option<String>) -> Self {
         self.run_id = run_id;
+        self
+    }
+
+    pub(crate) fn with_turn_completion(mut self, completion: StreamTurnCompletion) -> Self {
+        self.completion = Some(completion);
         self
     }
 
@@ -54,20 +80,108 @@ impl EnvelopeStream {
         self.next_seq.saturating_sub(1)
     }
 
+    /// Requests cancellation of the underlying graph run.
+    pub fn cancel(&self) -> bool {
+        self.inner.cancel()
+    }
+
+    /// Returns the shared cancellation token for this stream.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        self.inner.cancel_token()
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
     /// Yields the next enveloped event.
+    ///
+    /// When the event channel closes, the completion future is awaited and the
+    /// terminal result (including completed-turn recording or binding restore)
+    /// is finalized before `None` is returned. Call [`finish`](Self::finish)
+    /// to observe whether the run was done, cancelled, or failed.
     pub async fn next(&mut self) -> Option<StreamEnvelope> {
-        let part = self.inner.next().await?;
+        let part = match self.inner.next().await {
+            Some(part) => part,
+            None => {
+                let _ = self.finalize_once().await;
+                return None;
+            }
+        };
         Some(self.wrap(part))
     }
 
     /// Collects every envelope and the final state.
-    pub async fn collect(mut self) -> Result<(Vec<StreamEnvelope>, serde_json::Value)> {
+    pub async fn collect(mut self) -> Result<(Vec<StreamEnvelope>, Value)> {
         let mut events = Vec::new();
         while let Some(event) = self.next().await {
             events.push(event);
         }
-        let value = self.inner.finish().await?;
+        let value = self.finalize_once().await?;
         Ok((events, value))
+    }
+
+    /// Drains any remaining events and awaits the terminal result.
+    ///
+    /// Successful completion returns the final graph state; cancellation
+    /// returns [`nano_types::GraphError::NodeCancelled`]; failures return the
+    /// underlying graph error. The three cases are never collapsed into a
+    /// successful EOF.
+    pub async fn finish(mut self) -> Result<Value> {
+        self.finalize_once().await
+    }
+
+    async fn finalize_once(&mut self) -> Result<Value> {
+        if let Some(result) = self.terminal.take() {
+            self.finalized = true;
+            return result;
+        }
+        let result = self.inner.finish_in_place().await;
+        let outcome = self.apply_completion(result).await;
+        self.finalized = true;
+        self.terminal = Some(outcome.clone());
+        outcome
+    }
+
+    async fn apply_completion(&mut self, result: Result<Value>) -> Result<Value> {
+        let Some(completion) = self.completion.take() else {
+            return result;
+        };
+        let StreamTurnCompletion {
+            session,
+            tracked,
+            run_id,
+            submission_id,
+            idempotency_key,
+            request_hash,
+            previous_binding,
+            guard,
+        } = completion;
+        let outcome = match result {
+            Ok(value) => match session
+                .complete_stream_turn(
+                    &run_id,
+                    &submission_id,
+                    idempotency_key,
+                    &request_hash,
+                    tracked,
+                )
+                .await
+            {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = session.restore_binding(previous_binding).await;
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                let _ = session.restore_binding(previous_binding).await;
+                Err(error)
+            }
+        };
+        drop(guard);
+        outcome
     }
 
     fn wrap(&mut self, part: StreamPart) -> StreamEnvelope {
@@ -85,6 +199,29 @@ impl EnvelopeStream {
             part,
         )
         .with_run_id(self.run_id.clone())
+    }
+}
+
+impl Drop for EnvelopeStream {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.inner.cancel();
+        if let Some(completion) = self.completion.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let StreamTurnCompletion {
+                    session,
+                    previous_binding,
+                    guard,
+                    ..
+                } = completion;
+                let _ = session.restore_binding(previous_binding).await;
+                drop(guard);
+            });
+        }
     }
 }
 

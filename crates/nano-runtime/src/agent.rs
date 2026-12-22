@@ -46,6 +46,7 @@ use crate::profile::RuntimeProfile;
 use crate::prompt::build_harness_prompt;
 use crate::provenance::{ContentSource, MEMORY_CORPUS_KEY};
 use crate::reviewer::Reviewer;
+use crate::run::ActiveRuns;
 use crate::state::{HarnessState, MessageDelta, MessageRecord, UsageTotals};
 use crate::subagent::SubAgentManager;
 use crate::trace::{TraceEvent, TraceEventKind, TraceStatus, TraceUsage};
@@ -572,6 +573,7 @@ impl DeepAgentBuilder {
             definition_hash,
             definition,
             runtime_profile_hash,
+            active_runs: Arc::new(ActiveRuns::new()),
             environment: self.environment,
             principal: self.principal,
             max_steps: self.max_steps,
@@ -593,6 +595,7 @@ pub struct DeepAgent {
     definition_hash: String,
     definition: AgentDefinition,
     runtime_profile_hash: Option<String>,
+    active_runs: Arc<ActiveRuns>,
     environment: Option<Environment>,
     principal: crate::builtin::Principal,
     max_steps: usize,
@@ -604,6 +607,10 @@ impl DeepAgent {
     /// Returns the compiled graph.
     pub fn graph(&self) -> &CompiledGraph<HarnessState> {
         &self.graph
+    }
+
+    pub(crate) fn active_runs(&self) -> &Arc<ActiveRuns> {
+        &self.active_runs
     }
 
     /// Returns the attached checkpointer.
@@ -872,6 +879,8 @@ impl AgentRuntime {
         {
             Ok(output) => output,
             Err(error) => {
+                let cancelled = ctx.is_cancelled()
+                    || error.error_code() == nano_types::ErrorCode::NodeCancelled;
                 let finished_at_ms = self.clock.now_ms();
                 let mut event = TraceEvent::started(
                     TraceEventKind::Model,
@@ -879,7 +888,11 @@ impl AgentRuntime {
                     session_id.clone(),
                     finished_at_ms,
                 );
-                event.status = TraceStatus::Failed;
+                event.status = if cancelled {
+                    TraceStatus::Cancelled
+                } else {
+                    TraceStatus::Failed
+                };
                 if !state.submission_id.is_empty() {
                     event.submission_id = Some(state.submission_id.clone());
                 }
@@ -889,11 +902,19 @@ impl AgentRuntime {
                 event.attributes = json!({
                     "provider": self.model.definition_provider(),
                     "model": self.model.definition_model_name(),
-                    "error_code": error.error_code().as_str(),
+                    "error_code": if cancelled {
+                        "NODE_CANCELLED"
+                    } else {
+                        error.error_code().as_str()
+                    },
                     "usage_state": "unknown",
                 });
                 self.record_trace(event).await;
-                return Err(NodeError::failed(error.to_string()));
+                return if cancelled {
+                    Err(NodeError::Cancelled)
+                } else {
+                    Err(NodeError::failed(error.to_string()))
+                };
             }
         };
         let model_finished_at_ms = self.clock.now_ms();
@@ -1346,6 +1367,9 @@ impl AgentRuntime {
                                     Err(NodeError::Interrupted(interrupt)) => {
                                         return Err(NodeError::Interrupted(interrupt));
                                     }
+                                    Err(NodeError::Cancelled) => {
+                                        return Err(NodeError::Cancelled);
+                                    }
                                     Err(error) => {
                                         let output = ToolOutput::error(error.to_string());
                                         self.finish_or_unknown(&identity, &call_mut, output).await
@@ -1364,6 +1388,7 @@ impl AgentRuntime {
                         Err(NodeError::Interrupted(interrupt)) => {
                             return Err(NodeError::Interrupted(interrupt));
                         }
+                        Err(NodeError::Cancelled) => return Err(NodeError::Cancelled),
                         Err(error) => return Err(error),
                     }
                 }

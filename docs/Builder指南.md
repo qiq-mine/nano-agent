@@ -192,6 +192,31 @@ if let Some(record) = unknown.first() {
 
 Audit 是 append-only ledger；执行前 audit/intent 写入失败会返回 `AUDIT_WRITE_FAILED` 并阻断副作用。`Session::run_intake_eval` 在真实 session 上运行 20 题并绑定真实 turn/trace 事件；`Session::eval_runs` / `eval_run` 读取结果。
 
+### 3.4 取消与 RunHandle（R04）
+
+- 图/引擎层使用 `nano_stream::CancellationToken`：`Engine::invoke_with_cancel(input, config, &token)` / `Engine::stream_with_cancel(..., &token)`（`CompiledGraph` 有同名转发），或通过 `StreamWriter::with_cancel_token` 传入。`NodeContext::cancel_token()`/`is_cancelled()` 与 `ModelContext::cancel_token()` 暴露同一 token；`StreamWriter` 默认新建未取消 token，旧 API 签名保持兼容。
+- 取消会中止同 super-step 的可取消任务、丢弃在途节点/模型 HTTP future、跳过后续 node，并返回 `GraphError::NodeCancelled { node }`（`NODE_CANCELLED`）；不会写入半成品 super-step，之前已提交的 checkpoint 保留。`StreamHandle::cancel()`/`EnvelopeStream::cancel()` 可主动取消；未等待完成的 stream handle 被 drop 也会取消。消费流后请用 `collect()`/`finish()`（或 `next()` 到 EOF 后 `finish()`）观察 done/cancelled/failed，成功流才会记录 completed turn。
+- 会话层提供可取消句柄：
+
+```rust
+use nano_agent::runtime::{RunOutcome, TurnIdentity};
+
+let handle = session
+    .start_send_with_identity("hello", TurnIdentity::new().with_run_id("run-1"))
+    .await?;
+// 另一个任务/请求可调用 session.cancel_run("run-1") 或 session.cancel_active_runs(None)
+let outcome = handle.wait().await;
+match outcome {
+    RunOutcome::Done(state) => { /* 已提交状态 */ }
+    RunOutcome::Cancelled(error) => { /* error_code() == NODE_CANCELLED */ }
+    RunOutcome::Failed(error) => { /* 非取消错误 */ }
+}
+```
+
+- 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
+- 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
+- 当前边界：工具/HostExec、MCP、sandbox、子 Agent 取消由 R05a—R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+
 ## 4. Provider 与凭据
 
 - 配置只保存 `ProviderConfig` 与 `CredentialRef`；`SecretValue` 的 `Debug`/`Display`/序列化输出固定为 `***`。
@@ -333,8 +358,8 @@ let middleware = SkillsMiddleware::governed(backend, vec!["skills".into()], regi
 
 ### 8.1 嵌入或 API/worker 分离
 
-- 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, send_with_identity, stream_with_identity, pending_interactions, respond, ...}`。调用方需要幂等重试或稳定 run 名称时使用 `TurnIdentity::new().with_idempotency_key("key")`（或 `.with_run_id("run-...")`）；同 key 同输入重试返回已提交状态，不重跑模型/工具。
-- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。执行期间 worker 后台心跳自动续租（默认间隔 `lease_ms/3`，可用 `with_lease_ms`/`with_heartbeat_interval_ms` 调整，TTL 使用注入的 `Clock`），完成/失败前停止心跳；lease 被其他 worker 抢占后旧 worker 会收到 `subscribe_lease_lost()` 广播的 `LeaseLost`，且不能提交结果。同一 session 的写 turn（`Turn`/`ApprovalResponse`）按持久化入队顺序单飞，同一 session 的后续 turn 保持 queued 直到前一个完成/失败释放或过期重领；不同 session 可由多个 worker 并发执行，`Cancel`/`Reconcile` 不被活动写 turn 阻塞。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
+- 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, send_with_identity, stream_with_identity, start_send_with_identity, cancel_run, pending_interactions, respond, ...}`。调用方需要幂等重试或稳定 run 名称时使用 `TurnIdentity::new().with_idempotency_key("key")`（或 `.with_run_id("run-...")`）；同 key 同输入重试返回已提交状态，不重跑模型/工具。需要主动取消或区分终态时使用 `start_send*` + `RunHandle`（见 §3.4）。
+- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。执行期间 worker 后台心跳自动续租（默认间隔 `lease_ms/3`，可用 `with_lease_ms`/`with_heartbeat_interval_ms` 调整，TTL 使用注入的 `Clock`），完成/失败前停止心跳；lease 被其他 worker 抢占后旧 worker 会收到 `subscribe_lease_lost()` 广播的 `LeaseLost`，且不能提交结果。同一 session 的写 turn（`Turn`/`ApprovalResponse`）按持久化入队顺序单飞，同一 session 的后续 turn 保持 queued 直到前一个完成/失败释放或过期重领；不同 session 可由多个 worker 并发执行，`Cancel`/`CancelRun`/`Reconcile` 不被活动写 turn 阻塞；`ServiceApi::submit_cancel_run` 入队的 `CancelRun` job 可取消指定 `run_id` 或该 session 全部活动 run。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
 - 本仓库不负责终端用户认证与 ownership 分配；应用必须在调用 service 前完成认证并传入 verified `Principal`。
 
 ### 8.2 HTTP/SSE
@@ -354,7 +379,7 @@ let server = http.bind("127.0.0.1:8787").await?;
 println!("{}", server.base_url());
 ```
 
-端点包括 `GET /health`、`POST/GET /sessions`、`POST /sessions/:id/messages`、`POST /sessions/:id/stream`（SSE `StreamEnvelope`）、`GET pending` / `POST respond` / `POST cancel`、`GET audit/trace/eval`、`POST eval`、`POST reconcile`、`GET/POST /environments`（含 provision/stop）。错误统一 `{ code, message }` 并映射既有 `ErrorCode`；应用在 `x-nano-principal-id`（及可选 kind/display-name）头或 `POST /sessions` body 中提供 verified principal。完整 schema、状态码表格与 SSE 帧格式见 [服务HTTP接口.md](服务HTTP接口.md)。
+端点包括 `GET /health`、`POST/GET /sessions`、`POST /sessions/:id/messages`、`POST /sessions/:id/stream`（SSE `StreamEnvelope`）、`GET pending` / `POST respond` / `POST cancel`（可取消 pending interaction 或指定/全部活动 run）、`GET audit/trace/eval`、`POST eval`、`POST reconcile`、`GET/POST /environments`（含 provision/stop）。客户端断开 SSE 或 messages 连接会取消对应后台 run。错误统一 `{ code, message }` 并映射既有 `ErrorCode`；应用在 `x-nano-principal-id`（及可选 kind/display-name）头或 `POST /sessions` body 中提供 verified principal。完整 schema、状态码表格与 SSE 帧格式见 [服务HTTP接口.md](服务HTTP接口.md)。
 
 TypeScript 客户端零运行时依赖：
 

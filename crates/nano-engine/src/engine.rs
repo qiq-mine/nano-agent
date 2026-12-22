@@ -15,8 +15,8 @@ use nano_checkpoint::{
 };
 use nano_store::Store;
 use nano_stream::{
-    CheckpointPayload, DebugEvent, DebugEventKind, StreamHandle, StreamMode, StreamModes,
-    StreamWriter, TaskPayload, TaskResultPayload, stream_channel,
+    CancellationToken, CheckpointPayload, DebugEvent, DebugEventKind, StreamHandle, StreamMode,
+    StreamModes, StreamWriter, TaskPayload, TaskResultPayload, stream_channel,
 };
 use nano_types::constants::{INTERRUPT, is_reserved_node_name};
 use nano_types::{
@@ -483,6 +483,7 @@ struct TaskResources {
     config: RunnableConfig,
     step: usize,
     writer: StreamWriter,
+    cancel_token: CancellationToken,
     cache: Option<Arc<dyn Cache>>,
     store: Option<Arc<dyn Store>>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
@@ -580,7 +581,25 @@ impl Engine {
         self.run(input.into(), config, &writer).await
     }
 
+    /// Invokes the graph with an explicit cancellation token.
+    ///
+    /// Cancellation stops tasks at cooperative boundaries, drops in-flight node
+    /// futures (including model HTTP requests), and returns
+    /// [`GraphError::NodeCancelled`]. Already committed checkpoints are kept.
+    pub async fn invoke_with_cancel(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        cancel_token: &CancellationToken,
+    ) -> Result<Value> {
+        let writer = StreamWriter::noop().with_cancel_token(cancel_token.clone());
+        self.run(input.into(), config, &writer).await
+    }
+
     /// Invokes the graph while emitting stream events through `writer`.
+    ///
+    /// The writer's [`CancellationToken`] (see
+    /// [`StreamWriter::with_cancel_token`]) controls cancellation.
     pub async fn invoke_with_writer(
         &self,
         input: impl Into<GraphInput>,
@@ -596,21 +615,42 @@ impl Engine {
     /// commands as [`invoke`](Self::invoke). The returned handle yields
     /// [`nano_types::StreamPart`] values and resolves its final state
     /// through [`StreamHandle::collect`] or [`StreamHandle::finish`].
+    ///
+    /// Dropping or calling [`StreamHandle::cancel`] cancels the background run.
     pub async fn stream(
         &self,
         input: impl Into<GraphInput>,
         config: &RunnableConfig,
         modes: impl Into<StreamModes>,
     ) -> Result<StreamHandle> {
+        let cancel_token = CancellationToken::new();
+        self.stream_with_cancel(input, config, modes, &cancel_token)
+            .await
+    }
+
+    /// Streams a graph run sharing an explicit cancellation token.
+    pub async fn stream_with_cancel(
+        &self,
+        input: impl Into<GraphInput>,
+        config: &RunnableConfig,
+        modes: impl Into<StreamModes>,
+        cancel_token: &CancellationToken,
+    ) -> Result<StreamHandle> {
         let input = input.into();
         let (writer, receiver) = stream_channel(modes);
+        let cancel_token = cancel_token.clone();
+        let writer = writer.with_cancel_token(cancel_token.clone());
         let engine = self.clone();
         let config = config.clone();
         let task_writer = writer.clone();
         drop(writer);
         let completion =
             tokio::spawn(async move { engine.run(input, &config, &task_writer).await });
-        Ok(StreamHandle::new(receiver, completion))
+        Ok(StreamHandle::new_with_cancel(
+            receiver,
+            completion,
+            cancel_token,
+        ))
     }
 
     async fn run(
@@ -619,6 +659,10 @@ impl Engine {
         config: &RunnableConfig,
         writer: &StreamWriter,
     ) -> Result<Value> {
+        let cancel_token = writer.cancel_token().clone();
+        if cancel_token.is_cancelled() {
+            return Err(run_cancelled());
+        }
         let (input_values, command) = match input {
             GraphInput::Values(values) => (Some(values), None),
             GraphInput::Command(command) => {
@@ -877,6 +921,14 @@ impl Engine {
             if tasks.is_empty() {
                 break;
             }
+            if cancel_token.is_cancelled() {
+                return Err(GraphError::NodeCancelled {
+                    node: tasks
+                        .first()
+                        .map(|task| task.node.to_string())
+                        .unwrap_or_else(|| RUN_CANCELLED_NODE.to_owned()),
+                });
+            }
 
             let before_tasks: Vec<crate::schedule::PreparedTask> = tasks
                 .iter()
@@ -950,9 +1002,13 @@ impl Engine {
                     &latest_config,
                     step,
                     writer,
+                    &cancel_token,
                     &resume_history,
                 )
                 .await?;
+            if cancel_token.is_cancelled() {
+                return Err(run_cancelled());
+            }
 
             let mut writes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             let mut pending_tasks: Vec<PendingTaskRecord> = Vec::new();
@@ -1374,6 +1430,7 @@ impl Engine {
         Ok(tasks)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tasks(
         &self,
         mut tasks: Vec<crate::schedule::PreparedTask>,
@@ -1381,12 +1438,29 @@ impl Engine {
         config: &RunnableConfig,
         step: usize,
         writer: &StreamWriter,
+        cancel_token: &CancellationToken,
         resume_history: &BTreeMap<String, Vec<Value>>,
     ) -> Result<Vec<TaskResult>> {
         tasks.sort_by(|left, right| left.id.cmp(&right.id));
+        let cancellation_node = tasks
+            .first()
+            .map(|task| task.node.to_string())
+            .unwrap_or_else(|| RUN_CANCELLED_NODE.to_owned());
+        if cancel_token.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: cancellation_node,
+            });
+        }
         let semaphore = Arc::new(Semaphore::new(self.definition.max_concurrency));
         let mut join_set = JoinSet::new();
+        let mut started: Vec<(String, NodeId)> = Vec::with_capacity(tasks.len());
         for task in tasks {
+            if cancel_token.is_cancelled() {
+                join_set.abort_all();
+                return Err(GraphError::NodeCancelled {
+                    node: cancellation_node,
+                });
+            }
             let spec = self
                 .definition
                 .nodes
@@ -1405,6 +1479,7 @@ impl Engine {
             );
             let task_id = task.id.clone();
             let task_node = task.node.clone();
+            started.push((task_id.clone(), task_node.clone()));
             let resume_values = resume_history.get(&task.id).cloned().unwrap_or_default();
             let state = Arc::clone(&state);
             let semaphore = Arc::clone(&semaphore);
@@ -1412,6 +1487,7 @@ impl Engine {
                 config: config.clone(),
                 step,
                 writer: writer.clone(),
+                cancel_token: cancel_token.clone(),
                 cache: self.cache.clone(),
                 store: self.store.clone(),
                 checkpointer: self.checkpointer.clone(),
@@ -1427,7 +1503,27 @@ impl Engine {
 
         let mut outcomes = Vec::new();
         let mut first_error = None;
-        while let Some(joined) = join_set.join_next().await {
+        let mut cancel_triggered = false;
+        loop {
+            let joined = if first_error.is_some() {
+                join_set.join_next().await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel_token.cancelled() => {
+                        cancel_triggered = true;
+                        first_error = Some(GraphError::NodeCancelled {
+                            node: cancellation_node.clone(),
+                        });
+                        join_set.abort_all();
+                        continue;
+                    }
+                    joined = join_set.join_next() => joined,
+                }
+            };
+            let Some(joined) = joined else {
+                break;
+            };
             match joined {
                 Ok((id, node, result)) => {
                     if let Err(error) = &result
@@ -1439,17 +1535,19 @@ impl Engine {
                     outcomes.push((id, node, result));
                 }
                 Err(join_error) => {
-                    if first_error.is_none() {
+                    if !cancel_triggered && first_error.is_none() {
                         first_error = Some(GraphError::Internal(format!(
                             "task join error: {join_error}"
                         )));
+                        join_set.abort_all();
                     }
-                    join_set.abort_all();
                 }
             }
         }
 
         outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+        let completed_ids: BTreeSet<String> =
+            outcomes.iter().map(|(id, _, _)| id.clone()).collect();
         let mut results = Vec::new();
         for (id, node, outcome) in outcomes {
             match outcome {
@@ -1480,6 +1578,27 @@ impl Engine {
                         },
                     );
                 }
+            }
+        }
+        if cancel_triggered {
+            for (id, node) in &started {
+                if completed_ids.contains(id) {
+                    continue;
+                }
+                let error = GraphError::NodeCancelled {
+                    node: node.to_string(),
+                };
+                emit_task_finished(
+                    writer,
+                    step,
+                    TaskResultPayload {
+                        id: id.clone(),
+                        name: node.clone(),
+                        error: Some(error.to_string()),
+                        interrupts: Vec::new(),
+                        result: BTreeMap::new(),
+                    },
+                );
             }
         }
         if let Some(error) = first_error {
@@ -1762,10 +1881,16 @@ async fn execute_task(
         config,
         step,
         writer,
+        cancel_token,
         cache,
         store,
         checkpointer,
     } = resources;
+    if cancel_token.is_cancelled() {
+        return Err(GraphError::NodeCancelled {
+            node: spec.name.to_string(),
+        });
+    }
     let cache_plan = if !task.resumed && resume_values.is_empty() {
         match (spec.cache.as_ref(), cache.as_ref()) {
             (Some(policy), Some(cache)) => {
@@ -1799,6 +1924,11 @@ async fn execute_task(
         .max(1);
     let mut attempt = 1u32;
     loop {
+        if cancel_token.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: spec.name.to_string(),
+            });
+        }
         let heartbeat = Heartbeat::new();
         let ctx = NodeContext {
             node: task.node.clone(),
@@ -1809,6 +1939,7 @@ async fn execute_task(
             send_arg: task.send_arg.clone(),
             resumed: task.resumed,
             writer: writer.clone(),
+            cancel_token: cancel_token.clone(),
             heartbeat: heartbeat.clone(),
             resume_values: Arc::new(resume_values.clone()),
             interrupt_calls: Arc::new(AtomicUsize::new(0)),
@@ -1818,9 +1949,21 @@ async fn execute_task(
             cache: cache.clone(),
         };
         let call = spec.runnable.call(&ctx, task.input.clone());
-        let outcome = call_with_timeout(&spec.name, spec.timeout.as_ref(), &heartbeat, call).await;
+        let outcome = call_with_timeout(
+            &spec.name,
+            spec.timeout.as_ref(),
+            &heartbeat,
+            &cancel_token,
+            call,
+        )
+        .await;
         match outcome {
             Ok(Ok(output)) => {
+                if cancel_token.is_cancelled() {
+                    return Err(GraphError::NodeCancelled {
+                        node: spec.name.to_string(),
+                    });
+                }
                 if output.interrupts.is_empty()
                     && let Some(plan) = &cache_plan
                 {
@@ -1838,7 +1981,17 @@ async fn execute_task(
                     output: NodeOutput::new().with_interrupt(interrupt),
                 });
             }
+            Ok(Err(NodeError::Cancelled)) => {
+                return Err(GraphError::NodeCancelled {
+                    node: spec.name.to_string(),
+                });
+            }
             Ok(Err(NodeError::Failed(message))) => {
+                if cancel_token.is_cancelled() {
+                    return Err(GraphError::NodeCancelled {
+                        node: spec.name.to_string(),
+                    });
+                }
                 if attempt >= max_attempts {
                     return Err(GraphError::Internal(format!(
                         "node `{}` failed after {attempt} attempt(s): {message}",
@@ -1847,6 +2000,11 @@ async fn execute_task(
                 }
             }
             Err(timeout_error) => {
+                if cancel_token.is_cancelled() {
+                    return Err(GraphError::NodeCancelled {
+                        node: spec.name.to_string(),
+                    });
+                }
                 if attempt >= max_attempts {
                     return Err(timeout_error);
                 }
@@ -1855,7 +2013,15 @@ async fn execute_task(
         if let Some(policy) = spec.retry.as_ref() {
             let delay = retry_delay(policy, attempt);
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = cancel_token.cancelled() => {
+                        return Err(GraphError::NodeCancelled {
+                            node: spec.name.to_string(),
+                        });
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         }
         attempt += 1;
@@ -1866,6 +2032,7 @@ async fn call_with_timeout<F>(
     node: &NodeId,
     policy: Option<&TimeoutPolicy>,
     heartbeat: &Heartbeat,
+    cancel_token: &CancellationToken,
     future: F,
 ) -> Result<NodeResult<NodeOutput>>
 where
@@ -1878,9 +2045,6 @@ where
         ),
         None => (None, None),
     };
-    if run_limit.is_none() && idle_limit.is_none() {
-        return Ok(future.await);
-    }
     let started = tokio::time::Instant::now();
     tokio::pin!(future);
     let run_future = async {
@@ -1904,7 +2068,13 @@ where
         }
     };
     tokio::pin!(idle_future);
+    let cancel_future = cancel_token.cancelled();
+    tokio::pin!(cancel_future);
     tokio::select! {
+        biased;
+        () = &mut cancel_future => Err(GraphError::NodeCancelled {
+            node: node.to_string(),
+        }),
         result = &mut future => Ok(result),
         () = &mut run_future => Err(GraphError::NodeTimeout {
             node: node.to_string(),
@@ -1916,6 +2086,14 @@ where
             kind: TimeoutKind::Idle,
             elapsed_ms: elapsed_ms(started),
         }),
+    }
+}
+
+const RUN_CANCELLED_NODE: &str = "run";
+
+fn run_cancelled() -> GraphError {
+    GraphError::NodeCancelled {
+        node: RUN_CANCELLED_NODE.to_owned(),
     }
 }
 

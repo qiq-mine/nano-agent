@@ -21,6 +21,8 @@ pub enum NodeError {
     Failed(String),
     /// The node paused execution and raised an interrupt.
     Interrupted(Interrupt),
+    /// The node stopped cooperatively because the run was cancelled.
+    Cancelled,
 }
 
 impl NodeError {
@@ -33,6 +35,11 @@ impl NodeError {
     pub const fn interrupted(interrupt: Interrupt) -> Self {
         Self::Interrupted(interrupt)
     }
+
+    /// Creates a cancellation error for cooperative node cancellation.
+    pub const fn cancelled() -> Self {
+        Self::Cancelled
+    }
 }
 
 impl fmt::Display for NodeError {
@@ -40,6 +47,7 @@ impl fmt::Display for NodeError {
         match self {
             Self::Failed(message) => f.write_str(message),
             Self::Interrupted(_) => f.write_str("node interrupted"),
+            Self::Cancelled => f.write_str("node cancelled"),
         }
     }
 }

@@ -131,7 +131,8 @@ async fn compact(
         )));
     }
     let node = NodeId::from("summarize");
-    let writer = StreamWriter::noop();
+    let writer =
+        StreamWriter::noop().with_cancel_token(ctx.node_ctx.writer().cancel_token().clone());
     let model_ctx = ModelContext {
         node: &node,
         tools: &[],

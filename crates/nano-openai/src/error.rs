@@ -32,6 +32,9 @@ pub enum OpenAiError {
     /// Upstream returned a 2xx response without the expected choice or embedding data.
     #[error("openai empty response: {0}")]
     EmptyResponse(String),
+    /// The request or stream was cancelled cooperatively by the caller.
+    #[error("openai request cancelled")]
+    Cancelled,
 }
 
 impl OpenAiError {
@@ -54,7 +57,8 @@ impl OpenAiError {
             Self::InvalidConfig(_)
             | Self::ForbiddenAddress(_)
             | Self::Decode(_)
-            | Self::EmptyResponse(_) => false,
+            | Self::EmptyResponse(_)
+            | Self::Cancelled => false,
         }
     }
 }
@@ -64,6 +68,9 @@ impl From<OpenAiError> for GraphError {
         match error {
             OpenAiError::InvalidConfig(msg) => Self::InvalidPolicy(msg),
             OpenAiError::Decode(msg) => Self::Serialization(msg),
+            OpenAiError::Cancelled => Self::NodeCancelled {
+                node: "model".into(),
+            },
             other => Self::Internal(other.to_string()),
         }
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nano_engine::{NodeContext, NodeError, NodeFn, NodeOutput, NodeResult, NodeSpec};
 use nano_graph::GraphState;
-use nano_stream::StreamWriter;
+use nano_stream::{CancellationToken, StreamWriter};
 use nano_types::{NodeId, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,6 +138,18 @@ pub struct ModelContext<'a> {
     pub writer: &'a StreamWriter,
 }
 
+impl ModelContext<'_> {
+    /// Returns the run's cooperative cancellation token.
+    ///
+    /// The token is carried by [`StreamWriter`] so existing model context
+    /// construction stays source compatible. HTTP providers select on it while
+    /// connecting, reading response bodies/SSE chunks, and waiting between
+    /// retry attempts.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        self.writer.cancel_token()
+    }
+}
+
 /// Asynchronous conversational model.
 #[async_trait]
 pub trait ChatModel: Send + Sync {
@@ -268,11 +280,17 @@ impl NodeFn for ModelNode {
             tools: &tools,
             writer: ctx.writer(),
         };
-        let response = self
+        let response = match self
             .model
             .invoke_with_context(&state.messages, &model_ctx)
             .await
-            .map_err(|error| NodeError::failed(error.to_string()))?;
+        {
+            Ok(response) => response,
+            Err(error) if error.error_code() == nano_types::ErrorCode::NodeCancelled => {
+                return Err(NodeError::Cancelled);
+            }
+            Err(error) => return Err(NodeError::failed(error.to_string())),
+        };
         Ok(NodeOutput::update("messages", json!(response)))
     }
 }

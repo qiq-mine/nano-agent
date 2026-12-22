@@ -36,6 +36,7 @@ async fn start(agent: nano_agent::runtime::DeepAgent) -> Result<(), Box<dyn std:
 `ServiceApi` 仍可用于异步 job 队列（见 #78 / `crates/nano-service/tests/service.rs`）。
 本 HTTP API 直接在已校验 ownership 的 `Session` 上执行同步读写（与队列入口统一属于 R08）；
 SSE 使用 `Session::stream_with_identity`，每条事件持久化 `last_stream_seq` 以支持重连序列延续。
+R04 起客户端断开 SSE 或在 messages 响应前断开连接会取消对应后台 run（`NODE_CANCELLED`）；主动取消见 `POST /sessions/:id/cancel`。
 messages/stream 支持 R01 幂等键与稳定 `run_id`，见下文"幂等与 run identity"。
 
 ## 主体与 ownership
@@ -104,7 +105,7 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 | 缺少/无效主体 | 401 | `POLICY_DENIED` |
 | ownership 不匹配、policy/hard-floor 拒绝 | 403 | `POLICY_DENIED` / `HARD_FLOOR_DENIED` |
 | session/environment/job 不存在 | 404 | `TASK_NOT_FOUND` |
-| 审批/question 错误、definition 冲突、reconcile/unknown 冲突、幂等/run 冲突、重复 stream | 409 | 对应 `ErrorCode`（含 `IDEMPOTENCY_CONFLICT` / `RUN_CONFLICT` / `IDEMPOTENCY_IN_PROGRESS` / `IDEMPOTENCY_REPLAY_UNAVAILABLE`） |
+| 审批/question 错误、definition 冲突、reconcile/unknown 冲突、幂等/run 冲突、重复 stream、活动 run 被取消 | 409 | 对应 `ErrorCode`（含 `IDEMPOTENCY_CONFLICT` / `RUN_CONFLICT` / `IDEMPOTENCY_IN_PROGRESS` / `IDEMPOTENCY_REPLAY_UNAVAILABLE` / `NODE_CANCELLED`） |
 | JSON/参数/protocol 错误 | 400 | `SERIALIZATION` / `INVALID_GRAPH` 等 |
 | 内部/audit 写入失败 | 500 | `INTERNAL` / `AUDIT_WRITE_FAILED` |
 
@@ -212,6 +213,8 @@ data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-..
 `run_id = submission_id` 解释）。每条事件发送后会持久化 `last_stream_seq`，重连时新流从下一
 `seq` 继续；事件持久化与按 seq 重放仍待 S01/S03。`part` 沿用 `nano_types::StreamPart` 的 tagged JSON 结构。
 
+R04 起客户端断开连接（关闭 SSE 连接）会取消后台 graph/model 工作并恢复未完成的 session binding；成功完成才写入 completed turn。统一 succeeded/failed/cancelled/unknown SSE 终止帧由 S02 实现，因此当前连接取消/失败时仍可能以 EOF 结束，客户端不能把 EOF 当作成功；可通过 `GET /sessions/:id` 或后续 S02 终止帧确认终态。
+
 ### 审批与 question
 
 #### `GET /sessions/:id/pending`
@@ -273,8 +276,27 @@ question 响应：
 
 #### `POST /sessions/:id/cancel`
 
-请求 `{ "interaction_id": "..." }`（`approval_id` / `question_id` 兼容别名）。
-取消 pending approval 或 question，响应 `{ "session_id": "...", "interaction_id": "...", "cancelled": true }`。
+请求字段均可选：`{ "interaction_id": "..." }` 取消 pending approval 或 question
+（`approval_id` / `question_id` 兼容别名）；`{ "run_id": "..." }` 取消该 session 的活动
+run；`{}` 或只给 `run_id` 时取消匹配的活动 run（`run_id` 省略则取消该 session 全部活动 run）。
+两者同时提供时依次取消 interaction 与匹配 run。
+
+响应示例：
+
+```json
+{
+  "session_id": "s1",
+  "interaction_id": "interaction-...",
+  "run_id": "run-...",
+  "cancelled": true,
+  "active_runs_cancelled": 1
+}
+```
+
+`interaction_id` / `run_id` 仅在请求提供时出现；`cancelled` 表示至少取消了一个 interaction
+或活动 run，`active_runs_cancelled` 为本次新取消的活动 run 数。被取消的 messages 请求返回
+`409 NODE_CANCELLED`；旧请求只带 `interaction_id` 保持兼容行为。工具/MCP/sandbox/子 Agent
+的内部取消边界仍由后续 R05a—R05d 实现。
 
 ### 证据链
 

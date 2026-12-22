@@ -7,8 +7,8 @@ use nano_prebuilt::{
     ChatModel, Message, ModelContext, ModelOutput, ModelUsage, ProviderDiagnostics,
     ProviderUsageState, ToolCall, ToolDefinition,
 };
-use nano_stream::StreamMode;
-use nano_types::Result as GraphResult;
+use nano_stream::{CancellationToken, StreamMode};
+use nano_types::{GraphError, NodeId, Result as GraphResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -16,7 +16,8 @@ use crate::client::OpenAiClient;
 use crate::config::OpenAiConfig;
 use crate::error::OpenAiError;
 use crate::http::{
-    MAX_CHAT_BODY_BYTES, http_error_from_response, map_reqwest_error, read_bounded_body,
+    MAX_CHAT_BODY_BYTES, http_error_from_response_with_cancel, map_reqwest_error,
+    read_bounded_body_with_cancel,
 };
 use crate::sse::{SseEvent, SseParser};
 
@@ -175,19 +176,35 @@ pub enum ChatDelta {
 impl OpenAiClient {
     /// Sends a non-streaming `POST /chat/completions` request.
     pub async fn chat_completion(&self, req: &ChatRequest) -> Result<ChatResponse, OpenAiError> {
+        let cancel = CancellationToken::new();
+        self.chat_completion_with_cancel(req, &cancel).await
+    }
+
+    /// Sends a non-streaming `POST /chat/completions` request that observes
+    /// `cancel` while connecting, waiting for headers, or reading the body.
+    pub async fn chat_completion_with_cancel(
+        &self,
+        req: &ChatRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, OpenAiError> {
         let body = build_chat_request_body(req, self.config(), false)?;
-        let resp = self
+        if cancel.is_cancelled() {
+            return Err(OpenAiError::Cancelled);
+        }
+        let request = self
             .http()
             .post(self.config().chat_completions_url())
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+            .json(&body);
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(OpenAiError::Cancelled),
+            response = request.send() => response.map_err(map_reqwest_error)?,
+        };
         if !resp.status().is_success() {
-            return Err(http_error_from_response(resp).await);
+            return Err(http_error_from_response_with_cancel(resp, cancel).await);
         }
         let mut resp = resp;
-        let bytes = read_bounded_body(&mut resp, MAX_CHAT_BODY_BYTES).await?;
+        let bytes = read_bounded_body_with_cancel(&mut resp, MAX_CHAT_BODY_BYTES, cancel).await?;
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|err| OpenAiError::Decode(format!("invalid chat response JSON: {err}")))?;
         parse_chat_response(&payload)
@@ -201,29 +218,64 @@ impl OpenAiClient {
     pub async fn chat_completion_stream<F>(
         &self,
         req: &ChatRequest,
+        on_delta: F,
+    ) -> Result<ChatResponse, OpenAiError>
+    where
+        F: FnMut(ChatDelta),
+    {
+        let cancel = CancellationToken::new();
+        self.chat_completion_stream_with_cancel(req, &cancel, on_delta)
+            .await
+    }
+
+    /// Cancel-aware variant of [`chat_completion_stream`](Self::chat_completion_stream).
+    ///
+    /// Cancellation drops the in-flight HTTP request/stream and returns
+    /// [`OpenAiError::Cancelled`] instead of a partial response.
+    pub async fn chat_completion_stream_with_cancel<F>(
+        &self,
+        req: &ChatRequest,
+        cancel: &CancellationToken,
         mut on_delta: F,
     ) -> Result<ChatResponse, OpenAiError>
     where
         F: FnMut(ChatDelta),
     {
         let body = build_chat_request_body(req, self.config(), true)?;
-        let mut resp = self
+        if cancel.is_cancelled() {
+            return Err(OpenAiError::Cancelled);
+        }
+        let request = self
             .http()
             .post(self.config().chat_completions_url())
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+            .json(&body);
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(OpenAiError::Cancelled),
+            response = request.send() => response.map_err(map_reqwest_error)?,
+        };
+        let mut resp = resp;
         if !resp.status().is_success() {
-            return Err(http_error_from_response(resp).await);
+            return Err(http_error_from_response_with_cancel(resp, cancel).await);
         }
 
         let mut parser = SseParser::new();
         let mut accumulator = StreamAccumulator::default();
         let mut done = false;
 
-        while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(OpenAiError::Cancelled);
+            }
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(OpenAiError::Cancelled),
+                chunk = resp.chunk() => chunk.map_err(map_reqwest_error)?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             for event in parser.push(&chunk) {
                 match event {
                     SseEvent::Done => {
@@ -389,7 +441,10 @@ impl ChatModel for OpenAiChatModel {
         ctx: &ModelContext<'_>,
     ) -> GraphResult<ModelOutput> {
         let started = std::time::Instant::now();
-        let resp = self.complete(messages, ctx).await?;
+        let resp = self
+            .complete(messages, ctx)
+            .await
+            .map_err(|error| openai_graph_error(error, ctx.node))?;
         let mut output = build_model_output(resp);
         let usage_state = if output.usage.is_some() {
             ProviderUsageState::Known
@@ -432,9 +487,10 @@ impl OpenAiChatModel {
         let should_stream = self
             .force_stream
             .unwrap_or_else(|| ctx.writer.enabled(StreamMode::Messages));
+        let cancel = ctx.writer.cancel_token().clone();
 
         if !should_stream {
-            return self.client.chat_completion(&req).await;
+            return self.client.chat_completion_with_cancel(&req, &cancel).await;
         }
 
         let metadata = json!({
@@ -443,7 +499,7 @@ impl OpenAiChatModel {
         });
         let resp = self
             .client
-            .chat_completion_stream(&req, |delta| {
+            .chat_completion_stream_with_cancel(&req, &cancel, |delta| {
                 let chunk = match delta {
                     ChatDelta::Text(text) => json!({
                         "role": "assistant",
@@ -484,6 +540,15 @@ impl OpenAiChatModel {
             );
         }
         Ok(resp)
+    }
+}
+
+fn openai_graph_error(error: OpenAiError, node: &NodeId) -> GraphError {
+    match error {
+        OpenAiError::Cancelled => GraphError::NodeCancelled {
+            node: node.to_string(),
+        },
+        other => other.into(),
     }
 }
 

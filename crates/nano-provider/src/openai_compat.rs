@@ -9,6 +9,7 @@ use nano_openai::{ChatRequest, ChatResponse, OpenAiClient, OpenAiConfig, OpenAiE
 use nano_prebuilt::{
     ChatModel, Message, ModelContext, ModelOutput, ModelUsage, ProviderUsageState, ToolDefinition,
 };
+use nano_stream::CancellationToken;
 use nano_types::Result as GraphResult;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -99,6 +100,7 @@ impl OpenAiCompatible {
         &self,
         messages: &[Message],
         tools: Vec<ToolDefinition>,
+        cancel: &CancellationToken,
     ) -> Result<ModelOutput, ProviderError> {
         invoke_openai_chat(
             &self.client,
@@ -108,6 +110,7 @@ impl OpenAiCompatible {
             &self.secrets,
             messages,
             tools,
+            cancel,
         )
         .await
     }
@@ -139,6 +142,7 @@ pub(crate) fn build_openai_client(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_openai_chat(
     client: &OpenAiClient,
     provider_label: &'static str,
@@ -147,6 +151,7 @@ pub(crate) async fn invoke_openai_chat(
     secrets: &[String],
     messages: &[Message],
     tools: Vec<ToolDefinition>,
+    cancel: &CancellationToken,
 ) -> Result<ModelOutput, ProviderError> {
     let client = client.clone();
     let model_owned = model.to_owned();
@@ -154,18 +159,25 @@ pub(crate) async fn invoke_openai_chat(
     let tools = tools.to_vec();
     let secrets_owned = secrets.to_vec();
     let retry = retry.clone();
+    let retry_cancel = cancel.clone();
+    let operation_cancel = cancel.clone();
 
-    let (response, mut diagnostics) =
-        execute_with_retry(provider_label, model, &retry, move |_attempt| {
+    let (response, mut diagnostics) = execute_with_retry(
+        provider_label,
+        model,
+        &retry,
+        &retry_cancel,
+        move |_attempt| {
             let client = client.clone();
             let model = model_owned.clone();
             let messages = messages.clone();
             let tools = tools.clone();
             let secrets = secrets_owned.clone();
+            let cancel = operation_cancel.clone();
             async move {
                 let request = ChatRequest::new(model, messages).with_tools(tools);
                 let mut response = client
-                    .chat_completion(&request)
+                    .chat_completion_with_cancel(&request, &cancel)
                     .await
                     .map_err(|error| map_openai_error(provider_label, error, &secrets))?;
                 redact_message(&mut response.message, &secrets);
@@ -200,8 +212,9 @@ pub(crate) async fn invoke_openai_chat(
                     usage_state,
                 })
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     let response_model = response.model.clone();
     diagnostics.model = response_model.clone().unwrap_or_else(|| model.to_owned());
@@ -258,13 +271,18 @@ pub(crate) fn map_openai_error(
         OpenAiError::InvalidConfig(message) => {
             ProviderError::InvalidConfig(redact_text(&message, secrets))
         }
+        OpenAiError::Cancelled => ProviderError::Cancelled,
     }
 }
 
 #[async_trait]
 impl ChatModel for OpenAiCompatible {
     async fn invoke(&self, messages: &[Message]) -> GraphResult<Message> {
-        Ok(self.invoke_provider(messages, Vec::new()).await?.message)
+        let cancel = CancellationToken::new();
+        Ok(self
+            .invoke_provider(messages, Vec::new(), &cancel)
+            .await?
+            .message)
     }
 
     async fn invoke_with_context(
@@ -272,9 +290,11 @@ impl ChatModel for OpenAiCompatible {
         messages: &[Message],
         ctx: &ModelContext<'_>,
     ) -> GraphResult<Message> {
+        let cancel = ctx.writer.cancel_token().clone();
         Ok(self
-            .invoke_provider(messages, ctx.tools.to_vec())
-            .await?
+            .invoke_provider(messages, ctx.tools.to_vec(), &cancel)
+            .await
+            .map_err(|error| error.into_graph_with_node(Some(ctx.node)))?
             .message)
     }
 
@@ -283,9 +303,10 @@ impl ChatModel for OpenAiCompatible {
         messages: &[Message],
         ctx: &ModelContext<'_>,
     ) -> GraphResult<ModelOutput> {
-        self.invoke_provider(messages, ctx.tools.to_vec())
+        let cancel = ctx.writer.cancel_token().clone();
+        self.invoke_provider(messages, ctx.tools.to_vec(), &cancel)
             .await
-            .map_err(Into::into)
+            .map_err(|error| error.into_graph_with_node(Some(ctx.node)))
     }
 
     fn definition_provider(&self) -> &str {

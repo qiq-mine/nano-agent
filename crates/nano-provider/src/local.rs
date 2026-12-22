@@ -10,6 +10,7 @@ use nano_prebuilt::{
     ChatModel, FnModel, Message, ModelContext, ModelOutput, ProviderDiagnostics,
     ProviderUsageState, ToolDefinition,
 };
+use nano_stream::CancellationToken;
 use nano_types::Result as GraphResult;
 
 use crate::config::{ProviderConfig, ProviderKind};
@@ -141,6 +142,7 @@ impl LocalChatModel {
         &self,
         messages: &[Message],
         tools: Vec<ToolDefinition>,
+        cancel: &CancellationToken,
     ) -> Result<ModelOutput, ProviderError> {
         match &self.backend {
             LocalBackend::Http(http) => {
@@ -152,6 +154,7 @@ impl LocalChatModel {
                     &http.secrets,
                     messages,
                     tools,
+                    cancel,
                 )
                 .await
             }
@@ -167,7 +170,13 @@ impl ChatModel for LocalChatModel {
     async fn invoke(&self, messages: &[Message]) -> GraphResult<Message> {
         match &self.backend {
             LocalBackend::InProcess(model) => model.invoke(messages).await,
-            LocalBackend::Http { .. } => Ok(self.invoke_http(messages, Vec::new()).await?.message),
+            LocalBackend::Http { .. } => {
+                let cancel = CancellationToken::new();
+                Ok(self
+                    .invoke_http(messages, Vec::new(), &cancel)
+                    .await?
+                    .message)
+            }
         }
     }
 
@@ -178,10 +187,14 @@ impl ChatModel for LocalChatModel {
     ) -> GraphResult<Message> {
         match &self.backend {
             LocalBackend::InProcess(model) => model.invoke_with_context(messages, ctx).await,
-            LocalBackend::Http(_) => Ok(self
-                .invoke_http(messages, ctx.tools.to_vec())
-                .await?
-                .message),
+            LocalBackend::Http(_) => {
+                let cancel = ctx.writer.cancel_token().clone();
+                Ok(self
+                    .invoke_http(messages, ctx.tools.to_vec(), &cancel)
+                    .await
+                    .map_err(|error| error.into_graph_with_node(Some(ctx.node)))?
+                    .message)
+            }
         }
     }
 
@@ -218,10 +231,12 @@ impl ChatModel for LocalChatModel {
                 });
                 Ok(output)
             }
-            LocalBackend::Http(_) => self
-                .invoke_http(messages, ctx.tools.to_vec())
-                .await
-                .map_err(Into::into),
+            LocalBackend::Http(_) => {
+                let cancel = ctx.writer.cancel_token().clone();
+                self.invoke_http(messages, ctx.tools.to_vec(), &cancel)
+                    .await
+                    .map_err(|error| error.into_graph_with_node(Some(ctx.node)))
+            }
         }
     }
 

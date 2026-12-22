@@ -9,6 +9,7 @@ use nano_prebuilt::{
     ChatModel, Message, ModelContext, ModelOutput, ModelUsage, ProviderUsageState, ToolCall,
     ToolDefinition,
 };
+use nano_stream::CancellationToken;
 use nano_types::Result as GraphResult;
 use serde_json::{Value, json};
 
@@ -17,7 +18,7 @@ use crate::credential::{
     CredentialResolver, EnvCredentialResolver, SecretValue, redact_json_value, secret_strings,
 };
 use crate::error::ProviderError;
-use crate::http::{JsonResponse, build_http_client, send_for_json, sensitive_header};
+use crate::http::{JsonResponse, build_http_client, send_for_json_with_cancel, sensitive_header};
 use crate::retry::{AttemptSuccess, RetryPolicy, execute_with_retry};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -127,6 +128,7 @@ impl GeminiChatModel {
         &self,
         messages: &[Message],
         tools: Vec<ToolDefinition>,
+        cancel: &CancellationToken,
     ) -> Result<ModelOutput, ProviderError> {
         let body = Arc::new(build_request_body(messages, &tools));
         let endpoint = self.endpoint();
@@ -136,14 +138,21 @@ impl GeminiChatModel {
         let timeout = self.timeout;
         let model_for_diag = self.config.model.clone();
         let config_retry = self.retry_policy().clone();
+        let retry_cancel = cancel.clone();
+        let operation_cancel = cancel.clone();
 
-        let (parsed, mut diagnostics) =
-            execute_with_retry("gemini", &model_for_diag, &config_retry, move |_attempt| {
+        let (parsed, mut diagnostics) = execute_with_retry(
+            "gemini",
+            &model_for_diag,
+            &config_retry,
+            &retry_cancel,
+            move |_attempt| {
                 let client = client.clone();
                 let endpoint = endpoint.clone();
                 let body = Arc::clone(&body);
                 let credential = credential.clone();
                 let secrets = secrets.clone();
+                let cancel = operation_cancel.clone();
                 async move {
                     let request = client
                         .post(&endpoint)
@@ -152,7 +161,8 @@ impl GeminiChatModel {
                         .header(reqwest::header::ACCEPT, "application/json")
                         .timeout(timeout)
                         .json(&*body);
-                    let response = send_for_json("gemini", request, &secrets).await?;
+                    let response =
+                        send_for_json_with_cancel("gemini", request, &secrets, &cancel).await?;
                     let parsed = parse_response(response, &secrets)?;
                     let usage_state = if parsed.usage.is_some() {
                         ProviderUsageState::Known
@@ -166,8 +176,9 @@ impl GeminiChatModel {
                         value: parsed,
                     })
                 }
-            })
-            .await?;
+            },
+        )
+        .await?;
 
         diagnostics.model = parsed
             .model
@@ -187,7 +198,11 @@ impl GeminiChatModel {
 #[async_trait]
 impl ChatModel for GeminiChatModel {
     async fn invoke(&self, messages: &[Message]) -> GraphResult<Message> {
-        Ok(self.invoke_provider(messages, Vec::new()).await?.message)
+        let cancel = CancellationToken::new();
+        Ok(self
+            .invoke_provider(messages, Vec::new(), &cancel)
+            .await?
+            .message)
     }
 
     async fn invoke_with_context(
@@ -195,9 +210,11 @@ impl ChatModel for GeminiChatModel {
         messages: &[Message],
         ctx: &ModelContext<'_>,
     ) -> GraphResult<Message> {
+        let cancel = ctx.writer.cancel_token().clone();
         Ok(self
-            .invoke_provider(messages, ctx.tools.to_vec())
-            .await?
+            .invoke_provider(messages, ctx.tools.to_vec(), &cancel)
+            .await
+            .map_err(|error| error.into_graph_with_node(Some(ctx.node)))?
             .message)
     }
 
@@ -206,9 +223,10 @@ impl ChatModel for GeminiChatModel {
         messages: &[Message],
         ctx: &ModelContext<'_>,
     ) -> GraphResult<ModelOutput> {
-        self.invoke_provider(messages, ctx.tools.to_vec())
+        let cancel = ctx.writer.cancel_token().clone();
+        self.invoke_provider(messages, ctx.tools.to_vec(), &cancel)
             .await
-            .map_err(Into::into)
+            .map_err(|error| error.into_graph_with_node(Some(ctx.node)))
     }
 
     fn definition_provider(&self) -> &str {

@@ -9,6 +9,8 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Proxy, Response, Url, redirect};
 use serde_json::Value;
 
+use nano_stream::CancellationToken;
+
 use crate::config::{OpenAiConfig, ProxyConfig};
 use crate::error::OpenAiError;
 
@@ -230,8 +232,30 @@ pub(crate) async fn read_bounded_body(
     resp: &mut Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, OpenAiError> {
+    let cancel = CancellationToken::new();
+    read_bounded_body_with_cancel(resp, max_bytes, &cancel).await
+}
+
+/// Reads an HTTP response body enforcing a hard byte limit and cooperative
+/// cancellation between chunks.
+pub(crate) async fn read_bounded_body_with_cancel(
+    resp: &mut Response,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, OpenAiError> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(OpenAiError::Cancelled);
+        }
+        let chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(OpenAiError::Cancelled),
+            chunk = resp.chunk() => chunk.map_err(map_reqwest_error)?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(OpenAiError::Decode(format!(
                 "response body exceeded maximum size of {max_bytes} bytes"
@@ -243,10 +267,20 @@ pub(crate) async fn read_bounded_body(
 }
 
 /// Converts a non-2xx HTTP response into [`OpenAiError::Http`] using a bounded read.
-pub(crate) async fn http_error_from_response(mut resp: Response) -> OpenAiError {
+pub(crate) async fn http_error_from_response(resp: Response) -> OpenAiError {
+    let cancel = CancellationToken::new();
+    http_error_from_response_with_cancel(resp, &cancel).await
+}
+
+/// Cancel-aware variant of [`http_error_from_response`].
+pub(crate) async fn http_error_from_response_with_cancel(
+    mut resp: Response,
+    cancel: &CancellationToken,
+) -> OpenAiError {
     let status = resp.status().as_u16();
-    let bytes = match read_bounded_body(&mut resp, MAX_ERROR_BODY_BYTES).await {
+    let bytes = match read_bounded_body_with_cancel(&mut resp, MAX_ERROR_BODY_BYTES, cancel).await {
         Ok(bytes) => bytes,
+        Err(OpenAiError::Cancelled) => return OpenAiError::Cancelled,
         Err(err) => {
             return OpenAiError::Http {
                 status,

@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use nano_prebuilt::{ProviderDiagnostics, ProviderUsageState};
+use nano_stream::CancellationToken;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProviderError;
@@ -122,6 +123,7 @@ pub(crate) async fn execute_with_retry<T, F, Fut>(
     provider: &str,
     model: &str,
     policy: &RetryPolicy,
+    cancel: &CancellationToken,
     mut operation: F,
 ) -> Result<(T, ProviderDiagnostics), ProviderError>
 where
@@ -132,8 +134,16 @@ where
     let max_attempts = policy.max_attempts.max(1);
     let mut failed_attempts = Vec::new();
     for attempt in 1..=max_attempts {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
         let started = Instant::now();
-        match operation(attempt).await {
+        let attempt_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            result = operation(attempt) => result,
+        };
+        match attempt_result {
             Ok(success) => {
                 let diagnostics = ProviderDiagnostics {
                     provider: provider.to_owned(),
@@ -150,6 +160,7 @@ where
                 };
                 return Ok((success.value, diagnostics));
             }
+            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
             Err(error) => {
                 let diagnostics =
                     error_diagnostics(provider, model, attempt, elapsed_ms(started), &error);
@@ -158,7 +169,14 @@ where
                 if retryable && attempt < max_attempts {
                     let delay = policy.delay_ms(attempt);
                     if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                            () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(ProviderError::Cancelled);
                     }
                     continue;
                 }

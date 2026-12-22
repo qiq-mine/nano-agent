@@ -32,6 +32,7 @@ pub mod profile;
 pub mod prompt;
 pub mod provenance;
 pub mod reviewer;
+pub mod run;
 pub mod session;
 pub mod session_stream;
 pub mod skills;
@@ -113,6 +114,7 @@ pub use reviewer::{
     DEFAULT_REVIEWER_TIMEOUT_MS, REVIEWER_DENY_CIRCUIT_THRESHOLD, Reviewer, ReviewerCircuit,
     ReviewerDecision, ReviewerError,
 };
+pub use run::{RunHandle, RunOutcome, RunStatus};
 pub use session::{Session, SessionManager};
 pub use session_stream::{EnvelopeStream, dedup_envelopes};
 pub use skills::{

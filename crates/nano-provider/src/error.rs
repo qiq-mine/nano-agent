@@ -1,7 +1,7 @@
 //! Error type for provider configuration, credentials, and HTTP attempts.
 
 use nano_prebuilt::ProviderDiagnostics;
-use nano_types::GraphError;
+use nano_types::{GraphError, NodeId};
 use thiserror::Error;
 
 use crate::credential::CredentialSource;
@@ -32,6 +32,9 @@ pub enum ProviderError {
     /// A credential file could not be read.
     #[error("credential file unavailable: {0}")]
     FileUnavailable(String),
+    /// The provider request or retry delay was cancelled cooperatively.
+    #[error("provider request cancelled")]
+    Cancelled,
     /// Upstream provider returned a non-success HTTP status.
     #[error("provider `{provider}` HTTP {status}: {message}")]
     Http {
@@ -79,7 +82,8 @@ impl ProviderError {
         match self {
             Self::Http { retryable, .. } | Self::Transport { retryable, .. } => *retryable,
             Self::RetriesExhausted { cause, .. } => cause.is_retryable(),
-            Self::InvalidConfig(_)
+            Self::Cancelled
+            | Self::InvalidConfig(_)
             | Self::MissingCredential(_)
             | Self::UnsupportedCredentialSource { .. }
             | Self::KeychainUnavailable(_)
@@ -102,6 +106,7 @@ impl ProviderError {
     /// Returns a stable diagnostic error code for this failure.
     pub fn error_code(&self) -> String {
         match self {
+            Self::Cancelled => "cancelled".into(),
             Self::InvalidConfig(_) => "invalid_config".into(),
             Self::MissingCredential(_) => "missing_credential".into(),
             Self::UnsupportedCredentialSource { .. } => "unsupported_credential_source".into(),
@@ -132,6 +137,26 @@ impl ProviderError {
         }
     }
 
+    pub(crate) fn into_graph_with_node(self, node: Option<&NodeId>) -> GraphError {
+        match self {
+            Self::Cancelled => GraphError::NodeCancelled {
+                node: node
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "model".to_owned()),
+            },
+            Self::RetriesExhausted { ref cause, .. }
+                if matches!(cause.as_ref(), Self::Cancelled) =>
+            {
+                GraphError::NodeCancelled {
+                    node: node
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "model".to_owned()),
+                }
+            }
+            other => other.into(),
+        }
+    }
+
     pub(crate) fn with_diagnostics(self, attempts: Vec<ProviderDiagnostics>) -> Self {
         if attempts.len() > 1 {
             Self::RetriesExhausted {
@@ -150,6 +175,9 @@ impl From<ProviderError> for GraphError {
             ProviderError::InvalidConfig(message) => Self::InvalidPolicy(message),
             ProviderError::Decode(message) => Self::Serialization(message),
             ProviderError::EmptyResponse(message) => Self::InvalidChatHistory(message),
+            ProviderError::Cancelled => Self::NodeCancelled {
+                node: "model".into(),
+            },
             other => Self::Internal(other.to_string()),
         }
     }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nano_engine::{Engine, GraphInput, NodeContext, NodeError, NodeOutput, NodeSpec};
 use nano_types::constants::{INTERRUPT, NS_END, NS_SEP};
-use nano_types::{Command, Interrupt, NodeId, Resume, RunnableConfig};
+use nano_types::{Command, GraphError, Interrupt, NodeId, Resume, RunnableConfig};
 use serde_json::{Map, Value};
 
 /// Builds a parent-graph node that runs `child` in a nested checkpoint namespace.
@@ -65,7 +65,7 @@ async fn run_subgraph(
     let output = child
         .invoke_with_writer(input, &config, &writer)
         .await
-        .map_err(|error| NodeError::failed(error.to_string()))?;
+        .map_err(node_error_from_graph)?;
 
     if let Some(interrupts) = output.get(INTERRUPT) {
         return interrupt_output(interrupts, ctx.task_id());
@@ -75,6 +75,13 @@ async fn run_subgraph(
         updates: parent_updates(ctx.state(), &output, parent_channels, accumulating_topics),
         ..NodeOutput::new()
     })
+}
+
+fn node_error_from_graph(error: GraphError) -> NodeError {
+    match error {
+        GraphError::NodeCancelled { .. } => NodeError::Cancelled,
+        other => NodeError::failed(other.to_string()),
+    }
 }
 
 fn subgraph_namespace(parent_ns: &str, node: &str, task_id: &str) -> String {
@@ -110,7 +117,7 @@ async fn resume_input(
     let snapshot = child
         .get_state(config)
         .await
-        .map_err(|error| NodeError::failed(error.to_string()))?;
+        .map_err(node_error_from_graph)?;
     let needed = snapshot.interrupts.len().max(1);
     let answers = latest_resume_values(ctx.resume_values(), needed)?;
     if snapshot.interrupts.len() <= 1 {

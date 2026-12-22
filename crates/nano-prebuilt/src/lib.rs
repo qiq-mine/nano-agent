@@ -27,3 +27,6 @@ pub use model::{
 pub use tool::{
     FnTool, Tool, ToolArtifact, ToolContext, ToolDefinition, ToolNode, ToolOutput, ToolRegistry,
 };
+
+/// Cooperative run cancellation token shared with model providers.
+pub use nano_stream::CancellationToken;

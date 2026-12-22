@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nano_checkpoint::ListOpts;
 use nano_store::Store;
-use nano_stream::{StreamHandle, StreamModes};
+use nano_stream::{CancellationToken, StreamModes};
 use nano_types::{Command, Result, RunnableConfig, StateSnapshot};
 use serde_json::json;
 
@@ -29,7 +29,8 @@ use crate::journal::{
     TurnIdentity, derive_turn_run_id, fresh_submission_id,
 };
 use crate::provenance::ContentSource;
-use crate::session_stream::{EnvelopeStream, dedup_envelopes};
+use crate::run::RunHandle;
+use crate::session_stream::{EnvelopeStream, StreamTurnCompletion, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
 use crate::subagent::{
     SubAgentCreationGrant, SubAgentInboxMessage, SubAgentManager, SubAgentRunResult,
@@ -200,12 +201,52 @@ impl Session {
     }
 
     /// Sends input with an explicit turn identity and provenance `source`.
+    ///
+    /// Dropping the returned future before completion cancels the active run.
+    /// Use [`Self::start_send_with_identity_from`] to keep a cancellable
+    /// [`RunHandle`] explicitly.
     pub async fn send_with_identity_from(
         &self,
         user_text: impl Into<String>,
         identity: TurnIdentity,
         source: ContentSource,
     ) -> Result<HarnessState> {
+        self.start_send_with_identity_from(user_text, identity, source)
+            .await?
+            .wait()
+            .await
+            .into_result()
+    }
+
+    /// Starts a cancellable turn run and returns its [`RunHandle`].
+    pub async fn start_send(&self, user_text: impl Into<String>) -> Result<RunHandle> {
+        self.start_send_with_identity_from(user_text, TurnIdentity::new(), ContentSource::User)
+            .await
+    }
+
+    /// Starts a cancellable turn run with an explicit identity.
+    pub async fn start_send_with_identity(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+    ) -> Result<RunHandle> {
+        self.start_send_with_identity_from(user_text, identity, ContentSource::User)
+            .await
+    }
+
+    /// Starts a cancellable turn run with an explicit identity and provenance.
+    ///
+    /// The run is registered in the session/agent active-run registry so
+    /// [`Self::cancel_active_runs`] and [`Self::cancel_run`] can cancel it,
+    /// including from another task or a service cancel endpoint. A duplicate
+    /// idempotent turn returns an already-[`RunStatus::Done`](crate::RunStatus)
+    /// handle without re-executing.
+    pub async fn start_send_with_identity_from(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+        source: ContentSource,
+    ) -> Result<RunHandle> {
         self.restore().await?;
         let text = user_text.into();
         let state = self.state().await.unwrap_or_default();
@@ -217,7 +258,10 @@ impl Session {
                 .check_existing_turn(&state, &resolved, &request_hash, false)
                 .await?
         {
-            return Ok(duplicate);
+            return Ok(RunHandle::ready(
+                Some(resolved.run_id.clone()),
+                Ok(duplicate),
+            ));
         }
         self.agent
             .guard_input(&self.id, &state, text.clone(), source)
@@ -229,10 +273,45 @@ impl Session {
             Some(request_hash.clone()),
         )
         .await?;
+        let cancel_token = CancellationToken::new();
+        let guard = self.agent.active_runs().register(
+            &self.id,
+            Some(resolved.run_id.as_str()),
+            &cancel_token,
+        );
+        let run_id = resolved.run_id.clone();
+        let session = self.clone();
+        let task_token = cancel_token.clone();
+        let task = tokio::spawn(async move {
+            let result = session
+                .execute_turn_prepared(
+                    text,
+                    resolved,
+                    request_hash,
+                    source,
+                    previous_binding,
+                    &task_token,
+                )
+                .await;
+            drop(guard);
+            result
+        });
+        Ok(RunHandle::spawned(Some(run_id), cancel_token, task))
+    }
+
+    async fn execute_turn_prepared(
+        &self,
+        text: String,
+        resolved: ResolvedTurn,
+        request_hash: String,
+        source: ContentSource,
+        previous_binding: Option<SessionBinding>,
+        cancel_token: &CancellationToken,
+    ) -> Result<HarnessState> {
         let output = match self
             .agent
             .graph()
-            .invoke(
+            .invoke_with_cancel(
                 json!({
                     "messages": [MessageRecord::new(
                         format!("user-{}", crate::backend::now_ms_public()),
@@ -243,6 +322,7 @@ impl Session {
                     "definition_hash": self.agent.definition_hash(),
                 }),
                 &self.config(),
+                cancel_token,
             )
             .await
         {
@@ -266,6 +346,24 @@ impl Session {
             self.record_completed_turn(&resolved, &request_hash).await?;
         }
         Ok(decoded)
+    }
+
+    /// Returns the run ids of currently registered active runs for this session.
+    pub fn active_run_ids(&self) -> Vec<String> {
+        self.agent.active_runs().active_run_ids(&self.id)
+    }
+
+    /// Cancels active runs of this session.
+    ///
+    /// When `run_id` is `Some`, only that run is cancelled; `None` cancels all
+    /// active runs for the session. Returns the number of runs newly cancelled.
+    pub fn cancel_active_runs(&self, run_id: Option<&str>) -> usize {
+        self.agent.active_runs().cancel(&self.id, run_id)
+    }
+
+    /// Cancels one active run by its stable run id.
+    pub fn cancel_run(&self, run_id: &str) -> bool {
+        self.cancel_active_runs(Some(run_id)) > 0
     }
 
     /// Streams a user message and yields [`nano_types::StreamEnvelope`] events.
@@ -293,7 +391,11 @@ impl Session {
     ///
     /// Duplicate stream retries return
     /// [`nano_types::ErrorCode::IdempotencyReplayUnavailable`] until durable
-    /// event replay is implemented; they never re-execute the turn.
+    /// event replay is implemented; they never re-execute the turn. The turn
+    /// is recorded as completed only after the background graph run finishes
+    /// successfully (via [`EnvelopeStream::finish`] or draining `next` to EOF).
+    /// Dropping the stream early or cancelling it restores the previous binding
+    /// and preserves already committed checkpoints.
     pub async fn stream_with_identity_from(
         &self,
         user_text: impl Into<String>,
@@ -336,10 +438,16 @@ impl Session {
             .await?
             .map(|binding| binding.last_stream_seq)
             .unwrap_or(0);
-        let handle: StreamHandle = match self
+        let cancel_token = CancellationToken::new();
+        let guard = self.agent.active_runs().register(
+            &self.id,
+            Some(resolved.run_id.as_str()),
+            &cancel_token,
+        );
+        let handle = match self
             .agent
             .graph()
-            .stream(
+            .stream_with_cancel(
                 json!({
                     "messages": [MessageRecord::new(
                         format!("user-{}", crate::backend::now_ms_public()),
@@ -351,6 +459,7 @@ impl Session {
                 }),
                 &self.config(),
                 modes,
+                &cancel_token,
             )
             .await
         {
@@ -360,9 +469,16 @@ impl Session {
                 return Err(error);
             }
         };
-        if resolved.tracked {
-            self.record_completed_turn(&resolved, &request_hash).await?;
-        }
+        let completion = StreamTurnCompletion {
+            session: self.clone(),
+            tracked: resolved.tracked,
+            run_id: resolved.run_id.clone(),
+            submission_id: resolved.submission_id.clone(),
+            idempotency_key: resolved.idempotency_key.clone(),
+            request_hash,
+            previous_binding,
+            guard,
+        };
         Ok(EnvelopeStream::new(
             handle,
             self.id.clone(),
@@ -375,7 +491,8 @@ impl Session {
             last_seq,
             self.agent.clock().as_ref(),
         )
-        .with_run_id(Some(resolved.run_id)))
+        .with_run_id(Some(resolved.run_id))
+        .with_turn_completion(completion))
     }
 
     /// Records the last emitted stream sequence for reconnect.
@@ -1243,7 +1360,27 @@ impl Session {
             .await
     }
 
-    async fn restore_binding(&self, previous: Option<SessionBinding>) -> Result<()> {
+    pub(crate) async fn complete_stream_turn(
+        &self,
+        run_id: &str,
+        submission_id: &str,
+        idempotency_key: Option<String>,
+        request_hash: &str,
+        tracked: bool,
+    ) -> Result<()> {
+        if !tracked {
+            return Ok(());
+        }
+        let resolved = ResolvedTurn {
+            run_id: run_id.to_owned(),
+            submission_id: submission_id.to_owned(),
+            idempotency_key,
+            tracked: true,
+        };
+        self.record_completed_turn(&resolved, request_hash).await
+    }
+
+    pub(crate) async fn restore_binding(&self, previous: Option<SessionBinding>) -> Result<()> {
         match previous {
             Some(binding) => {
                 self.agent
