@@ -281,7 +281,7 @@ async fn execution_store_upgrades_unversioned_nano_agent_schema() {
         .await
         .expect("count migrations")
         .get(0);
-    assert_eq!(migration_count, 1);
+    assert_eq!(migration_count, 2);
     drop(client);
     backend.drop_scope(&schema).await;
 }
@@ -524,7 +524,7 @@ async fn execution_store_migration_is_idempotent_and_serializes_concurrent_conne
         .await
         .expect("count migrations")
         .get(0);
-    assert_eq!(migration_count, 1);
+    assert_eq!(migration_count, 2);
     drop(client);
     backend.drop_scope(&schema).await;
 }

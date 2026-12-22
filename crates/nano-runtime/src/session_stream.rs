@@ -1,11 +1,14 @@
 //! Session stream envelopes with monotonic seq and provisional/committed flags.
 
+use std::sync::Arc;
+
 use nano_stream::{CancellationToken, StreamHandle, StreamPart};
 use nano_types::{Result, StreamEnvelope};
 use serde_json::Value;
 
 use crate::canonical::sha256_hex;
 use crate::clock::Clock;
+use crate::execution_store::ExecutionStore;
 use crate::journal::SessionBinding;
 use crate::run::ActiveRunGuard;
 use crate::session::Session;
@@ -30,6 +33,7 @@ pub struct EnvelopeStream {
     attempt_id: Option<String>,
     next_seq: u64,
     clock_now_ms: u64,
+    execution_store: Option<Arc<dyn ExecutionStore>>,
     completion: Option<StreamTurnCompletion>,
     finalized: bool,
     terminal: Option<Result<Value>>,
@@ -53,6 +57,7 @@ impl EnvelopeStream {
             attempt_id,
             next_seq: last_seq.saturating_add(1),
             clock_now_ms: clock.now_ms(),
+            execution_store: None,
             completion: None,
             finalized: false,
             terminal: None,
@@ -62,6 +67,14 @@ impl EnvelopeStream {
     /// Attaches the stable public run identifier to every emitted envelope.
     pub fn with_run_id(mut self, run_id: Option<String>) -> Self {
         self.run_id = run_id;
+        self
+    }
+
+    /// Persists emitted envelopes through `execution_store` before yielding
+    /// them. Built-in stores enforce unique `(session_id, seq)` / `event_id`
+    /// and maintain a per-session replay watermark.
+    pub fn with_execution_store(mut self, execution_store: Arc<dyn ExecutionStore>) -> Self {
+        self.execution_store = Some(execution_store);
         self
     }
 
@@ -109,7 +122,17 @@ impl EnvelopeStream {
                 return None;
             }
         };
-        Some(self.wrap(part))
+        let event = self.wrap(part);
+        if let Some(store) = &self.execution_store
+            && let Err(error) = store.append_stream_event(event.clone()).await
+        {
+            self.inner.cancel();
+            let outcome = self.apply_completion(Err(error)).await;
+            self.finalized = true;
+            self.terminal = Some(outcome);
+            return None;
+        }
+        Some(event)
     }
 
     /// Collects every envelope and the final state.

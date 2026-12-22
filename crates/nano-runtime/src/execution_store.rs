@@ -8,7 +8,7 @@ use nano_checkpoint::{
     Checkpoint, CheckpointMetadata, CheckpointSaver, CheckpointTuple, ListOpts, PendingWrite,
     Serializer,
 };
-use nano_types::{GraphError, Result, RunnableConfig};
+use nano_types::{GraphError, Result, RunnableConfig, StreamEnvelope};
 
 use crate::approval::{
     PendingApproval, PendingInteraction, PendingQuestion, PendingStatus, QuestionResponse,
@@ -194,6 +194,31 @@ pub trait ExecutionStore: Send + Sync {
             .into_iter()
             .filter(|event| event.submission_id.as_deref() == Some(submission_id))
             .collect())
+    }
+
+    /// Appends one stream envelope for replay.
+    ///
+    /// `(session_id, seq)` and `event_id` are unique. Built-in stores persist
+    /// accepted events and advance a per-session contiguous watermark; the
+    /// default implementation is a no-op for source compatibility with custom
+    /// stores.
+    async fn append_stream_event(&self, event: StreamEnvelope) -> Result<StreamEnvelope> {
+        Ok(event)
+    }
+
+    /// Lists persisted stream envelopes for `session_id` with `seq > after_seq`
+    /// ordered by ascending `seq`.
+    async fn list_stream_events(
+        &self,
+        _session_id: &str,
+        _after_seq: u64,
+    ) -> Result<Vec<StreamEnvelope>> {
+        Ok(Vec::new())
+    }
+
+    /// Returns the contiguous persisted stream watermark for `session_id`.
+    async fn stream_watermark(&self, _session_id: &str) -> Result<Option<u64>> {
+        Ok(None)
     }
 
     /// Appends one eval case result. `(session_id, run_id, case_id)` must be unique.
@@ -447,6 +472,8 @@ struct MemoryState {
     bindings: BTreeMap<String, SessionBinding>,
     audit: BTreeMap<String, Vec<AuditEvent>>,
     traces: BTreeMap<String, Vec<TraceEvent>>,
+    stream_events: BTreeMap<String, Vec<StreamEnvelope>>,
+    stream_watermarks: BTreeMap<String, u64>,
     eval_results: Vec<EvalCaseResult>,
     hmac_key: Option<Vec<u8>>,
     checkpoints: BTreeMap<CheckpointRowKey, crate::execution_batch::CheckpointWrite>,
@@ -1048,6 +1075,76 @@ impl ExecutionStore for MemoryExecutionStore {
         Ok(state.traces.get(session_id).cloned().unwrap_or_default())
     }
 
+    async fn append_stream_event(&self, event: StreamEnvelope) -> Result<StreamEnvelope> {
+        validate_stream_event(&event)?;
+        let mut state = self.lock()?;
+        if state
+            .stream_events
+            .values()
+            .flatten()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return Err(stream_event_conflict(
+                &event,
+                format!("event_id `{}` already exists", event.event_id),
+            ));
+        }
+        if state
+            .stream_events
+            .get(&event.session_id)
+            .is_some_and(|events| events.iter().any(|existing| existing.seq == event.seq))
+        {
+            return Err(stream_event_conflict(
+                &event,
+                format!("seq {} already exists", event.seq),
+            ));
+        }
+        let current_watermark = state
+            .stream_watermarks
+            .get(&event.session_id)
+            .copied()
+            .unwrap_or(0);
+        let new_watermark = {
+            let events = state
+                .stream_events
+                .entry(event.session_id.clone())
+                .or_default();
+            events.push(event.clone());
+            events.sort_by_key(|item| item.seq);
+            advance_stream_watermark(events, current_watermark, event.seq)
+        };
+        if let Some(watermark) = new_watermark {
+            state
+                .stream_watermarks
+                .insert(event.session_id.clone(), watermark);
+        }
+        Ok(event)
+    }
+
+    async fn list_stream_events(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<StreamEnvelope>> {
+        let state = self.lock()?;
+        Ok(state
+            .stream_events
+            .get(session_id)
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|event| event.seq > after_seq)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn stream_watermark(&self, session_id: &str) -> Result<Option<u64>> {
+        let state = self.lock()?;
+        Ok(state.stream_watermarks.get(session_id).copied())
+    }
+
     async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {
         let mut state = self.lock()?;
         if state.eval_results.iter().any(|existing| {
@@ -1515,6 +1612,50 @@ fn apply_transition_locked(state: &mut MemoryState, transition: ExecutionTransit
 }
 
 use crate::approval::consume_question_locked;
+
+pub(crate) fn validate_stream_event(event: &StreamEnvelope) -> Result<()> {
+    if event.event_id.trim().is_empty() {
+        return Err(GraphError::InvalidGraph(
+            "stream event requires a non-empty event_id".into(),
+        ));
+    }
+    if event.session_id.trim().is_empty() {
+        return Err(GraphError::InvalidGraph(
+            "stream event requires a non-empty session_id".into(),
+        ));
+    }
+    if event.seq == 0 {
+        return Err(GraphError::InvalidGraph(
+            "stream event seq must be >= 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn stream_event_conflict(event: &StreamEnvelope, detail: String) -> GraphError {
+    GraphError::InvalidGraph(format!(
+        "stream event conflict for session `{}` seq {} event `{}`: {detail}",
+        event.session_id, event.seq, event.event_id
+    ))
+}
+
+fn advance_stream_watermark(
+    events: &[StreamEnvelope],
+    current: u64,
+    inserted_seq: u64,
+) -> Option<u64> {
+    if inserted_seq != current.saturating_add(1) {
+        return None;
+    }
+    let mut watermark = current;
+    while events
+        .iter()
+        .any(|event| event.seq == watermark.saturating_add(1))
+    {
+        watermark = watermark.saturating_add(1);
+    }
+    Some(watermark)
+}
 
 pub(crate) fn consume_locked(
     pending: Option<&mut PendingApproval>,

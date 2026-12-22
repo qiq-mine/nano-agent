@@ -1,7 +1,7 @@
 //! Postgres execution store for grants, pending approvals, journal, and audit.
 
 use async_trait::async_trait;
-use nano_types::{GraphError, Result};
+use nano_types::{GraphError, Result, StreamEnvelope};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
@@ -11,7 +11,9 @@ use crate::approval::{
 };
 use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
-use crate::execution_store::{ExecutionStore, consume_locked};
+use crate::execution_store::{
+    ExecutionStore, consume_locked, stream_event_conflict, validate_stream_event,
+};
 use crate::grant::Grant;
 use crate::intake::EvalCaseResult;
 use crate::journal::{
@@ -26,7 +28,7 @@ use crate::subagent::{
 use crate::trace::TraceEvent;
 
 /// Current PostgreSQL execution-store schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Advisory lock key shared with `nano-checkpoint-postgres` migrations so
 /// schema changes to the shared `nano_agent_checkpoints` table serialize.
@@ -259,7 +261,28 @@ CREATE TABLE IF NOT EXISTS nano_agent_skills (
 );
 "#;
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1)];
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS nano_agent_stream_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    run_id TEXT,
+    submission_id TEXT,
+    ts_ms BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS nano_agent_stream_events_session
+    ON nano_agent_stream_events (session_id, seq);
+
+CREATE TABLE IF NOT EXISTS nano_agent_stream_watermarks (
+    session_id TEXT PRIMARY KEY,
+    watermark_seq BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1), (2, MIGRATION_V2)];
 
 fn postgres_identity(config: &tokio_postgres::Config) -> String {
     let host = match config.get_hosts().first() {
@@ -922,6 +945,171 @@ impl ExecutionStore for PostgresExecutionStore {
                 serde_json::from_str(&payload).map_err(Into::into)
             })
             .collect()
+    }
+
+    async fn append_stream_event(&self, event: StreamEnvelope) -> Result<StreamEnvelope> {
+        validate_stream_event(&event)?;
+        let seq = i64::try_from(event.seq)
+            .map_err(|_| GraphError::InvalidGraph("stream event seq is out of range".into()))?;
+        let ts_ms = i64::try_from(event.ts_ms).unwrap_or(i64::MAX);
+        let payload = serde_json::to_string(&event)?;
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        if let Err(error) = tx
+            .execute(
+                "INSERT INTO nano_agent_stream_events
+                    (event_id, session_id, seq, run_id, submission_id, ts_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &event.event_id,
+                    &event.session_id,
+                    &seq,
+                    &event.run_id,
+                    &event.submission_id,
+                    &ts_ms,
+                    &payload,
+                ],
+            )
+            .await
+        {
+            if error
+                .as_db_error()
+                .is_some_and(|db| db.code().code() == "23505")
+            {
+                return Err(stream_event_conflict(
+                    &event,
+                    format!("duplicate event_id or (session_id, seq): {error}"),
+                ));
+            }
+            return Err(pg_error(error));
+        }
+        let current: Option<i64> = tx
+            .query_opt(
+                "SELECT watermark_seq FROM nano_agent_stream_watermarks WHERE session_id = $1",
+                &[&event.session_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .map(|row| row.get(0));
+        let mut watermark_to_store = None;
+        if let Some(current) = current {
+            let mut watermark = u64::try_from(current).map_err(|_| {
+                GraphError::Internal(format!(
+                    "invalid stream watermark {current} for session `{}`",
+                    event.session_id
+                ))
+            })?;
+            if event.seq == watermark.saturating_add(1) {
+                let mut advanced = false;
+                loop {
+                    let candidate = watermark.saturating_add(1);
+                    let Ok(candidate_i64) = i64::try_from(candidate) else {
+                        break;
+                    };
+                    let exists = tx
+                        .query_opt(
+                            "SELECT 1 FROM nano_agent_stream_events
+                             WHERE session_id = $1 AND seq = $2",
+                            &[&event.session_id, &candidate_i64],
+                        )
+                        .await
+                        .map_err(pg_error)?;
+                    if exists.is_some() {
+                        watermark = candidate;
+                        advanced = true;
+                    } else {
+                        break;
+                    }
+                }
+                if advanced {
+                    watermark_to_store = Some(watermark);
+                }
+            }
+        } else if event.seq == 1 {
+            let mut watermark = 1u64;
+            loop {
+                let candidate = watermark.saturating_add(1);
+                let Ok(candidate_i64) = i64::try_from(candidate) else {
+                    break;
+                };
+                let exists = tx
+                    .query_opt(
+                        "SELECT 1 FROM nano_agent_stream_events
+                         WHERE session_id = $1 AND seq = $2",
+                        &[&event.session_id, &candidate_i64],
+                    )
+                    .await
+                    .map_err(pg_error)?;
+                if exists.is_some() {
+                    watermark = candidate;
+                } else {
+                    break;
+                }
+            }
+            watermark_to_store = Some(watermark);
+        }
+        if let Some(watermark) = watermark_to_store {
+            let watermark_i64 = i64::try_from(watermark)
+                .map_err(|_| GraphError::Internal("stream watermark is out of range".into()))?;
+            tx.execute(
+                "INSERT INTO nano_agent_stream_watermarks
+                    (session_id, watermark_seq, updated_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (session_id) DO UPDATE SET
+                    watermark_seq = EXCLUDED.watermark_seq,
+                    updated_at_ms = EXCLUDED.updated_at_ms",
+                &[&event.session_id, &watermark_i64, &ts_ms],
+            )
+            .await
+            .map_err(pg_error)?;
+        }
+        tx.commit().await.map_err(pg_error)?;
+        Ok(event)
+    }
+
+    async fn list_stream_events(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<StreamEnvelope>> {
+        let Ok(after_seq) = i64::try_from(after_seq) else {
+            return Ok(Vec::new());
+        };
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT payload FROM nano_agent_stream_events
+                 WHERE session_id = $1 AND seq > $2 ORDER BY seq ASC",
+                &[&session_id, &after_seq],
+            )
+            .await
+            .map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row.get(0);
+                serde_json::from_str(&payload).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    async fn stream_watermark(&self, session_id: &str) -> Result<Option<u64>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT watermark_seq FROM nano_agent_stream_watermarks WHERE session_id = $1",
+                &[&session_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let value: i64 = row.get(0);
+            u64::try_from(value).map_err(|_| {
+                GraphError::Internal(format!(
+                    "invalid stream watermark {value} for session `{session_id}`"
+                ))
+            })
+        })
+        .transpose()
     }
 
     async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {

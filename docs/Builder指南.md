@@ -214,8 +214,9 @@ match outcome {
 ```
 
 - 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
+- 持久化事件（S01）：`Session::stream*` 返回的 `EnvelopeStream` 已挂接 execution store，`next()` 在 yield 前把 `StreamEnvelope` 写入 `nano_agent_stream_events`（memory/SQLite/Postgres），按 `(session_id, seq)` 与 `event_id` 唯一；直接调用 `Session::stream_events_after(after_seq)` 可按 seq 查询历史，`Session::stream_watermark()` 返回连续水位（乱序缺口不会前进）。新流从 `max(binding.last_stream_seq, watermark)` 后继续发号；持久化失败会取消 graph 并让 `finish()`/`collect()` 返回错误。自定义 `ExecutionStore` 未实现新方法时默认 no-op/空结果保持兼容，但不会持久化事件；SSE `Last-Event-ID` 重放协议与 TS 分块解析仍待 S03。
 - 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
-- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b），sandbox 取消见 §5（R05c），子 Agent 取消见 §6（R05d）；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b），sandbox 取消见 §5（R05c），子 Agent 取消见 §6（R05d）；S01 已实现持久化 stream event/watermark 与按 seq 查询，统一 SSE 终止帧由 S02 实现，SSE 重连/重放与 SDK 由 S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
 
 ### 3.5 普通 tool 与 HostExec 取消（R05a）
 

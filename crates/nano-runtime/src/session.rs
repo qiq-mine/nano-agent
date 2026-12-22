@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nano_checkpoint::ListOpts;
 use nano_store::Store;
 use nano_stream::{CancellationToken, StreamModes};
-use nano_types::{Command, Result, RunnableConfig, StateSnapshot};
+use nano_types::{Command, Result, RunnableConfig, StateSnapshot, StreamEnvelope};
 use serde_json::json;
 
 use crate::agent::DeepAgent;
@@ -457,11 +457,18 @@ impl Session {
             Some(request_hash.clone()),
         )
         .await?;
-        let last_seq = self
+        let binding_seq = self
             .binding()
             .await?
             .map(|binding| binding.last_stream_seq)
             .unwrap_or(0);
+        let persisted_seq = self
+            .agent
+            .execution_store()
+            .stream_watermark(&self.id)
+            .await?
+            .unwrap_or(0);
+        let last_seq = binding_seq.max(persisted_seq);
         let cancel_token = CancellationToken::new();
         let guard = self.agent.active_runs().register(
             &self.id,
@@ -516,6 +523,7 @@ impl Session {
             self.agent.clock().as_ref(),
         )
         .with_run_id(Some(resolved.run_id))
+        .with_execution_store(Arc::clone(self.agent.execution_store()))
         .with_turn_completion(completion))
     }
 
@@ -531,6 +539,25 @@ impl Session {
         self.agent
             .execution_store()
             .put_session_binding(binding)
+            .await
+    }
+
+    /// Returns persisted stream envelopes for this session with `seq > after_seq`
+    /// ordered by ascending seq.
+    ///
+    /// Replay reads the durable event table, not the `last_stream_seq` cursor.
+    pub async fn stream_events_after(&self, after_seq: u64) -> Result<Vec<StreamEnvelope>> {
+        self.agent
+            .execution_store()
+            .list_stream_events(&self.id, after_seq)
+            .await
+    }
+
+    /// Returns the contiguous persisted stream watermark for this session.
+    pub async fn stream_watermark(&self) -> Result<Option<u64>> {
+        self.agent
+            .execution_store()
+            .stream_watermark(&self.id)
             .await
     }
 

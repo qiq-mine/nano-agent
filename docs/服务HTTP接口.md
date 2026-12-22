@@ -35,7 +35,7 @@ async fn start(agent: nano_agent::runtime::DeepAgent) -> Result<(), Box<dyn std:
 
 `ServiceApi` 仍可用于异步 job 队列（见 #78 / `crates/nano-service/tests/service.rs`）。
 本 HTTP API 直接在已校验 ownership 的 `Session` 上执行同步读写（与队列入口统一属于 R08）；
-SSE 使用 `Session::stream_with_identity`，每条事件持久化 `last_stream_seq` 以支持重连序列延续。
+SSE 使用 `Session::stream_with_identity`；每个 `StreamEnvelope` 在 yield 前由 S01 持久化到 execution store 事件表（`run_id`/`submission_id`/seq），同时更新 binding `last_stream_seq` 游标以延续序列。
 R04 起客户端断开 SSE 或在 messages 响应前断开连接会取消对应后台 run（`NODE_CANCELLED`）；主动取消见 `POST /sessions/:id/cancel`。
 messages/stream 支持 R01 幂等键与稳定 `run_id`，见下文"幂等与 run identity"。
 
@@ -75,7 +75,7 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 - 仅提供幂等键时，服务按 `(入口 scope, owner, session_id, key)` 派生稳定 `run-<32 hex>`；
   `scope` 为 `http:messages` 或 `http:stream`。不同 key 永不合并，不同入口不共享派生值。
 - 同一 key + 相同请求指纹重试：messages 返回原响应与原 `run_id`，不再次执行模型/工具；
-  stream 首轮已运行后再次请求返回 `409 IDEMPOTENCY_REPLAY_UNAVAILABLE`（事件持久化与重放属于 S01/S03，当前不伪造重放）。
+  stream 首轮已运行后再次请求返回 `409 IDEMPOTENCY_REPLAY_UNAVAILABLE`（事件已由 S01 持久化，但 HTTP SSE `Last-Event-ID` 重放协议属于 S03，当前不伪造重放）。
 - 同一 key + 不同请求内容返回 `409 IDEMPOTENCY_CONFLICT`；显式 `run_id` 被不同请求/入口复用返回 `409 RUN_CONFLICT`；
   同一请求仍在执行返回 `409 IDEMPOTENCY_IN_PROGRESS`。
 - 幂等记录持久化在 `ServiceStore`（Memory 或 Postgres `nano_agent_idempotency`），服务重启后仍成立；
@@ -210,8 +210,8 @@ data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-..
 
 `seq` 在 session 内单调递增；`event_id` 可用于去重；`provisional` 与
 `committed` 互斥；`run_id` 为本轮稳定 run id（旧记录/旧客户端缺失时按
-`run_id = submission_id` 解释）。每条事件发送后会持久化 `last_stream_seq`，重连时新流从下一
-`seq` 继续；事件持久化与按 seq 重放仍待 S01/S03。`part` 沿用 `nano_types::StreamPart` 的 tagged JSON 结构。
+`run_id = submission_id` 解释）。每条事件发送前由 S01 持久化到 execution store（事件表 + 连续 watermark），并持久化 `last_stream_seq`，新流从下一
+`seq` 继续；HTTP SSE 按 `Last-Event-ID`/seq 重放与去重仍待 S03。`part` 沿用 `nano_types::StreamPart` 的 tagged JSON 结构。
 
 R04 起客户端断开连接（关闭 SSE 连接）会取消后台 graph/model 工作并恢复未完成的 session binding；成功完成才写入 completed turn。统一 succeeded/failed/cancelled/unknown SSE 终止帧由 S02 实现，因此当前连接取消/失败时仍可能以 EOF 结束，客户端不能把 EOF 当作成功；可通过 `GET /sessions/:id` 或后续 S02 终止帧确认终态。
 

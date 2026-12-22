@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nano_types::{GraphError, Result};
+use nano_types::{GraphError, Result, StreamEnvelope};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::approval::{
@@ -15,7 +15,9 @@ use crate::approval::{
 };
 use crate::audit::{AuditEvent, generate_hmac_key};
 use crate::execution_batch::{CheckpointWrite, ExecutionBatch};
-use crate::execution_store::{ExecutionStore, consume_locked};
+use crate::execution_store::{
+    ExecutionStore, consume_locked, stream_event_conflict, validate_stream_event,
+};
 use crate::grant::Grant;
 use crate::intake::EvalCaseResult;
 use crate::journal::{
@@ -120,6 +122,26 @@ BEFORE DELETE ON nano_agent_trace_events
 BEGIN
     SELECT RAISE(ABORT, 'trace events are append-only');
 END;
+
+
+CREATE TABLE IF NOT EXISTS nano_agent_stream_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    run_id TEXT,
+    submission_id TEXT,
+    ts_ms INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS nano_agent_stream_events_session
+    ON nano_agent_stream_events (session_id, seq);
+
+CREATE TABLE IF NOT EXISTS nano_agent_stream_watermarks (
+    session_id TEXT PRIMARY KEY,
+    watermark_seq INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS nano_agent_eval_results (
     run_id TEXT NOT NULL,
@@ -766,6 +788,173 @@ impl ExecutionStore for SqliteExecutionStore {
             events.push(serde_json::from_str(&row.map_err(db_error)?)?);
         }
         Ok(events)
+    }
+
+    async fn append_stream_event(&self, event: StreamEnvelope) -> Result<StreamEnvelope> {
+        validate_stream_event(&event)?;
+        let seq = i64::try_from(event.seq)
+            .map_err(|_| GraphError::InvalidGraph("stream event seq is out of range".into()))?;
+        let ts_ms = i64::try_from(event.ts_ms).unwrap_or(i64::MAX);
+        let payload = serde_json::to_string(&event)?;
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        let inserted = tx.execute(
+            "INSERT INTO nano_agent_stream_events
+                (event_id, session_id, seq, run_id, submission_id, ts_ms, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.event_id,
+                event.session_id,
+                seq,
+                event.run_id,
+                event.submission_id,
+                ts_ms,
+                payload
+            ],
+        );
+        if let Err(error) = inserted {
+            if matches!(
+                &error,
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation
+            ) {
+                return Err(stream_event_conflict(
+                    &event,
+                    format!("duplicate event_id or (session_id, seq): {error}"),
+                ));
+            }
+            return Err(db_error(error));
+        }
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT watermark_seq FROM nano_agent_stream_watermarks WHERE session_id = ?1",
+                params![event.session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(current) = current {
+            let mut watermark = u64::try_from(current).map_err(|_| {
+                GraphError::Internal(format!(
+                    "invalid stream watermark {current} for session `{}`",
+                    event.session_id
+                ))
+            })?;
+            let mut advanced = false;
+            if event.seq == watermark.saturating_add(1) {
+                loop {
+                    let candidate = watermark.saturating_add(1);
+                    let candidate_i64 = i64::try_from(candidate).map_err(|_| {
+                        GraphError::InvalidGraph("stream event seq is out of range".into())
+                    })?;
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM nano_agent_stream_events
+                             WHERE session_id = ?1 AND seq = ?2",
+                            params![event.session_id, candidate_i64],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(db_error)?;
+                    if exists.is_some() {
+                        watermark = candidate;
+                        advanced = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if advanced {
+                let watermark_i64 = i64::try_from(watermark)
+                    .map_err(|_| GraphError::Internal("stream watermark is out of range".into()))?;
+                tx.execute(
+                    "UPDATE nano_agent_stream_watermarks
+                     SET watermark_seq = ?2, updated_at_ms = ?3
+                     WHERE session_id = ?1",
+                    params![event.session_id, watermark_i64, ts_ms],
+                )
+                .map_err(db_error)?;
+            }
+        } else if event.seq == 1 {
+            let mut watermark = 1u64;
+            loop {
+                let candidate = watermark.saturating_add(1);
+                let Ok(candidate_i64) = i64::try_from(candidate) else {
+                    break;
+                };
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM nano_agent_stream_events
+                         WHERE session_id = ?1 AND seq = ?2",
+                        params![event.session_id, candidate_i64],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                if exists.is_some() {
+                    watermark = candidate;
+                } else {
+                    break;
+                }
+            }
+            tx.execute(
+                "INSERT INTO nano_agent_stream_watermarks
+                    (session_id, watermark_seq, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![event.session_id, watermark as i64, ts_ms],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(event)
+    }
+
+    async fn list_stream_events(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<StreamEnvelope>> {
+        let Ok(after_seq) = i64::try_from(after_seq) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM nano_agent_stream_events
+                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![session_id, after_seq], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(db_error)?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(serde_json::from_str(&row.map_err(db_error)?)?);
+        }
+        Ok(events)
+    }
+
+    async fn stream_watermark(&self, session_id: &str) -> Result<Option<u64>> {
+        let conn = self.lock()?;
+        let watermark: Option<i64> = conn
+            .query_row(
+                "SELECT watermark_seq FROM nano_agent_stream_watermarks WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        watermark
+            .map(|value| {
+                u64::try_from(value).map_err(|_| {
+                    GraphError::Internal(format!(
+                        "invalid stream watermark {value} for session `{session_id}`"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     async fn append_eval_result(&self, result: EvalCaseResult) -> Result<EvalCaseResult> {
