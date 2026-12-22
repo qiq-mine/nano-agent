@@ -11,7 +11,9 @@ use crate::approval::{
     QuestionStatus,
 };
 use crate::audit::{AuditEvent, generate_hmac_key};
-use crate::execution_batch::{ExecutionBatch, ExecutionTransition, PendingConsume};
+use crate::execution_batch::{
+    CheckpointWrite, ExecutionBatch, ExecutionTransition, PendingConsume,
+};
 use crate::grant::Grant;
 use crate::intake::EvalCaseResult;
 use crate::journal::{
@@ -398,6 +400,21 @@ pub trait ExecutionStore: Send + Sync {
 
     /// Commits journal, pending, grant, audit, and checkpoint writes together.
     async fn commit_batch(&self, batch: ExecutionBatch) -> Result<()>;
+
+    /// Reads back one checkpoint row written through [`Self::commit_batch`].
+    ///
+    /// Stores that cannot read checkpoints back through this interface return
+    /// an error instead of pretending the row is absent.
+    async fn get_checkpoint(
+        &self,
+        _thread_id: &str,
+        _checkpoint_ns: &str,
+        _checkpoint_id: &str,
+    ) -> Result<Option<CheckpointWrite>> {
+        Err(GraphError::Internal(
+            "execution store does not support checkpoint readback".into(),
+        ))
+    }
 }
 
 /// In-memory execution store used when no persistent store is configured.
@@ -1078,6 +1095,23 @@ impl ExecutionStore for MemoryExecutionStore {
             return Err(error);
         }
         Ok(())
+    }
+
+    async fn get_checkpoint(
+        &self,
+        thread_id: &str,
+        checkpoint_ns: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointWrite>> {
+        let state = self.lock()?;
+        Ok(state
+            .checkpoints
+            .get(&(
+                thread_id.to_owned(),
+                checkpoint_ns.to_owned(),
+                checkpoint_id.to_owned(),
+            ))
+            .cloned())
     }
 }
 

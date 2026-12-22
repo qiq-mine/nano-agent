@@ -10,6 +10,7 @@ pub mod backend;
 pub mod builtin;
 pub mod canonical;
 pub mod clock;
+pub mod commit;
 pub mod definition;
 pub mod environment;
 pub mod evidence_api;
@@ -61,6 +62,10 @@ pub use builtin::{
 };
 pub use canonical::{CanonicalCall, canonicalize_arguments};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use commit::{
+    CommitOutcome, CommitResolution, ExecutionCommitter, FaultInjectingCommitter, FaultMode,
+    resolve_commit,
+};
 pub use definition::{
     AgentDefinition, AgentDefinitionInput, AgentDefinitionModel, DEFAULT_DEFINITION_ID,
     DEFAULT_DEFINITION_VERSION, DefinitionMigration, RecordedDefinition,
