@@ -90,8 +90,9 @@ pub use intake::{
     evaluate_intake, group_eval_runs, run_eval_suite, score_assessment, workspace_members,
 };
 pub use journal::{
-    ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding, ToolExecution,
-    ToolExecutionState, execution_id,
+    CompletedTurnBinding, ExecutionIdentity, ReconcileOutcome, ReconcileRequest, SessionBinding,
+    ToolExecution, ToolExecutionState, TurnIdentity, derive_turn_run_id, execution_id,
+    fresh_submission_id,
 };
 pub use journal_gate::StoreToolJournal;
 pub use mcp::McpMiddleware;

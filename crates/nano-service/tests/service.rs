@@ -10,11 +10,11 @@ use nano_runtime::{
     ExecutionIdentity, ExecutionStore, IsolationBoundary, ManualClock, MemoryExecutionStore,
     PolicyEngine, PolicyRule, PolicyRuleDecision, Principal, PrincipalKind, QuestionRequest,
     ReconcileOutcome, ReconcileRequest, RuntimeProfile, SessionManager, ToolExecution,
-    ToolExecutionState, create_deep_agent,
+    ToolExecutionState, TurnIdentity, create_deep_agent,
 };
 use nano_service::{
-    EnvironmentManager, JobKind, JobRequest, JobStatus, MemoryServiceStore, PostgresServiceStore,
-    ServiceApi, ServiceError, ServiceStore, ServiceWorker,
+    EnvironmentManager, Job, JobKind, JobRequest, JobStatus, MemoryServiceStore,
+    PostgresServiceStore, ServiceApi, ServiceError, ServiceStore, ServiceWorker,
 };
 use serde_json::{Value, json};
 
@@ -39,6 +39,35 @@ fn unique_suffix() -> u128 {
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .expect("time")
         .as_nanos()
+}
+
+async fn create_postgres_test_schema(base_url: &str) -> (String, String) {
+    let schema = format!("nano_svc_{}", unique_suffix());
+    let (client, connection) = tokio_postgres::connect(base_url, tokio_postgres::NoTls)
+        .await
+        .expect("connect postgres admin");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+        .await
+        .expect("create service test schema");
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    let url = format!("{base_url}{separator}options=-csearch_path%3D{schema}");
+    (schema, url)
+}
+
+async fn drop_postgres_test_schema(base_url: &str, schema: &str) {
+    let (client, connection) = tokio_postgres::connect(base_url, tokio_postgres::NoTls)
+        .await
+        .expect("connect postgres admin");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let _ = client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .await;
 }
 
 async fn lease_fencing_and_retry_scenario(store: Arc<dyn ServiceStore>, clock: Arc<ManualClock>) {
@@ -159,17 +188,39 @@ async fn memory_job_queue_enforces_leases_fences_and_reclaims_expired_leases() {
 
 #[tokio::test]
 async fn postgres_job_queue_enforces_leases_fences_and_reclaims_expired_leases() {
-    let Some(url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
         return;
     };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
     let store = Arc::new(PostgresServiceStore::connect(&url).await.expect("postgres"));
     let clock = Arc::new(ManualClock::new(1_000));
     lease_fencing_and_retry_scenario(store, clock).await;
+    drop_postgres_test_schema(&base_url, &schema).await;
 }
 
 fn turn_sessions(clock: Arc<ManualClock>) -> (SessionManager, Arc<MemoryExecutionStore>) {
     let store = Arc::new(MemoryExecutionStore::new());
     let model = FnModel::new(|_messages: &[Message]| Ok(Message::assistant("pong")));
+    let agent = create_deep_agent(Arc::new(model))
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
+        .clock(clock)
+        .compile()
+        .expect("compile");
+    (SessionManager::new(agent, None), store)
+}
+
+fn counting_turn_sessions(
+    clock: Arc<ManualClock>,
+    calls: Arc<AtomicUsize>,
+) -> (SessionManager, Arc<MemoryExecutionStore>) {
+    let store = Arc::new(MemoryExecutionStore::new());
+    let model = FnModel::new(move |_messages: &[Message]| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Message::assistant("pong"))
+    });
     let agent = create_deep_agent(Arc::new(model))
         .atomic_backend(
             Arc::clone(&store) as Arc<dyn ExecutionStore>,
@@ -445,6 +496,341 @@ async fn worker_executes_approval_cancel_and_reconcile_jobs() {
     }));
 }
 
+async fn idempotent_turn_scenario(
+    store: Arc<dyn ServiceStore>,
+    clock: Arc<ManualClock>,
+    reopen_url: Option<&str>,
+) {
+    let suffix = unique_suffix();
+    let session_id = format!("idem-session-{suffix}");
+    let key1 = format!("key-1-{suffix}");
+    let key2 = format!("key-2-{suffix}");
+    let key3 = format!("key-3-{suffix}");
+    let explicit_run = format!("run-explicit-{suffix}");
+    let api = ServiceApi::new(Arc::clone(&store), clock.clone());
+    api.assign_session_owner(&session_id, alice())
+        .await
+        .expect("owner");
+
+    let job1 = api
+        .submit_turn_with_identity(&alice(), &session_id, "hello", Some(&key1), None)
+        .await
+        .expect("submit key1");
+    assert_eq!(job1.status, JobStatus::Queued);
+    assert_eq!(job1.kind, JobKind::Turn);
+    assert!(job1.run_id.as_deref().unwrap().starts_with("run-"));
+    assert_eq!(job1.idempotency_key.as_deref(), Some(key1.as_str()));
+    match &job1.request {
+        JobRequest::Turn {
+            run_id,
+            idempotency_key,
+            ..
+        } => {
+            assert_eq!(run_id.as_deref(), job1.run_id.as_deref());
+            assert_eq!(idempotency_key.as_deref(), Some(key1.as_str()));
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    let repeat = api
+        .submit_turn_with_identity(&alice(), &session_id, "hello", Some(&key1), None)
+        .await
+        .expect("same key retry");
+    assert_eq!(repeat.job_id, job1.job_id);
+    assert_eq!(repeat.run_id, job1.run_id);
+
+    let conflict = api
+        .submit_turn_with_identity(&alice(), &session_id, "changed", Some(&key1), None)
+        .await
+        .expect_err("key reuse with different payload");
+    assert!(matches!(conflict, ServiceError::IdempotencyConflict(_)));
+
+    let job2 = api
+        .submit_turn_with_identity(&alice(), &session_id, "hello", Some(&key2), None)
+        .await
+        .expect("different key");
+    assert_ne!(job2.job_id, job1.job_id);
+    assert_ne!(job2.run_id, job1.run_id);
+
+    let run_conflict = api
+        .submit_turn_with_identity(
+            &alice(),
+            &session_id,
+            "other",
+            Some(&key3),
+            job1.run_id.as_deref(),
+        )
+        .await
+        .expect_err("run id reuse by a different key");
+    assert!(matches!(run_conflict, ServiceError::RunConflict(_)));
+
+    let explicit = api
+        .submit_turn_with_identity(&alice(), &session_id, "explicit", None, Some(&explicit_run))
+        .await
+        .expect("explicit run");
+    assert_eq!(explicit.run_id.as_deref(), Some(explicit_run.as_str()));
+    let explicit_repeat = api
+        .submit_turn_with_identity(&alice(), &session_id, "explicit", None, Some(&explicit_run))
+        .await
+        .expect("explicit run retry");
+    assert_eq!(explicit_repeat.job_id, explicit.job_id);
+    let explicit_conflict = api
+        .submit_turn_with_identity(&alice(), &session_id, "changed", None, Some(&explicit_run))
+        .await
+        .expect_err("explicit run payload conflict");
+    assert!(matches!(explicit_conflict, ServiceError::RunConflict(_)));
+
+    let jobs = api
+        .list_session_jobs(&alice(), &session_id)
+        .await
+        .expect("session jobs");
+    assert_eq!(jobs.len(), 3, "only distinct submissions create jobs");
+    assert_eq!(
+        api.submit_turn_idempotent(&alice(), &session_id, "hello", &key1)
+            .await
+            .expect("convenience retry")
+            .job_id,
+        job1.job_id
+    );
+
+    let sessions = turn_sessions(clock.clone()).0;
+    let worker = ServiceWorker::new("worker-idem", Arc::clone(&store), clock.clone(), sessions);
+    let processed = worker.process_available(10).await.expect("process jobs");
+    assert_eq!(processed.len(), 3);
+    let completed = store
+        .get_job(&job1.job_id)
+        .await
+        .expect("get job")
+        .expect("job");
+    assert_eq!(completed.status, JobStatus::Completed);
+    let result = completed.result.clone().expect("job result");
+    assert_eq!(result["run_id"], job1.run_id.clone().expect("run id"));
+    assert_eq!(
+        result["submission_id"],
+        job1.run_id.clone().expect("run id")
+    );
+
+    let after_completion = api
+        .submit_turn_with_identity(&alice(), &session_id, "hello", Some(&key1), None)
+        .await
+        .expect("completed retry");
+    assert_eq!(after_completion.job_id, job1.job_id);
+    assert_eq!(after_completion.status, JobStatus::Completed);
+    assert_eq!(
+        api.list_session_jobs(&alice(), &session_id)
+            .await
+            .expect("jobs")
+            .len(),
+        3
+    );
+
+    if let Some(url) = reopen_url {
+        let reopened_store = Arc::new(
+            PostgresServiceStore::connect(url)
+                .await
+                .expect("reopen postgres"),
+        );
+        let reopened_api =
+            ServiceApi::new(Arc::clone(&reopened_store) as Arc<dyn ServiceStore>, clock);
+        let persisted = reopened_api
+            .submit_turn_with_identity(&alice(), &session_id, "hello", Some(&key1), None)
+            .await
+            .expect("postgres restart retry");
+        assert_eq!(persisted.job_id, job1.job_id);
+        assert_eq!(persisted.status, JobStatus::Completed);
+        assert_eq!(persisted.result, completed.result);
+        let persisted_conflict = reopened_api
+            .submit_turn_with_identity(&alice(), &session_id, "changed", Some(&key1), None)
+            .await
+            .expect_err("postgres restart conflict");
+        assert!(matches!(
+            persisted_conflict,
+            ServiceError::IdempotencyConflict(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn memory_idempotent_turn_submission_returns_same_job_and_run() {
+    let store = Arc::new(MemoryServiceStore::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    idempotent_turn_scenario(store, clock, None).await;
+}
+
+#[tokio::test]
+async fn postgres_idempotent_turn_submission_survives_restart_when_configured() {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+        return;
+    };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
+    let store = Arc::new(PostgresServiceStore::connect(&url).await.expect("postgres"));
+    let clock = Arc::new(ManualClock::new(1_000));
+    idempotent_turn_scenario(store, clock, Some(&url)).await;
+    drop_postgres_test_schema(&base_url, &schema).await;
+}
+
+#[tokio::test]
+async fn worker_retry_reuses_run_identity_without_rerunning_committed_turn() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let (sessions, _) = counting_turn_sessions(clock.clone(), Arc::clone(&calls));
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    api.assign_session_owner("retry-session", alice())
+        .await
+        .expect("owner");
+    let job = api
+        .submit_turn_with_identity(&alice(), "retry-session", "once", Some("retry-key"), None)
+        .await
+        .expect("job");
+    let claimed = service_store
+        .claim_job("dead-worker", 100, 1_000)
+        .await
+        .expect("claim")
+        .expect("job");
+    assert_eq!(claimed.job_id, job.job_id);
+    let run_id = job.run_id.clone().expect("run id");
+    let state = sessions
+        .open("retry-session")
+        .send_with_identity(
+            "once",
+            TurnIdentity::new()
+                .with_run_id(run_id.clone())
+                .with_idempotency_key("retry-key"),
+        )
+        .await
+        .expect("simulated committed turn");
+    assert_eq!(state.run_id, run_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    clock.advance(101);
+    let worker = ServiceWorker::new(
+        "worker-recovery",
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock,
+        sessions.clone(),
+    );
+    let completed = worker
+        .process_next_job()
+        .await
+        .expect("process")
+        .expect("job");
+    assert_eq!(completed.job_id, job.job_id);
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "job retry must reuse the committed run identity"
+    );
+    let result = completed.result.expect("result");
+    assert_eq!(result["run_id"], run_id);
+    assert_eq!(result["submission_id"], run_id);
+}
+
+#[tokio::test]
+async fn legacy_submit_turn_uses_fresh_run_ids_equal_to_submission_ids() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let (sessions, _) = turn_sessions(clock.clone());
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    api.assign_session_owner("legacy-turn", alice())
+        .await
+        .expect("owner");
+
+    let first = api
+        .submit_turn(&alice(), "legacy-turn", "same text")
+        .await
+        .expect("first legacy turn");
+    let second = api
+        .submit_turn(&alice(), "legacy-turn", "same text")
+        .await
+        .expect("second legacy turn");
+    assert_ne!(first.job_id, second.job_id);
+    let first_run = first.run_id.clone().expect("first run");
+    let second_run = second.run_id.clone().expect("second run");
+    assert!(first_run.starts_with("sub-"));
+    assert!(second_run.starts_with("sub-"));
+    assert_ne!(first_run, second_run);
+    assert!(first.idempotency_key.is_none());
+    assert!(second.idempotency_key.is_none());
+    match &first.request {
+        JobRequest::Turn {
+            run_id,
+            idempotency_key,
+            ..
+        } => {
+            assert_eq!(run_id.as_deref(), Some(first_run.as_str()));
+            assert!(idempotency_key.is_none());
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    let worker = ServiceWorker::new(
+        "worker-legacy",
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock,
+        sessions,
+    );
+    let processed = worker.process_available(10).await.expect("process legacy");
+    assert_eq!(processed.len(), 2);
+    for job in [&first, &second] {
+        let completed = service_store
+            .get_job(&job.job_id)
+            .await
+            .expect("get job")
+            .expect("job");
+        let result = completed.result.expect("result");
+        assert_eq!(result["run_id"], job.run_id.clone().expect("run id"));
+        assert_eq!(result["submission_id"], job.run_id.clone().expect("run id"));
+    }
+}
+
+#[test]
+fn legacy_turn_job_json_defaults_optional_identity_fields() {
+    let request: JobRequest = serde_json::from_value(json!({
+        "type": "turn",
+        "session_id": "s-legacy",
+        "text": "hi"
+    }))
+    .expect("legacy request");
+    match &request {
+        JobRequest::Turn {
+            run_id,
+            idempotency_key,
+            ..
+        } => {
+            assert!(run_id.is_none());
+            assert!(idempotency_key.is_none());
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+    let job: Job = serde_json::from_value(json!({
+        "job_id": "job-legacy",
+        "kind": "turn",
+        "request": {
+            "type": "turn",
+            "session_id": "s-legacy",
+            "text": "hi"
+        },
+        "owner": alice(),
+        "status": "queued",
+        "attempts": 0,
+        "fencing_token": 0,
+        "created_at_ms": 1,
+        "updated_at_ms": 1
+    }))
+    .expect("legacy job");
+    assert_eq!(job.job_id, "job-legacy");
+    assert!(job.run_id.is_none());
+    assert!(job.idempotency_key.is_none());
+}
+
 struct FakeSandboxProvisioner;
 
 #[async_trait]
@@ -567,12 +953,14 @@ async fn memory_environment_lifecycle_and_sandbox_readiness() {
 
 #[tokio::test]
 async fn postgres_environment_lifecycle_persists_when_configured() {
-    let Some(url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
         return;
     };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
     let store = Arc::new(PostgresServiceStore::connect(&url).await.expect("postgres"));
     let clock = Arc::new(ManualClock::new(1_000));
     environment_lifecycle_scenario(store, clock).await;
+    drop_postgres_test_schema(&base_url, &schema).await;
 }
 
 #[tokio::test]

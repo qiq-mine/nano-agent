@@ -11,6 +11,7 @@ pub struct EnvelopeStream {
     inner: StreamHandle,
     session_id: String,
     submission_id: Option<String>,
+    run_id: Option<String>,
     attempt_id: Option<String>,
     next_seq: u64,
     clock_now_ms: u64,
@@ -30,10 +31,22 @@ impl EnvelopeStream {
             inner,
             session_id: session_id.into(),
             submission_id,
+            run_id: None,
             attempt_id,
             next_seq: last_seq.saturating_add(1),
             clock_now_ms: clock.now_ms(),
         }
+    }
+
+    /// Attaches the stable public run identifier to every emitted envelope.
+    pub fn with_run_id(mut self, run_id: Option<String>) -> Self {
+        self.run_id = run_id;
+        self
+    }
+
+    /// Returns the stable public run identifier attached to this stream.
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
     }
 
     /// Last sequence number that will have been issued after the previous event.
@@ -71,6 +84,7 @@ impl EnvelopeStream {
             self.clock_now_ms,
             part,
         )
+        .with_run_id(self.run_id.clone())
     }
 }
 

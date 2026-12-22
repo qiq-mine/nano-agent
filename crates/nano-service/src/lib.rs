@@ -22,7 +22,10 @@ pub use environment::{EnvironmentManager, ManagedEnvironment};
 pub use error::{ServiceError, ServiceResult};
 pub use http::{HttpApi, HttpServer};
 pub use job::{Job, JobKind, JobRequest, JobStatus};
-pub use store::{MemoryServiceStore, PostgresServiceStore, ServiceStore};
+pub use store::{
+    IdempotencyClaim, IdempotencyRecord, MemoryServiceStore, PostgresServiceStore, ServiceStore,
+    TurnJobOutcome,
+};
 pub use worker::{DEFAULT_WORKER_LEASE_MS, ServiceWorker};
 
 /// Alias for [`ServiceApi`].

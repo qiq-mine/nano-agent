@@ -77,6 +77,12 @@ pub enum JobRequest {
         session_id: String,
         /// User text.
         text: String,
+        /// Stable public run identifier bound to this turn (optional for old JSON).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// Caller idempotency key bound to this turn (optional for old JSON).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     /// Answer a pending tool approval.
     ApprovalResponse {
@@ -146,13 +152,52 @@ impl JobRequest {
         }
     }
 
+    /// Returns the stable run id for turn jobs.
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Turn { run_id, .. } => run_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the caller idempotency key for turn jobs.
+    pub fn idempotency_key(&self) -> Option<&str> {
+        match self {
+            Self::Turn {
+                idempotency_key, ..
+            } => idempotency_key.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Validates request shape before enqueueing.
     pub fn validate(&self) -> ServiceResult<()> {
         match self {
-            Self::Turn { session_id, text } => {
+            Self::Turn {
+                session_id,
+                text,
+                run_id,
+                idempotency_key,
+            } => {
                 if session_id.trim().is_empty() || text.trim().is_empty() {
                     return Err(ServiceError::InvalidRequest(
                         "turn job requires non-empty session_id and text".into(),
+                    ));
+                }
+                if run_id
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err(ServiceError::InvalidRequest(
+                        "turn job run_id must not be empty when provided".into(),
+                    ));
+                }
+                if idempotency_key
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err(ServiceError::InvalidRequest(
+                        "turn job idempotency_key must not be empty when provided".into(),
                     ));
                 }
             }
@@ -224,6 +269,12 @@ pub struct Job {
     /// Bound session id, when a session job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Stable public run id, when this is a turn job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Caller idempotency key, when this is an idempotent turn job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// Current lifecycle status.
     pub status: JobStatus,
     /// Number of claim attempts.
@@ -258,12 +309,16 @@ impl Job {
     ) -> Self {
         let kind = request.kind();
         let session_id = request.session_id().map(ToOwned::to_owned);
+        let run_id = request.run_id().map(ToOwned::to_owned);
+        let idempotency_key = request.idempotency_key().map(ToOwned::to_owned);
         Self {
             job_id: job_id.into(),
             kind,
             request,
             owner,
             session_id,
+            run_id,
+            idempotency_key,
             status: JobStatus::Queued,
             attempts: 0,
             fencing_token: 0,

@@ -6,13 +6,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_runtime::{
     ApprovalResponse, Clock, Principal, ReconcileRequest, RuntimeProfile, SessionManager,
+    derive_turn_run_id, fresh_submission_id,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::environment::{EnvironmentManager, ManagedEnvironment};
 use crate::error::{ServiceError, ServiceResult};
 use crate::job::{Job, JobRequest};
-use crate::store::ServiceStore;
+use crate::store::{IdempotencyRecord, ServiceStore, TurnJobOutcome};
+
+const TURN_JOB_SCOPE: &str = "job:turn";
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -26,6 +29,17 @@ fn new_job_id() -> String {
         "job-{}",
         &nano_runtime::canonical::sha256_hex(format!("{nanos}:{counter}").as_bytes())[..20]
     )
+}
+
+fn turn_request_hash(session_id: &str, text: &str) -> ServiceResult<String> {
+    let payload = json!({
+        "v": 1,
+        "kind": "turn",
+        "session_id": session_id,
+        "text": text,
+    });
+    let bytes = nano_runtime::canonical::canonical_json_bytes(&payload)?;
+    Ok(nano_runtime::canonical::sha256_hex(&bytes))
 }
 
 /// API layer for submitting owned jobs and managing owned environments.
@@ -143,21 +157,98 @@ impl ServiceApi {
     }
 
     /// Enqueues a turn execution job for `session_id`.
+    ///
+    /// This legacy entrypoint has no caller idempotency key: every call
+    /// creates a new job and a fresh run id equal to the turn submission id.
     pub async fn submit_turn(
         &self,
         principal: &Principal,
         session_id: &str,
         text: impl Into<String>,
     ) -> ServiceResult<Job> {
+        self.submit_turn_with_identity(principal, session_id, text, None, None)
+            .await
+    }
+
+    /// Enqueues a turn with an optional caller idempotency key and run id.
+    ///
+    /// - Repeating the same `idempotency_key` with the same session/text
+    ///   returns the original job without enqueueing a duplicate.
+    /// - Reusing the key with a different request returns
+    ///   [`ServiceError::IdempotencyConflict`].
+    /// - Reusing a `run_id` for a different submission returns
+    ///   [`ServiceError::RunConflict`].
+    /// - A key without `run_id` derives a stable run id scoped to the job
+    ///   entrypoint, owner, and session; different keys never merge.
+    pub async fn submit_turn_with_identity(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        text: impl Into<String>,
+        idempotency_key: Option<&str>,
+        run_id: Option<&str>,
+    ) -> ServiceResult<Job> {
+        if idempotency_key.is_some_and(|value| value.trim().is_empty()) {
+            return Err(ServiceError::InvalidRequest(
+                "idempotency_key must not be empty when provided".into(),
+            ));
+        }
+        if run_id.is_some_and(|value| value.trim().is_empty()) {
+            return Err(ServiceError::InvalidRequest(
+                "run_id must not be empty when provided".into(),
+            ));
+        }
         self.require_owner(principal, session_id).await?;
-        self.enqueue(
+        let text = text.into();
+        let now_ms = self.clock.now_ms();
+        let request_hash = turn_request_hash(session_id, &text)?;
+        let idempotency_key = idempotency_key.map(ToOwned::to_owned);
+        let run_id = match run_id {
+            Some(run_id) => run_id.to_owned(),
+            None => match idempotency_key.as_deref() {
+                Some(key) => derive_turn_run_id(TURN_JOB_SCOPE, &principal.id, session_id, key),
+                None => fresh_submission_id(session_id, now_ms),
+            },
+        };
+        let job = Job::new(
+            new_job_id(),
             principal.clone(),
             JobRequest::Turn {
                 session_id: session_id.to_owned(),
-                text: text.into(),
+                text,
+                run_id: Some(run_id.clone()),
+                idempotency_key: idempotency_key.clone(),
             },
-        )
-        .await
+            now_ms,
+        );
+        job.request.validate()?;
+        let record = IdempotencyRecord {
+            scope: TURN_JOB_SCOPE.to_owned(),
+            owner_id: principal.id.clone(),
+            session_id: session_id.to_owned(),
+            idempotency_key,
+            request_hash,
+            run_id,
+            job_id: Some(job.job_id.clone()),
+            response: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        match self.store.create_turn_job(job, record).await? {
+            TurnJobOutcome::Created(job) | TurnJobOutcome::Existing(job) => Ok(job),
+        }
+    }
+
+    /// Convenience wrapper for idempotent turn submission with a key only.
+    pub async fn submit_turn_idempotent(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        text: impl Into<String>,
+        idempotency_key: &str,
+    ) -> ServiceResult<Job> {
+        self.submit_turn_with_identity(principal, session_id, text, Some(idempotency_key), None)
+            .await
     }
 
     /// Enqueues an approval response job for `session_id`.

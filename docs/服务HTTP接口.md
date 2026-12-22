@@ -34,8 +34,9 @@ async fn start(agent: nano_agent::runtime::DeepAgent) -> Result<(), Box<dyn std:
 ```
 
 `ServiceApi` 仍可用于异步 job 队列（见 #78 / `crates/nano-service/tests/service.rs`）。
-本 HTTP API 直接在已校验 ownership 的 `Session` 上执行同步读写；SSE 使用
-`Session::stream`，每条事件持久化 `last_stream_seq` 以支持重连序列延续。
+本 HTTP API 直接在已校验 ownership 的 `Session` 上执行同步读写（与队列入口统一属于 R08）；
+SSE 使用 `Session::stream_with_identity`，每条事件持久化 `last_stream_seq` 以支持重连序列延续。
+messages/stream 支持 R01 幂等键与稳定 `run_id`，见下文"幂等与 run identity"。
 
 ## 主体与 ownership
 
@@ -63,6 +64,27 @@ Principal。`owner` 省略时默认等于 `principal`；若两者 id 不同，�
 Cookie、API key 等请求头不会被写入响应或错误消息；环境 profile 的 `secrets`
 只保存 `name` 与 `source` 引用，不保存 secret 值。
 
+## 幂等与 run identity
+
+`POST /sessions/:id/messages` 与 `POST /sessions/:id/stream` 支持可选的调用方幂等键和稳定 `run_id`：
+
+- 请求头 `Idempotency-Key`，或 body 字段 `idempotency_key`（别名 `idempotencyKey`）。
+  header 与 body 同时提供时必须一致，否则返回 `400 INVALID_GRAPH`；空字符串或全空白返回 `400`。
+- body 字段 `run_id`（别名 `runId`）；提供时同时作为该 turn 的 `submission_id`（0.2.x 1:1）。
+- 仅提供幂等键时，服务按 `(入口 scope, owner, session_id, key)` 派生稳定 `run-<32 hex>`；
+  `scope` 为 `http:messages` 或 `http:stream`。不同 key 永不合并，不同入口不共享派生值。
+- 同一 key + 相同请求指纹重试：messages 返回原响应与原 `run_id`，不再次执行模型/工具；
+  stream 首轮已运行后再次请求返回 `409 IDEMPOTENCY_REPLAY_UNAVAILABLE`（事件持久化与重放属于 S01/S03，当前不伪造重放）。
+- 同一 key + 不同请求内容返回 `409 IDEMPOTENCY_CONFLICT`；显式 `run_id` 被不同请求/入口复用返回 `409 RUN_CONFLICT`；
+  同一请求仍在执行返回 `409 IDEMPOTENCY_IN_PROGRESS`。
+- 幂等记录持久化在 `ServiceStore`（Memory 或 Postgres `nano_agent_idempotency`），服务重启后仍成立；
+  执行失败会释放未完成的 claim，允许用同一 key 重试。幂等记录当前不自动清理/过期。
+- 响应 JSON 带 `run_id`，并带 `x-nano-run-id` 响应头；messages 成功响应包含 `state.run_id`；
+  stream 的每个 `StreamEnvelope` 带 `run_id`。
+- 旧请求不带幂等键/`run_id` 时保持兼容：每次请求仍生成新的 turn，默认 `run_id = submission_id`，
+  messages 仍 inline 返回，stream 仍以 `last_stream_seq` 延续；CORS `Access-Control-Allow-Headers`
+  已包含 `idempotency-key` 与 `x-nano-run-id`。
+
 ## 错误格式
 
 所有非 2xx 响应（包括 SSE 建立前失败）都是统一 JSON：
@@ -71,17 +93,18 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 { "code": "POLICY_DENIED", "message": "ownership denied: ..." }
 ```
 
-`code` 使用既有 `ErrorCode::as_str()` 的大写稳定字符串，例如
+`code` 使用 `ErrorCode::as_str()` 的大写稳定字符串，例如
 `POLICY_DENIED`、`HARD_FLOOR_DENIED`、`APPROVAL_REQUIRED`、`UNKNOWN_OUTCOME`、
 `SESSION_EXECUTION_MISMATCH`、`RECONCILE_REJECTED`、`AUDIT_WRITE_FAILED`、
-`TASK_NOT_FOUND`、`SERIALIZATION`、`INVALID_GRAPH`、`INTERNAL`。
+`TASK_NOT_FOUND`、`SERIALIZATION`、`INVALID_GRAPH`、`INTERNAL`，以及 R01 新增的
+`IDEMPOTENCY_CONFLICT`、`RUN_CONFLICT`、`IDEMPOTENCY_IN_PROGRESS`、`IDEMPOTENCY_REPLAY_UNAVAILABLE`。
 
 | 场景 | HTTP status | `code` |
 | --- | --- | --- |
 | 缺少/无效主体 | 401 | `POLICY_DENIED` |
 | ownership 不匹配、policy/hard-floor 拒绝 | 403 | `POLICY_DENIED` / `HARD_FLOOR_DENIED` |
 | session/environment/job 不存在 | 404 | `TASK_NOT_FOUND` |
-| 审批/question 错误、definition 冲突、reconcile/unknown 冲突 | 409 | 对应 `ErrorCode` |
+| 审批/question 错误、definition 冲突、reconcile/unknown 冲突、幂等/run 冲突、重复 stream | 409 | 对应 `ErrorCode`（含 `IDEMPOTENCY_CONFLICT` / `RUN_CONFLICT` / `IDEMPOTENCY_IN_PROGRESS` / `IDEMPOTENCY_REPLAY_UNAVAILABLE`） |
 | JSON/参数/protocol 错误 | 400 | `SERIALIZATION` / `INVALID_GRAPH` 等 |
 | 内部/audit 写入失败 | 500 | `INTERNAL` / `AUDIT_WRITE_FAILED` |
 
@@ -127,6 +150,7 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
     "compactions": [],
     "extra": {},
     "submission_id": "",
+    "run_id": "",
     "attempt_id": "",
     "definition_hash": ""
   },
@@ -135,7 +159,8 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 }
 ```
 
-`binding` 在首轮开始后为 `{ session_id, definition_id, definition_hash, submission_id, last_stream_seq }`。
+`binding` 在首轮开始后为 `{ session_id, definition_id, definition_hash, submission_id?, run_id?, idempotency_key?, request_hash?, completed_turns?, last_stream_seq }`
+（未设置的 optional 字段省略；旧 binding 缺 `run_id` 时按 `run_id = submission_id` 解释，不回填）。
 
 ### `GET /sessions/:id`
 
@@ -145,12 +170,14 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 ### `POST /sessions/:id/messages`
 
 非流式发送一条用户消息。请求 `{ "text": "hello" }`（`message` 为
-`text` 的兼容别名）。响应：
+`text` 的兼容别名）；可选 `idempotency_key` / `run_id`（也可用 `Idempotency-Key` 头，
+见"幂等与 run identity"）。响应带 `run_id` 与 `x-nano-run-id` 头，成功重试重放同一响应：
 
 ```json
 {
   "session_id": "s1",
-  "state": { "messages": [/* ... */], "usage": { /* ... */ } },
+  "run_id": "run-...",
+  "state": { "messages": [/* ... */], "usage": { /* ... */ }, "run_id": "run-...", "submission_id": "run-..." },
   "usage": { /* ... */ }
 }
 ```
@@ -160,7 +187,7 @@ Cookie、API key 等请求头不会被写入响应或错误消息；环境 profi
 
 ### `POST /sessions/:id/stream`
 
-SSE 流式执行一轮。请求：
+SSE 流式执行一轮。请求（可选 `idempotency_key` / `run_id`，也可用 `Idempotency-Key` 头）：
 
 ```json
 { "text": "stream me", "modes": ["messages", "values"] }
@@ -168,20 +195,22 @@ SSE 流式执行一轮。请求：
 
 `modes` 省略时使用全部流模式；可选值为 `values` / `updates` / `checkpoints` /
 `tasks` / `debug` / `messages` / `custom` / `tools` / `a2ui`。响应头
-`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`。
+`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`，
+以及 `x-nano-run-id`。相同幂等键的重复 stream 请求返回普通 JSON `409 IDEMPOTENCY_REPLAY_UNAVAILABLE`，不重复执行。
 
 每个事件为一个 `StreamEnvelope` JSON：
 
 ```text
 event: StreamEnvelope
 id: <event_id>
-data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-...","attempt_id":"att-...","provisional":true,"committed":false,"ts_ms":1760000000000,"part":{"type":"messages","data":[...]}}
+data: {"event_id":"<event_id>","seq":1,"session_id":"s1","submission_id":"sub-...","run_id":"sub-...","attempt_id":"att-...","provisional":true,"committed":false,"ts_ms":1760000000000,"part":{"type":"messages","data":[...]}}
 
 ```
 
 `seq` 在 session 内单调递增；`event_id` 可用于去重；`provisional` 与
-`committed` 互斥。每条事件发送后会持久化 `last_stream_seq`，重连时新流从下一
-`seq` 继续。`part` 沿用 `nano_types::StreamPart` 的 tagged JSON 结构。
+`committed` 互斥；`run_id` 为本轮稳定 run id（旧记录/旧客户端缺失时按
+`run_id = submission_id` 解释）。每条事件发送后会持久化 `last_stream_seq`，重连时新流从下一
+`seq` 继续；事件持久化与按 seq 重放仍待 S01/S03。`part` 沿用 `nano_types::StreamPart` 的 tagged JSON 结构。
 
 ### 审批与 question
 

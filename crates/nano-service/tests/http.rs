@@ -308,6 +308,14 @@ async fn http_api_covers_health_sessions_messages_stream_evidence_and_redaction(
         "reply:hello"
     );
     assert!(message["usage"]["model_calls"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(
+        message["run_id"], message["state"]["run_id"],
+        "legacy messages default run_id to the turn submission id"
+    );
+    assert_eq!(
+        message["state"]["run_id"],
+        message["state"]["submission_id"]
+    );
 
     let summary: Value = with_principal(client.get(format!("{base}/sessions/s-http")), &alice())
         .send()
@@ -357,6 +365,13 @@ async fn http_api_covers_health_sessions_messages_stream_evidence_and_redaction(
         envelopes
             .iter()
             .all(|event| event.session_id == "s-http" && event.provisional != event.committed)
+    );
+    assert!(
+        envelopes
+            .iter()
+            .all(|event| event.run_id.as_deref()
+                == Some(event.submission_id.as_deref().unwrap_or(""))),
+        "legacy stream envelopes carry run_id equal to submission_id"
     );
     assert!(
         envelopes
@@ -510,6 +525,353 @@ async fn http_api_covers_health_sessions_messages_stream_evidence_and_redaction(
     assert_eq!(
         unknown.json::<Value>().await.expect("404")["code"],
         "TASK_NOT_FOUND"
+    );
+
+    fixture.server.stop();
+}
+
+#[tokio::test]
+async fn http_messages_idempotency_replays_stably_and_rejects_conflicts() {
+    let fixture = start_fixture(false).await;
+    let client = &fixture.client;
+    let base = &fixture.base;
+    create_session(&fixture, "s-idem-http", &alice()).await;
+    let messages_url = format!("{base}/sessions/s-idem-http/messages");
+
+    let options = client
+        .request(reqwest::Method::OPTIONS, &messages_url)
+        .header("origin", "http://example.test")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "idempotency-key")
+        .send()
+        .await
+        .expect("preflight");
+    assert_eq!(options.status(), 204);
+    assert!(
+        options.headers()["access-control-allow-headers"]
+            .to_str()
+            .expect("allow headers")
+            .contains("idempotency-key")
+    );
+
+    let first_response = with_principal(
+        client
+            .post(&messages_url)
+            .header("Idempotency-Key", "msg-key-1")
+            .json(&json!({ "text": "hello idempotent" })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("first idempotent message");
+    assert_eq!(first_response.status(), 200);
+    let header_run_id = first_response.headers()["x-nano-run-id"]
+        .to_str()
+        .expect("run id header")
+        .to_owned();
+    let first: Value = first_response.json().await.expect("first body");
+    let run_id = first["run_id"].as_str().expect("run id").to_owned();
+    assert!(run_id.starts_with("run-"));
+    assert_eq!(header_run_id, run_id);
+    assert_eq!(first["state"]["run_id"], run_id);
+    assert_eq!(first["state"]["submission_id"], run_id);
+    let messages_after_first = first["state"]["messages"].clone();
+    let usage_after_first = first["usage"].clone();
+    assert_eq!(usage_after_first["model_calls"], 1);
+
+    let repeat_response = with_principal(
+        client
+            .post(&messages_url)
+            .header("Idempotency-Key", "msg-key-1")
+            .json(&json!({ "text": "hello idempotent" })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("duplicate message");
+    assert_eq!(repeat_response.status(), 200);
+    assert_eq!(
+        repeat_response.headers()["x-nano-run-id"]
+            .to_str()
+            .expect("replay run id header"),
+        run_id
+    );
+    let repeat: Value = repeat_response.json().await.expect("repeat body");
+    assert_eq!(repeat["run_id"], run_id);
+    assert_eq!(repeat["state"]["messages"], messages_after_first);
+    assert_eq!(repeat["usage"], usage_after_first);
+
+    let body_key_repeat: Value = with_principal(
+        client.post(&messages_url).json(&json!({
+            "text": "hello idempotent",
+            "idempotency_key": "msg-key-1"
+        })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("body key duplicate")
+    .json()
+    .await
+    .expect("body key repeat json");
+    assert_eq!(body_key_repeat["run_id"], run_id);
+    assert_eq!(body_key_repeat["state"]["messages"], messages_after_first);
+
+    let mismatched = with_principal(
+        client
+            .post(&messages_url)
+            .header("Idempotency-Key", "msg-key-1")
+            .json(&json!({
+                "text": "hello idempotent",
+                "idempotency_key": "other-key"
+            })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("header/body key mismatch");
+    assert_eq!(mismatched.status(), 400);
+    assert_eq!(
+        mismatched.json::<Value>().await.expect("mismatch json")["code"],
+        "INVALID_GRAPH"
+    );
+
+    let conflict = with_principal(
+        client
+            .post(&messages_url)
+            .header("Idempotency-Key", "msg-key-1")
+            .json(&json!({ "text": "different payload" })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("idempotency conflict");
+    assert_eq!(conflict.status(), 409);
+    let conflict_body: Value = conflict.json().await.expect("conflict json");
+    assert_eq!(conflict_body["code"], "IDEMPOTENCY_CONFLICT");
+    assert!(conflict_body["message"].is_string());
+
+    let different_key: Value = with_principal(
+        client
+            .post(&messages_url)
+            .header("Idempotency-Key", "msg-key-2")
+            .json(&json!({ "text": "hello idempotent" })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("different key")
+    .json()
+    .await
+    .expect("different key json");
+    let second_run = different_key["run_id"].as_str().expect("second run");
+    assert_ne!(second_run, run_id);
+    assert_eq!(different_key["usage"]["model_calls"], 2);
+
+    let explicit_run = "run-http-explicit";
+    let explicit_first: Value = with_principal(
+        client.post(&messages_url).json(&json!({
+            "text": "explicit run",
+            "run_id": explicit_run
+        })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("explicit run")
+    .json()
+    .await
+    .expect("explicit run json");
+    assert_eq!(explicit_first["run_id"], explicit_run);
+    assert_eq!(explicit_first["state"]["submission_id"], explicit_run);
+    let explicit_repeat: Value = with_principal(
+        client.post(&messages_url).json(&json!({
+            "text": "explicit run",
+            "run_id": explicit_run
+        })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("explicit repeat")
+    .json()
+    .await
+    .expect("explicit repeat json");
+    assert_eq!(explicit_repeat["run_id"], explicit_run);
+    assert_eq!(
+        explicit_repeat["state"]["messages"],
+        explicit_first["state"]["messages"]
+    );
+    let explicit_conflict = with_principal(
+        client.post(&messages_url).json(&json!({
+            "text": "different explicit run",
+            "run_id": explicit_run
+        })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("explicit conflict");
+    assert_eq!(explicit_conflict.status(), 409);
+    assert_eq!(
+        explicit_conflict
+            .json::<Value>()
+            .await
+            .expect("run conflict json")["code"],
+        "RUN_CONFLICT"
+    );
+
+    let summary: Value =
+        with_principal(client.get(format!("{base}/sessions/s-idem-http")), &alice())
+            .send()
+            .await
+            .expect("summary")
+            .json()
+            .await
+            .expect("summary json");
+    assert_eq!(summary["state"]["run_id"], explicit_run);
+    assert_eq!(
+        summary["state"]["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        messages_after_first.as_array().expect("messages").len() + 2 + 2
+    );
+
+    fixture.server.stop();
+}
+
+#[tokio::test]
+async fn http_stream_idempotency_marks_run_and_rejects_duplicate_replay() {
+    let fixture = start_fixture(false).await;
+    let client = &fixture.client;
+    let base = &fixture.base;
+    create_session(&fixture, "s-stream-idem", &alice()).await;
+    let stream_url = format!("{base}/sessions/s-stream-idem/stream");
+
+    let first_response = with_principal(
+        client
+            .post(&stream_url)
+            .header("Idempotency-Key", "stream-key-1")
+            .json(&json!({
+                "text": "stream idem",
+                "modes": ["messages", "values"]
+            })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("first stream");
+    assert_eq!(first_response.status(), 200);
+    let run_id = first_response.headers()["x-nano-run-id"]
+        .to_str()
+        .expect("run id header")
+        .to_owned();
+    assert!(run_id.starts_with("run-"));
+    let stream_text = first_response.text().await.expect("stream text");
+    let envelopes = parse_sse_data(&stream_text);
+    assert!(!envelopes.is_empty());
+    assert!(envelopes.iter().all(|event| {
+        event.run_id.as_deref() == Some(run_id.as_str())
+            && event.submission_id.as_deref() == Some(run_id.as_str())
+    }));
+
+    let summary_after_first: Value = with_principal(
+        client.get(format!("{base}/sessions/s-stream-idem")),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("summary first")
+    .json()
+    .await
+    .expect("summary first json");
+    let messages_after_first = summary_after_first["state"]["messages"].clone();
+    let usage_after_first = summary_after_first["state"]["usage"].clone();
+
+    let duplicate = with_principal(
+        client
+            .post(&stream_url)
+            .header("Idempotency-Key", "stream-key-1")
+            .json(&json!({
+                "text": "stream idem",
+                "modes": ["messages", "values"]
+            })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("duplicate stream");
+    assert_eq!(duplicate.status(), 409);
+    let duplicate_body: Value = duplicate.json().await.expect("duplicate json");
+    assert_eq!(duplicate_body["code"], "IDEMPOTENCY_REPLAY_UNAVAILABLE");
+
+    let summary_after_duplicate: Value = with_principal(
+        client.get(format!("{base}/sessions/s-stream-idem")),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("summary duplicate")
+    .json()
+    .await
+    .expect("summary duplicate json");
+    assert_eq!(
+        summary_after_duplicate["state"]["messages"],
+        messages_after_first
+    );
+    assert_eq!(summary_after_duplicate["state"]["usage"], usage_after_first);
+
+    let conflict = with_principal(
+        client
+            .post(&stream_url)
+            .header("Idempotency-Key", "stream-key-1")
+            .json(&json!({
+                "text": "changed stream",
+                "modes": ["messages", "values"]
+            })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("stream key conflict");
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict
+            .json::<Value>()
+            .await
+            .expect("stream conflict json")["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+
+    let different_key_response = with_principal(
+        client
+            .post(&stream_url)
+            .header("Idempotency-Key", "stream-key-2")
+            .json(&json!({
+                "text": "stream idem",
+                "modes": ["messages", "values"]
+            })),
+        &alice(),
+    )
+    .send()
+    .await
+    .expect("different stream key");
+    assert_eq!(different_key_response.status(), 200);
+    let second_run = different_key_response.headers()["x-nano-run-id"]
+        .to_str()
+        .expect("second run header")
+        .to_owned();
+    assert_ne!(second_run, run_id);
+    let second_text = different_key_response
+        .text()
+        .await
+        .expect("second stream text");
+    let second_envelopes = parse_sse_data(&second_text);
+    assert!(
+        second_envelopes
+            .iter()
+            .all(|event| event.run_id.as_deref() == Some(second_run.as_str()))
     );
 
     fixture.server.stop();

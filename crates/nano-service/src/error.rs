@@ -43,6 +43,18 @@ pub enum ServiceError {
     /// Storage backend error.
     #[error("service storage error: {0}")]
     Storage(String),
+    /// A caller idempotency key was reused with a different request payload.
+    #[error("idempotency conflict: {0}")]
+    IdempotencyConflict(String),
+    /// A run identifier was reused by a different submission or request.
+    #[error("run conflict: {0}")]
+    RunConflict(String),
+    /// An idempotent request is still executing and has no stored result yet.
+    #[error("idempotency in progress: {0}")]
+    IdempotencyInProgress(String),
+    /// A duplicate stream request cannot be replayed without durable events.
+    #[error("idempotency replay unavailable: {0}")]
+    IdempotencyReplayUnavailable(String),
     /// Runtime/session error.
     #[error("runtime error: {0}")]
     Runtime(String),
@@ -53,7 +65,15 @@ pub enum ServiceError {
 
 impl From<GraphError> for ServiceError {
     fn from(error: GraphError) -> Self {
-        Self::Runtime(error.to_string())
+        match error {
+            GraphError::IdempotencyConflict(message) => Self::IdempotencyConflict(message),
+            GraphError::RunConflict(message) => Self::RunConflict(message),
+            GraphError::IdempotencyInProgress(message) => Self::IdempotencyInProgress(message),
+            GraphError::IdempotencyReplayUnavailable(message) => {
+                Self::IdempotencyReplayUnavailable(message)
+            }
+            other => Self::Runtime(other.to_string()),
+        }
     }
 }
 
@@ -71,6 +91,14 @@ impl From<ServiceError> for GraphError {
             }
             ServiceError::EnvironmentNotReady(message) => GraphError::InvalidGraph(message),
             ServiceError::EnvironmentLeaseConflict(message) => GraphError::InvalidPolicy(message),
+            ServiceError::IdempotencyConflict(message) => GraphError::IdempotencyConflict(message),
+            ServiceError::RunConflict(message) => GraphError::RunConflict(message),
+            ServiceError::IdempotencyInProgress(message) => {
+                GraphError::IdempotencyInProgress(message)
+            }
+            ServiceError::IdempotencyReplayUnavailable(message) => {
+                GraphError::IdempotencyReplayUnavailable(message)
+            }
             other => GraphError::Internal(other.to_string()),
         }
     }

@@ -74,6 +74,14 @@ pub enum ErrorCode {
     AuditWriteFailed,
     /// Restore found an incompatible definition hash and no explicit migration.
     SessionExecutionMismatch,
+    /// A caller idempotency key was reused with a different request payload.
+    IdempotencyConflict,
+    /// A run identifier was reused by a different submission or request.
+    RunConflict,
+    /// An idempotent submission is still executing and has no stored result yet.
+    IdempotencyInProgress,
+    /// A duplicate idempotent stream cannot be replayed without durable events.
+    IdempotencyReplayUnavailable,
     /// A referenced task could not be found.
     TaskNotFound,
     /// A sub-agent session exceeded one of its configured budgets.
@@ -118,6 +126,10 @@ impl ErrorCode {
             Self::ReconcileRejected => "RECONCILE_REJECTED",
             Self::AuditWriteFailed => "AUDIT_WRITE_FAILED",
             Self::SessionExecutionMismatch => "SESSION_EXECUTION_MISMATCH",
+            Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            Self::RunConflict => "RUN_CONFLICT",
+            Self::IdempotencyInProgress => "IDEMPOTENCY_IN_PROGRESS",
+            Self::IdempotencyReplayUnavailable => "IDEMPOTENCY_REPLAY_UNAVAILABLE",
             Self::TaskNotFound => "TASK_NOT_FOUND",
             Self::SubagentBudgetExceeded => "SUBAGENT_BUDGET_EXCEEDED",
             Self::GraphInterrupt => "GRAPH_INTERRUPT",
@@ -171,6 +183,10 @@ impl FromStr for ErrorCode {
             "RECONCILE_REJECTED" => Self::ReconcileRejected,
             "AUDIT_WRITE_FAILED" => Self::AuditWriteFailed,
             "SESSION_EXECUTION_MISMATCH" => Self::SessionExecutionMismatch,
+            "IDEMPOTENCY_CONFLICT" => Self::IdempotencyConflict,
+            "RUN_CONFLICT" => Self::RunConflict,
+            "IDEMPOTENCY_IN_PROGRESS" => Self::IdempotencyInProgress,
+            "IDEMPOTENCY_REPLAY_UNAVAILABLE" => Self::IdempotencyReplayUnavailable,
             "TASK_NOT_FOUND" => Self::TaskNotFound,
             "SUBAGENT_BUDGET_EXCEEDED" => Self::SubagentBudgetExceeded,
             "GRAPH_INTERRUPT" => Self::GraphInterrupt,
@@ -313,6 +329,18 @@ pub enum GraphError {
     /// Restore found an incompatible definition hash and no explicit migration.
     #[error("session execution mismatch: {0}")]
     SessionExecutionMismatch(String),
+    /// A caller idempotency key was reused with a different request payload.
+    #[error("idempotency conflict: {0}")]
+    IdempotencyConflict(String),
+    /// A run identifier was reused by a different submission or request.
+    #[error("run conflict: {0}")]
+    RunConflict(String),
+    /// An idempotent submission is still executing and has no stored result yet.
+    #[error("idempotency in progress: {0}")]
+    IdempotencyInProgress(String),
+    /// A duplicate idempotent stream cannot be replayed without durable events.
+    #[error("idempotency replay unavailable: {0}")]
+    IdempotencyReplayUnavailable(String),
     /// A referenced task could not be found.
     #[error("task not found: {0}")]
     TaskNotFound(String),
@@ -362,6 +390,10 @@ impl GraphError {
             Self::ReconcileRejected(_) => ErrorCode::ReconcileRejected,
             Self::AuditWriteFailed(_) => ErrorCode::AuditWriteFailed,
             Self::SessionExecutionMismatch(_) => ErrorCode::SessionExecutionMismatch,
+            Self::IdempotencyConflict(_) => ErrorCode::IdempotencyConflict,
+            Self::RunConflict(_) => ErrorCode::RunConflict,
+            Self::IdempotencyInProgress(_) => ErrorCode::IdempotencyInProgress,
+            Self::IdempotencyReplayUnavailable(_) => ErrorCode::IdempotencyReplayUnavailable,
             Self::TaskNotFound(_) => ErrorCode::TaskNotFound,
             Self::SubagentBudgetExceeded(_) => ErrorCode::SubagentBudgetExceeded,
             Self::Interrupt => ErrorCode::GraphInterrupt,
@@ -419,6 +451,10 @@ mod tests {
             GraphError::ReconcileRejected("not unknown".into()),
             GraphError::AuditWriteFailed("intent".into()),
             GraphError::SessionExecutionMismatch("definition hash".into()),
+            GraphError::IdempotencyConflict("key reused".into()),
+            GraphError::RunConflict("run reused".into()),
+            GraphError::IdempotencyInProgress("turn pending".into()),
+            GraphError::IdempotencyReplayUnavailable("stream started".into()),
             GraphError::TaskNotFound("task-1".into()),
             GraphError::SubagentBudgetExceeded("max_model_calls".into()),
             GraphError::Interrupt,
@@ -491,6 +527,19 @@ mod tests {
         assert_eq!(
             ErrorCode::SessionExecutionMismatch.as_str(),
             "SESSION_EXECUTION_MISMATCH"
+        );
+        assert_eq!(
+            ErrorCode::IdempotencyConflict.as_str(),
+            "IDEMPOTENCY_CONFLICT"
+        );
+        assert_eq!(ErrorCode::RunConflict.as_str(), "RUN_CONFLICT");
+        assert_eq!(
+            ErrorCode::IdempotencyInProgress.as_str(),
+            "IDEMPOTENCY_IN_PROGRESS"
+        );
+        assert_eq!(
+            ErrorCode::IdempotencyReplayUnavailable.as_str(),
+            "IDEMPOTENCY_REPLAY_UNAVAILABLE"
         );
         assert_eq!(
             "NOT_A_CODE".parse::<ErrorCode>(),

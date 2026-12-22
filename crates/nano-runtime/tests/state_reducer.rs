@@ -81,6 +81,7 @@ fn harness_state_schema_roundtrip() {
         }],
         extra: BTreeMap::from([("flag".into(), json!(true))]),
         submission_id: String::new(),
+        run_id: String::new(),
         attempt_id: String::new(),
         definition_hash: String::new(),
     };
@@ -96,8 +97,9 @@ fn harness_state_schema_roundtrip() {
     assert_eq!(restored.usage, state.usage);
     assert_eq!(restored.compactions, state.compactions);
     assert_eq!(restored.extra, state.extra);
-    assert_eq!(HarnessState::schema().channel_names().count(), 9);
+    assert_eq!(HarnessState::schema().channel_names().count(), 10);
     assert_eq!(restored.submission_id, state.submission_id);
+    assert_eq!(restored.run_id, state.run_id);
     assert_eq!(restored.attempt_id, state.attempt_id);
     assert_eq!(restored.definition_hash, state.definition_hash);
 }

@@ -237,6 +237,10 @@ pub struct StreamEnvelope {
     /// Turn identifier, when a submission is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<String>,
+    /// Stable public run identifier, when known (0.2.x defaults to
+    /// `submission_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Model attempt identifier, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
@@ -272,6 +276,7 @@ impl StreamEnvelope {
             seq,
             session_id: session_id.into(),
             submission_id,
+            run_id: None,
             attempt_id,
             execution_id,
             provisional,
@@ -279,6 +284,12 @@ impl StreamEnvelope {
             ts_ms,
             part,
         }
+    }
+
+    /// Sets the optional public run identifier on this envelope.
+    pub fn with_run_id(mut self, run_id: Option<String>) -> Self {
+        self.run_id = run_id;
+        self
     }
 
     /// Dedup key using session and sequence.

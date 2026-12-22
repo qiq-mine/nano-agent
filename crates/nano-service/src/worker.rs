@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use nano_runtime::{Clock, SessionManager};
+use nano_runtime::{Clock, SessionManager, TurnIdentity};
 use serde_json::{Value, json};
 
 use crate::environment::EnvironmentManager;
@@ -113,9 +113,24 @@ impl ServiceWorker {
 
     async fn execute(&self, job: &Job) -> ServiceResult<Value> {
         match &job.request {
-            JobRequest::Turn { session_id, text } => {
+            JobRequest::Turn {
+                session_id,
+                text,
+                run_id,
+                idempotency_key,
+            } => {
                 let session = self.sessions.open(session_id.clone());
-                let state = session.send(text.clone()).await?;
+                let mut identity = TurnIdentity::new();
+                if let Some(run_id) = run_id.clone().or_else(|| job.run_id.clone()) {
+                    identity = identity.with_run_id(run_id);
+                }
+                if let Some(key) = idempotency_key
+                    .clone()
+                    .or_else(|| job.idempotency_key.clone())
+                {
+                    identity = identity.with_idempotency_key(key);
+                }
+                let state = session.send_with_identity(text.clone(), identity).await?;
                 Ok(json!(state))
             }
             JobRequest::ApprovalResponse {

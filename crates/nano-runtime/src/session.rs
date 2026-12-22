@@ -24,7 +24,10 @@ use crate::execution_batch::ExecutionBatch;
 use crate::intake::{
     EvalCaseResult, EvalRunResult, assemble_eval_run, group_eval_runs, run_eval_suite,
 };
-use crate::journal::{ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState};
+use crate::journal::{
+    CompletedTurnBinding, ReconcileRequest, SessionBinding, ToolExecution, ToolExecutionState,
+    TurnIdentity, derive_turn_run_id, fresh_submission_id,
+};
 use crate::provenance::ContentSource;
 use crate::session_stream::{EnvelopeStream, dedup_envelopes};
 use crate::state::{CompactionRecord, HarnessState, MessageRecord, TodoItem, UsageTotals};
@@ -175,20 +178,58 @@ impl Session {
         user_text: impl Into<String>,
         source: ContentSource,
     ) -> Result<HarnessState> {
+        self.send_with_identity_from(user_text, TurnIdentity::new(), source)
+            .await
+    }
+
+    /// Sends a user message with an explicit turn identity.
+    ///
+    /// Supplying `run_id` fixes both the public run id and the 0.2.x
+    /// `submission_id` (they are 1:1). Supplying only `idempotency_key` derives
+    /// a stable run id; repeating the same key with the same input returns the
+    /// already-committed state without re-running the turn. Reusing a key with
+    /// different input fails with [`nano_types::ErrorCode::IdempotencyConflict`],
+    /// and reusing a run id fails with [`nano_types::ErrorCode::RunConflict`].
+    pub async fn send_with_identity(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+    ) -> Result<HarnessState> {
+        self.send_with_identity_from(user_text, identity, ContentSource::User)
+            .await
+    }
+
+    /// Sends input with an explicit turn identity and provenance `source`.
+    pub async fn send_with_identity_from(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+        source: ContentSource,
+    ) -> Result<HarnessState> {
         self.restore().await?;
         let text = user_text.into();
         let state = self.state().await.unwrap_or_default();
+        let request_hash = turn_request_hash(&self.id, &text, source)?;
+        let resolved = self.resolve_turn_identity(identity)?;
+        let previous_binding = self.binding().await?;
+        if resolved.tracked
+            && let Some(duplicate) = self
+                .check_existing_turn(&state, &resolved, &request_hash, false)
+                .await?
+        {
+            return Ok(duplicate);
+        }
         self.agent
             .guard_input(&self.id, &state, text.clone(), source)
             .await?;
-        let submission_id = format!(
-            "sub-{}",
-            crate::canonical::sha256_hex(
-                format!("{}:{}", self.id, crate::backend::now_ms_public()).as_bytes()
-            )
-        );
-        self.write_binding(Some(submission_id.clone())).await?;
-        let output = self
+        self.write_binding_fields(
+            Some(resolved.submission_id.clone()),
+            Some(resolved.run_id.clone()),
+            resolved.idempotency_key.clone(),
+            Some(request_hash.clone()),
+        )
+        .await?;
+        let output = match self
             .agent
             .graph()
             .invoke(
@@ -197,12 +238,20 @@ impl Session {
                         format!("user-{}", crate::backend::now_ms_public()),
                         nano_prebuilt::Message::user(text),
                     ).with_source(source)],
-                    "submission_id": submission_id,
+                    "submission_id": resolved.submission_id.clone(),
+                    "run_id": resolved.run_id.clone(),
                     "definition_hash": self.agent.definition_hash(),
                 }),
                 &self.config(),
             )
-            .await?;
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                self.restore_binding(previous_binding).await?;
+                return Err(error);
+            }
+        };
         let decoded = decode_state(output)?;
         if let Some(text) = decoded
             .messages
@@ -213,6 +262,9 @@ impl Session {
                 .guard_output(&self.id, &decoded, text, ContentSource::System)
                 .await?;
         }
+        if resolved.tracked {
+            self.record_completed_turn(&resolved, &request_hash).await?;
+        }
         Ok(decoded)
     }
 
@@ -222,25 +274,69 @@ impl Session {
         user_text: impl Into<String>,
         modes: impl Into<StreamModes>,
     ) -> Result<EnvelopeStream> {
+        self.stream_with_identity_from(user_text, TurnIdentity::new(), ContentSource::User, modes)
+            .await
+    }
+
+    /// Streams a user message with an explicit turn identity.
+    pub async fn stream_with_identity(
+        &self,
+        user_text: impl Into<String>,
+        modes: impl Into<StreamModes>,
+        identity: TurnIdentity,
+    ) -> Result<EnvelopeStream> {
+        self.stream_with_identity_from(user_text, identity, ContentSource::User, modes)
+            .await
+    }
+
+    /// Streams input with an explicit turn identity and provenance `source`.
+    ///
+    /// Duplicate stream retries return
+    /// [`nano_types::ErrorCode::IdempotencyReplayUnavailable`] until durable
+    /// event replay is implemented; they never re-execute the turn.
+    pub async fn stream_with_identity_from(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+        source: ContentSource,
+        modes: impl Into<StreamModes>,
+    ) -> Result<EnvelopeStream> {
         self.restore().await?;
         let text = user_text.into();
+        let modes = modes.into();
         let state = self.state().await.unwrap_or_default();
+        let request_hash = turn_request_hash(&self.id, &text, source)?;
+        let resolved = self.resolve_turn_identity(identity)?;
+        let previous_binding = self.binding().await?;
+        if resolved.tracked
+            && self
+                .check_existing_turn(&state, &resolved, &request_hash, true)
+                .await?
+                .is_some()
+        {
+            return Err(nano_types::GraphError::IdempotencyReplayUnavailable(
+                format!(
+                    "turn `{}` already ran; duplicate stream retries cannot be replayed",
+                    resolved.run_id
+                ),
+            ));
+        }
         self.agent
-            .guard_input(&self.id, &state, text.clone(), ContentSource::User)
+            .guard_input(&self.id, &state, text.clone(), source)
             .await?;
-        let submission_id = format!(
-            "sub-{}",
-            crate::canonical::sha256_hex(
-                format!("{}:{}", self.id, crate::backend::now_ms_public()).as_bytes()
-            )
-        );
-        self.write_binding(Some(submission_id.clone())).await?;
+        self.write_binding_fields(
+            Some(resolved.submission_id.clone()),
+            Some(resolved.run_id.clone()),
+            resolved.idempotency_key.clone(),
+            Some(request_hash.clone()),
+        )
+        .await?;
         let last_seq = self
             .binding()
             .await?
             .map(|binding| binding.last_stream_seq)
             .unwrap_or(0);
-        let handle: StreamHandle = self
+        let handle: StreamHandle = match self
             .agent
             .graph()
             .stream(
@@ -248,18 +344,29 @@ impl Session {
                     "messages": [MessageRecord::new(
                         format!("user-{}", crate::backend::now_ms_public()),
                         nano_prebuilt::Message::user(text),
-                    ).with_source(ContentSource::User)],
-                    "submission_id": submission_id.clone(),
+                    ).with_source(source)],
+                    "submission_id": resolved.submission_id.clone(),
+                    "run_id": resolved.run_id.clone(),
                     "definition_hash": self.agent.definition_hash(),
                 }),
                 &self.config(),
                 modes,
             )
-            .await?;
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.restore_binding(previous_binding).await?;
+                return Err(error);
+            }
+        };
+        if resolved.tracked {
+            self.record_completed_turn(&resolved, &request_hash).await?;
+        }
         Ok(EnvelopeStream::new(
             handle,
             self.id.clone(),
-            Some(submission_id),
+            Some(resolved.submission_id),
             if state.attempt_id.is_empty() {
                 None
             } else {
@@ -267,7 +374,8 @@ impl Session {
             },
             last_seq,
             self.agent.clock().as_ref(),
-        ))
+        )
+        .with_run_id(Some(resolved.run_id)))
     }
 
     /// Records the last emitted stream sequence for reconnect.
@@ -276,8 +384,7 @@ impl Session {
             session_id: self.id.clone(),
             definition_id: self.agent.definition_id().to_owned(),
             definition_hash: self.agent.definition_hash().to_owned(),
-            submission_id: None,
-            last_stream_seq: 0,
+            ..SessionBinding::default()
         });
         binding.last_stream_seq = seq;
         self.agent
@@ -1067,13 +1174,26 @@ impl Session {
     }
 
     async fn write_binding(&self, submission_id: Option<String>) -> Result<()> {
-        let last_stream_seq = self
-            .agent
-            .execution_store()
-            .get_session_binding(&self.id)
-            .await?
+        let run_id = submission_id.clone();
+        self.write_binding_fields(submission_id, run_id, None, None)
+            .await
+    }
+
+    async fn write_binding_fields(
+        &self,
+        submission_id: Option<String>,
+        run_id: Option<String>,
+        idempotency_key: Option<String>,
+        request_hash: Option<String>,
+    ) -> Result<()> {
+        let previous = self.binding().await?;
+        let last_stream_seq = previous
+            .as_ref()
             .map(|binding| binding.last_stream_seq)
             .unwrap_or(0);
+        let completed_turns = previous
+            .map(|binding| binding.completed_turns)
+            .unwrap_or_default();
         self.agent
             .execution_store()
             .put_session_binding(SessionBinding {
@@ -1081,9 +1201,203 @@ impl Session {
                 definition_id: self.agent.definition_id().to_owned(),
                 definition_hash: self.agent.definition_hash().to_owned(),
                 submission_id,
+                run_id,
+                idempotency_key,
+                request_hash,
+                completed_turns,
                 last_stream_seq,
             })
             .await
+    }
+
+    async fn record_completed_turn(
+        &self,
+        resolved: &ResolvedTurn,
+        request_hash: &str,
+    ) -> Result<()> {
+        let mut binding = self.binding().await?.unwrap_or(SessionBinding {
+            session_id: self.id.clone(),
+            definition_id: self.agent.definition_id().to_owned(),
+            definition_hash: self.agent.definition_hash().to_owned(),
+            ..SessionBinding::default()
+        });
+        let already_recorded = binding.completed_turns.iter().any(|record| {
+            record.run_id == resolved.run_id
+                && record.idempotency_key == resolved.idempotency_key
+                && record.request_hash == request_hash
+        });
+        if !already_recorded {
+            binding.completed_turns.push(CompletedTurnBinding {
+                run_id: resolved.run_id.clone(),
+                idempotency_key: resolved.idempotency_key.clone(),
+                request_hash: request_hash.to_owned(),
+            });
+        }
+        binding.submission_id = Some(resolved.submission_id.clone());
+        binding.run_id = Some(resolved.run_id.clone());
+        binding.idempotency_key = resolved.idempotency_key.clone();
+        binding.request_hash = Some(request_hash.to_owned());
+        self.agent
+            .execution_store()
+            .put_session_binding(binding)
+            .await
+    }
+
+    async fn restore_binding(&self, previous: Option<SessionBinding>) -> Result<()> {
+        match previous {
+            Some(binding) => {
+                self.agent
+                    .execution_store()
+                    .put_session_binding(binding)
+                    .await
+            }
+            None => {
+                let last_stream_seq = self
+                    .binding()
+                    .await?
+                    .map(|binding| binding.last_stream_seq)
+                    .unwrap_or(0);
+                self.agent
+                    .execution_store()
+                    .put_session_binding(SessionBinding {
+                        session_id: self.id.clone(),
+                        definition_id: self.agent.definition_id().to_owned(),
+                        definition_hash: self.agent.definition_hash().to_owned(),
+                        last_stream_seq,
+                        ..SessionBinding::default()
+                    })
+                    .await
+            }
+        }
+    }
+
+    fn resolve_turn_identity(&self, identity: TurnIdentity) -> Result<ResolvedTurn> {
+        identity.validate()?;
+        let (run_id, tracked) = match identity.run_id {
+            Some(run_id) => (run_id, true),
+            None => match identity.idempotency_key.as_deref() {
+                Some(key) => (
+                    derive_turn_run_id("session", &self.agent.principal().id, &self.id, key),
+                    true,
+                ),
+                None => (
+                    fresh_submission_id(&self.id, self.agent.clock().now_ms()),
+                    false,
+                ),
+            },
+        };
+        Ok(ResolvedTurn {
+            submission_id: run_id.clone(),
+            run_id,
+            idempotency_key: identity.idempotency_key,
+            tracked,
+        })
+    }
+
+    async fn check_existing_turn(
+        &self,
+        state: &HarnessState,
+        resolved: &ResolvedTurn,
+        request_hash: &str,
+        stream: bool,
+    ) -> Result<Option<HarnessState>> {
+        let Some(binding) = self.binding().await? else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<(CompletedTurnBinding, bool)> = binding
+            .completed_turns
+            .iter()
+            .cloned()
+            .map(|record| (record, true))
+            .collect();
+        if let Some(latest_run) = binding.effective_run_id() {
+            let represented = candidates
+                .iter()
+                .any(|(record, _)| record.run_id == latest_run);
+            if !represented {
+                candidates.push((
+                    CompletedTurnBinding {
+                        run_id: latest_run.to_owned(),
+                        idempotency_key: binding.idempotency_key.clone(),
+                        request_hash: binding.request_hash.clone().unwrap_or_default(),
+                    },
+                    false,
+                ));
+            }
+        }
+        if let Some(key) = resolved.idempotency_key.as_deref() {
+            if let Some((record, completed)) = candidates
+                .iter()
+                .find(|(record, _)| record.idempotency_key.as_deref() == Some(key))
+            {
+                let same_request =
+                    record.run_id == resolved.run_id && record.request_hash == request_hash;
+                if same_request {
+                    return self.duplicate_turn(state, resolved, stream, *completed);
+                }
+                return Err(nano_types::GraphError::IdempotencyConflict(format!(
+                    "idempotency key `{key}` was already used with a different turn request"
+                )));
+            }
+            if candidates
+                .iter()
+                .any(|(record, _)| record.run_id == resolved.run_id)
+            {
+                return Err(nano_types::GraphError::RunConflict(format!(
+                    "run id `{}` was already used by a different turn submission",
+                    resolved.run_id
+                )));
+            }
+            return Ok(None);
+        }
+        if let Some((record, completed)) = candidates
+            .iter()
+            .find(|(record, _)| record.run_id == resolved.run_id)
+        {
+            if record.idempotency_key.is_some() {
+                return Err(nano_types::GraphError::RunConflict(format!(
+                    "run id `{}` was already used with an idempotency key",
+                    resolved.run_id
+                )));
+            }
+            if record.request_hash == request_hash {
+                return self.duplicate_turn(state, resolved, stream, *completed);
+            }
+            return Err(nano_types::GraphError::RunConflict(format!(
+                "run id `{}` was already used by a different turn request",
+                resolved.run_id
+            )));
+        }
+        Ok(None)
+    }
+
+    fn duplicate_turn(
+        &self,
+        state: &HarnessState,
+        resolved: &ResolvedTurn,
+        stream: bool,
+        completed: bool,
+    ) -> Result<Option<HarnessState>> {
+        if stream {
+            return Err(nano_types::GraphError::IdempotencyReplayUnavailable(
+                format!(
+                    "turn `{}` already ran; duplicate stream retries cannot be replayed",
+                    resolved.run_id
+                ),
+            ));
+        }
+        if effective_state_run(state) == resolved.run_id {
+            return Ok(Some(state.clone()));
+        }
+        if completed {
+            return Err(nano_types::GraphError::IdempotencyReplayUnavailable(
+                format!(
+                    "turn `{}` already ran but the current session state has moved on",
+                    resolved.run_id
+                ),
+            ));
+        }
+        Ok(None)
     }
 
     async fn recorded_definition(&self) -> Result<RecordedDefinition> {
@@ -1127,6 +1441,33 @@ impl Session {
             })
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedTurn {
+    run_id: String,
+    submission_id: String,
+    idempotency_key: Option<String>,
+    tracked: bool,
+}
+
+fn effective_state_run(state: &HarnessState) -> &str {
+    if state.run_id.is_empty() {
+        &state.submission_id
+    } else {
+        &state.run_id
+    }
+}
+
+fn turn_request_hash(session_id: &str, text: &str, source: ContentSource) -> Result<String> {
+    let payload = json!({
+        "v": 1,
+        "session_id": session_id,
+        "text": text,
+        "source": source.as_str(),
+    });
+    let bytes = crate::canonical::canonical_json_bytes(&payload)?;
+    Ok(crate::canonical::sha256_hex(&bytes))
 }
 
 fn recorded_id_matches(recorded: &RecordedDefinition, current_id: &str) -> bool {

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -34,7 +35,7 @@ use nano_a2ui::{
 use nano_runtime::{
     ApprovalResponse, EnvelopeStream, PendingInteraction, Principal, PrincipalKind,
     QuestionResponse, ReconcileOutcome, ReconcileRequest, RuntimeProfile, Session, SessionManager,
-    build_trace_tree,
+    TurnIdentity, build_trace_tree, derive_turn_run_id, fresh_submission_id,
 };
 use nano_stream::{StreamMode, StreamModes};
 use nano_types::{ErrorCode, GraphError};
@@ -48,6 +49,11 @@ use tokio::task::JoinHandle;
 use crate::api::ServiceApi;
 use crate::environment::{EnvironmentManager, ManagedEnvironment};
 use crate::error::{ServiceError, ServiceResult};
+use crate::store::{IdempotencyClaim, IdempotencyRecord, ServiceStore};
+
+const HTTP_MESSAGES_SCOPE: &str = "http:messages";
+const HTTP_STREAM_SCOPE: &str = "http:stream";
+const RUN_ID_HEADER: &str = "x-nano-run-id";
 
 /// Maximum accepted JSON request body size.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -239,20 +245,51 @@ impl HttpApi {
                     self.require_session_owner(&principal, session_id).await?;
                     let request: MessageRequest = parse_json(body)?;
                     validate_non_empty("text", &request.text)?;
+                    let request_hash = http_turn_request_hash(
+                        HTTP_MESSAGES_SCOPE,
+                        session_id,
+                        &request.text,
+                        None,
+                    )?;
+                    let action = self
+                        .prepare_http_turn(
+                            headers,
+                            &principal,
+                            session_id,
+                            HTTP_MESSAGES_SCOPE,
+                            &request_hash,
+                            request.idempotency_key.as_deref(),
+                            request.run_id.as_deref(),
+                        )
+                        .await?;
+                    let turn = match action {
+                        HttpTurnAction::Replay { run_id, response } => {
+                            let response = json_response(StatusCode::OK, response);
+                            return Ok(with_run_id_header(response, &run_id));
+                        }
+                        HttpTurnAction::Execute(turn) => turn,
+                    };
                     let session = self.sessions.open(session_id.to_owned());
-                    let state = session
-                        .send(request.text)
-                        .await
-                        .map_err(HttpFailure::from_graph)?;
+                    let identity = turn.identity();
+                    let state = match session.send_with_identity(request.text, identity).await {
+                        Ok(state) => state,
+                        Err(error) => {
+                            turn.release(self.api.store()).await;
+                            return Err(HttpFailure::from_graph(error));
+                        }
+                    };
                     let usage = state.usage.clone();
-                    Ok(json_response(
-                        StatusCode::OK,
-                        json!({
-                            "session_id": session_id,
-                            "state": state,
-                            "usage": usage,
-                        }),
-                    ))
+                    let response_body = json!({
+                        "session_id": session_id,
+                        "run_id": turn.run_id,
+                        "state": state,
+                        "usage": usage,
+                    });
+                    turn.complete(self.api.store(), response_body.clone())
+                        .await
+                        .map_err(HttpFailure::from_service)?;
+                    let response = json_response(StatusCode::OK, response_body);
+                    Ok(with_run_id_header(response, &turn.run_id))
                 }
                 "stream" => {
                     if method != Method::POST {
@@ -263,11 +300,53 @@ impl HttpApi {
                     let request: StreamRequest = parse_json(body)?;
                     validate_non_empty("text", &request.text)?;
                     let modes = parse_stream_modes(request.modes.as_deref())?;
+                    let request_hash = http_turn_request_hash(
+                        HTTP_STREAM_SCOPE,
+                        session_id,
+                        &request.text,
+                        request.modes.as_deref(),
+                    )?;
+                    let action = self
+                        .prepare_http_turn(
+                            headers,
+                            &principal,
+                            session_id,
+                            HTTP_STREAM_SCOPE,
+                            &request_hash,
+                            request.idempotency_key.as_deref(),
+                            request.run_id.as_deref(),
+                        )
+                        .await?;
+                    let turn = match action {
+                        HttpTurnAction::Replay { run_id, .. } => {
+                            return Err(HttpFailure::new(
+                                StatusCode::CONFLICT,
+                                ErrorCode::IdempotencyReplayUnavailable,
+                                format!(
+                                    "stream run `{run_id}` already ran; durable event replay is not available yet"
+                                ),
+                            ));
+                        }
+                        HttpTurnAction::Execute(turn) => turn,
+                    };
                     let session = self.sessions.open(session_id.to_owned());
-                    let stream = session
-                        .stream(request.text, modes)
+                    let identity = turn.identity();
+                    let stream = match session
+                        .stream_with_identity(request.text, modes, identity)
                         .await
-                        .map_err(HttpFailure::from_graph)?;
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            turn.release(self.api.store()).await;
+                            return Err(HttpFailure::from_graph(error));
+                        }
+                    };
+                    turn.complete(
+                        self.api.store(),
+                        json!({ "run_id": turn.run_id, "kind": "stream" }),
+                    )
+                    .await
+                    .map_err(HttpFailure::from_service)?;
                     Ok(sse_response(session, stream))
                 }
                 "pending" => {
@@ -608,6 +687,183 @@ impl HttpApi {
             HttpFailure::bad_request("environment manager is not configured for this HTTP API")
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_http_turn(
+        &self,
+        headers: &HeaderMap,
+        principal: &Principal,
+        session_id: &str,
+        scope: &'static str,
+        request_hash: &str,
+        body_key: Option<&str>,
+        body_run_id: Option<&str>,
+    ) -> Result<HttpTurnAction, HttpFailure> {
+        let header_key = normalize_optional_identity(
+            "Idempotency-Key",
+            header_optional(headers, "idempotency-key")?.as_deref(),
+        )?;
+        let body_key = normalize_optional_identity("idempotency_key", body_key)?;
+        let key = match (header_key, body_key) {
+            (Some(header), Some(body)) if header != body => {
+                return Err(HttpFailure::bad_request(
+                    "idempotency_key body field and Idempotency-Key header differ",
+                ));
+            }
+            (Some(header), _) => Some(header),
+            (None, body) => body,
+        };
+        let explicit_run_id = normalize_optional_identity("run_id", body_run_id)?;
+        let now_ms = system_now_ms();
+        let run_id = match explicit_run_id.as_deref() {
+            Some(run_id) => run_id.to_owned(),
+            None => match key.as_deref() {
+                Some(key) => derive_turn_run_id(scope, &principal.id, session_id, key),
+                None => fresh_submission_id(session_id, now_ms),
+            },
+        };
+        let turn = PendingHttpTurn {
+            scope,
+            owner_id: principal.id.clone(),
+            session_id: session_id.to_owned(),
+            key: key.clone(),
+            run_id: run_id.clone(),
+            tracked: key.is_some() || explicit_run_id.is_some(),
+        };
+        if !turn.tracked {
+            return Ok(HttpTurnAction::Execute(turn));
+        }
+        let record = IdempotencyRecord {
+            scope: scope.to_owned(),
+            owner_id: principal.id.clone(),
+            session_id: session_id.to_owned(),
+            idempotency_key: key,
+            request_hash: request_hash.to_owned(),
+            run_id: run_id.clone(),
+            job_id: None,
+            response: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        match self
+            .api
+            .store()
+            .claim_idempotency(record)
+            .await
+            .map_err(HttpFailure::from_service)?
+        {
+            IdempotencyClaim::Created(_) => Ok(HttpTurnAction::Execute(turn)),
+            IdempotencyClaim::Existing(existing) => match existing.response {
+                Some(response) => Ok(HttpTurnAction::Replay {
+                    run_id: existing.run_id,
+                    response,
+                }),
+                None => Err(HttpFailure::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::IdempotencyInProgress,
+                    format!("request for run `{}` is still in progress", existing.run_id),
+                )),
+            },
+        }
+    }
+}
+
+enum HttpTurnAction {
+    Execute(PendingHttpTurn),
+    Replay { run_id: String, response: Value },
+}
+
+struct PendingHttpTurn {
+    scope: &'static str,
+    owner_id: String,
+    session_id: String,
+    key: Option<String>,
+    run_id: String,
+    tracked: bool,
+}
+
+impl PendingHttpTurn {
+    fn identity(&self) -> TurnIdentity {
+        let mut identity = TurnIdentity::new().with_run_id(self.run_id.clone());
+        if let Some(key) = self.key.clone() {
+            identity = identity.with_idempotency_key(key);
+        }
+        identity
+    }
+
+    async fn complete(&self, store: &Arc<dyn ServiceStore>, response: Value) -> ServiceResult<()> {
+        if !self.tracked {
+            return Ok(());
+        }
+        store
+            .complete_idempotency(
+                self.scope,
+                &self.owner_id,
+                &self.session_id,
+                &self.run_id,
+                response,
+                system_now_ms(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn release(&self, store: &Arc<dyn ServiceStore>) {
+        if self.tracked {
+            let _ = store
+                .release_idempotency(self.scope, &self.owner_id, &self.session_id, &self.run_id)
+                .await;
+        }
+    }
+}
+
+fn normalize_optional_identity(
+    field: &str,
+    value: Option<&str>,
+) -> Result<Option<String>, HttpFailure> {
+    match value {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err(HttpFailure::bad_request(format!(
+                    "`{field}` must not be empty when provided"
+                )))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
+fn http_turn_request_hash(
+    scope: &str,
+    session_id: &str,
+    text: &str,
+    modes: Option<&[String]>,
+) -> Result<String, HttpFailure> {
+    let modes = modes.map(|modes| {
+        let mut sorted = modes.to_vec();
+        sorted.sort();
+        sorted
+    });
+    let payload = json!({
+        "v": 1,
+        "scope": scope,
+        "session_id": session_id,
+        "text": text,
+        "modes": modes,
+    });
+    let bytes =
+        nano_runtime::canonical::canonical_json_bytes(&payload).map_err(HttpFailure::from_graph)?;
+    Ok(nano_runtime::canonical::sha256_hex(&bytes))
+}
+
+fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +879,10 @@ struct CreateSessionRequest {
 struct MessageRequest {
     #[serde(alias = "message")]
     text: String,
+    #[serde(default, alias = "idempotencyKey")]
+    idempotency_key: Option<String>,
+    #[serde(default, alias = "runId")]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,6 +891,10 @@ struct StreamRequest {
     text: String,
     #[serde(default)]
     modes: Option<Vec<String>>,
+    #[serde(default, alias = "idempotencyKey")]
+    idempotency_key: Option<String>,
+    #[serde(default, alias = "runId")]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,6 +1091,10 @@ impl HttpFailure {
             | ErrorCode::UnknownOutcome
             | ErrorCode::ReconcileRejected
             | ErrorCode::SessionExecutionMismatch
+            | ErrorCode::IdempotencyConflict
+            | ErrorCode::RunConflict
+            | ErrorCode::IdempotencyInProgress
+            | ErrorCode::IdempotencyReplayUnavailable
             | ErrorCode::NodeCancelled => StatusCode::CONFLICT,
             ErrorCode::NodeTimeout => StatusCode::GATEWAY_TIMEOUT,
             ErrorCode::Internal | ErrorCode::AuditWriteFailed => StatusCode::INTERNAL_SERVER_ERROR,
@@ -852,6 +1120,24 @@ impl HttpFailure {
                 Self::new(StatusCode::CONFLICT, ErrorCode::InvalidGraph, message)
             }
             ServiceError::InvalidRequest(message) => Self::bad_request(message),
+            ServiceError::IdempotencyConflict(message) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::IdempotencyConflict,
+                message,
+            ),
+            ServiceError::RunConflict(message) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::RunConflict, message)
+            }
+            ServiceError::IdempotencyInProgress(message) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::IdempotencyInProgress,
+                message,
+            ),
+            ServiceError::IdempotencyReplayUnavailable(message) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::IdempotencyReplayUnavailable,
+                message,
+            ),
             ServiceError::Storage(message) | ServiceError::Environment(message) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::Internal,
@@ -1021,9 +1307,18 @@ async fn read_body(body: Incoming) -> Result<Bytes, HttpFailure> {
 fn empty_response(status: StatusCode) -> Response<HttpBody> {
     let mut response = Response::new(Empty::<Bytes>::new().boxed_unsync());
     *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "content-type, idempotency-key, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, x-nano-run-id, last-event-id",
+        ),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
     response
 }
 
@@ -1042,7 +1337,7 @@ fn json_response(status: StatusCode, value: Value) -> Response<HttpBody> {
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "content-type, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, last-event-id",
+            "content-type, idempotency-key, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, x-nano-run-id, last-event-id",
         ),
     );
     headers.insert(
@@ -1052,7 +1347,15 @@ fn json_response(status: StatusCode, value: Value) -> Response<HttpBody> {
     response
 }
 
+fn with_run_id_header(mut response: Response<HttpBody>, run_id: &str) -> Response<HttpBody> {
+    if let Ok(value) = HeaderValue::from_str(run_id) {
+        response.headers_mut().insert(RUN_ID_HEADER, value);
+    }
+    response
+}
+
 fn sse_response(session: Session, mut stream: EnvelopeStream) -> Response<HttpBody> {
+    let run_id = stream.run_id().map(ToOwned::to_owned);
     let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_BUFFER);
     tokio::spawn(async move {
         while let Some(event) = stream.next().await {
@@ -1091,9 +1394,14 @@ fn sse_response(session: Session, mut stream: EnvelopeStream) -> Response<HttpBo
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "content-type, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, last-event-id",
+            "content-type, idempotency-key, x-nano-principal-id, x-nano-principal-kind, x-nano-principal-display-name, x-nano-run-id, last-event-id",
         ),
     );
+    if let Some(run_id) = run_id
+        && let Ok(value) = HeaderValue::from_str(&run_id)
+    {
+        headers.insert(RUN_ID_HEADER, value);
+    }
     response
 }
 

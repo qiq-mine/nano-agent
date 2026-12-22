@@ -2,6 +2,8 @@
 
 use nano_prebuilt::ToolOutput;
 use nano_types::{GraphError, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -232,8 +234,106 @@ impl ToolExecution {
     }
 }
 
-/// Session binding written at session start and checked on restore.
+/// Caller-supplied identity for one logical turn.
+///
+/// In 0.2.x an explicit `run_id` is also used as the runtime `submission_id`
+/// so the run/submission mapping stays 1:1. When `run_id` is absent, the
+/// runtime generates a fresh `submission_id` and records it as the run id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnIdentity {
+    /// Stable public run identifier for this turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Optional caller idempotency key bound to this turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+impl TurnIdentity {
+    /// Creates an empty identity that lets the runtime generate a fresh run id.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an explicit run identifier.
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    /// Sets a caller idempotency key.
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// Validates non-empty values when provided.
+    pub fn validate(&self) -> Result<()> {
+        if self
+            .run_id
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(GraphError::InvalidGraph(
+                "run_id must not be empty when provided".into(),
+            ));
+        }
+        if self
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(GraphError::InvalidGraph(
+                "idempotency_key must not be empty when provided".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Derives the stable public run id for a caller idempotency key.
+///
+/// The input scope distinguishes turn entrypoints (job queue, HTTP messages,
+/// HTTP stream) so unrelated endpoints do not collide, while retries in the
+/// same scope and session always map to the same run id.
+pub fn derive_turn_run_id(
+    scope: &str,
+    owner_id: &str,
+    session_id: &str,
+    idempotency_key: &str,
+) -> String {
+    let digest = sha256_hex(
+        format!("nano-agent-turn-v1|{scope}|{owner_id}|{session_id}|{idempotency_key}").as_bytes(),
+    );
+    format!("run-{}", &digest[..32])
+}
+
+/// Generates a fresh runtime submission id (also used as the default run id).
+pub fn fresh_submission_id(session_id: &str, now_ms: u64) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "sub-{}",
+        sha256_hex(format!("{session_id}:{now_ms}:{counter}").as_bytes())
+    )
+}
+
+/// Persisted record of one committed turn identity for duplicate/conflict checks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedTurnBinding {
+    /// Stable public run identifier (equal to `submission_id` in 0.2.x).
+    pub run_id: String,
+    /// Caller idempotency key, when it matched a completed turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Canonical hash of the turn input.
+    pub request_hash: String,
+}
+
+/// Session binding written at session start and checked on restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionBinding {
     /// Session identifier.
     pub session_id: String,
@@ -244,9 +344,29 @@ pub struct SessionBinding {
     /// Latest submission identifier, when a turn has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<String>,
+    /// Latest public run identifier. `None` on legacy records falls back to
+    /// `submission_id` without being rewritten on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Caller idempotency key bound to the latest turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Canonical hash of the latest turn input for duplicate/conflict checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
+    /// Recently committed turns retained for idempotent retry/conflict checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_turns: Vec<CompletedTurnBinding>,
     /// Last emitted stream sequence number for reconnect.
     #[serde(default)]
     pub last_stream_seq: u64,
+}
+
+impl SessionBinding {
+    /// Returns the effective run id, falling back to `submission_id` for old rows.
+    pub fn effective_run_id(&self) -> Option<&str> {
+        self.run_id.as_deref().or(self.submission_id.as_deref())
+    }
 }
 
 /// Outcome chosen by reconcile.

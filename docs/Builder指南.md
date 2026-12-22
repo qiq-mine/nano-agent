@@ -333,7 +333,7 @@ let middleware = SkillsMiddleware::governed(backend, vec!["skills".into()], regi
 
 ### 8.1 嵌入或 API/worker 分离
 
-- 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, pending_interactions, respond, ...}`。
+- 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, send_with_identity, stream_with_identity, pending_interactions, respond, ...}`。调用方需要幂等重试或稳定 run 名称时使用 `TurnIdentity::new().with_idempotency_key("key")`（或 `.with_run_id("run-...")`）；同 key 同输入重试返回已提交状态，不重跑模型/工具。
 - API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
 - 本仓库不负责终端用户认证与 ownership 分配；应用必须在调用 service 前完成认证并传入 verified `Principal`。
 

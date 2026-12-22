@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nano_runtime::Principal;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::{Client, NoTls};
@@ -13,12 +14,117 @@ use crate::environment::ManagedEnvironment;
 use crate::error::{ServiceError, ServiceResult};
 use crate::job::{Job, JobStatus};
 
+/// Durable idempotency record shared by job submission and HTTP execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    /// Endpoint/entrypoint namespace (`job:turn`, `http:messages`, `http:stream`).
+    pub scope: String,
+    /// Owner principal id.
+    pub owner_id: String,
+    /// Session id.
+    pub session_id: String,
+    /// Caller idempotency key, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Canonical request fingerprint for duplicate/conflict checks.
+    pub request_hash: String,
+    /// Stable public run id derived from the key or supplied by the caller.
+    pub run_id: String,
+    /// Bound turn job id, when the request enqueues a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// Stored successful response payload, when completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+    /// Creation timestamp.
+    pub created_at_ms: u64,
+    /// Last mutation timestamp.
+    pub updated_at_ms: u64,
+}
+
+impl IdempotencyRecord {
+    /// Deterministic storage id for this record.
+    pub fn record_id(&self) -> String {
+        idempotency_record_id(
+            &self.scope,
+            &self.owner_id,
+            &self.session_id,
+            self.idempotency_key.as_deref(),
+            &self.run_id,
+        )
+    }
+}
+
+/// Result of atomically claiming an idempotency record.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IdempotencyClaim {
+    /// The record was newly created; the caller owns execution.
+    Created(IdempotencyRecord),
+    /// A matching record already exists.
+    Existing(IdempotencyRecord),
+}
+
+/// Result of atomically creating a turn job with its idempotency record.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnJobOutcome {
+    /// A new job was created.
+    Created(Job),
+    /// A matching prior submission exists and its job is returned.
+    Existing(Job),
+}
+
+fn idempotency_record_id(
+    scope: &str,
+    owner_id: &str,
+    session_id: &str,
+    idempotency_key: Option<&str>,
+    run_id: &str,
+) -> String {
+    let input = match idempotency_key {
+        Some(key) => format!("key|{scope}|{owner_id}|{session_id}|{key}"),
+        None => format!("run|{scope}|{owner_id}|{session_id}|{run_id}"),
+    };
+    nano_runtime::canonical::sha256_hex(input.as_bytes())
+}
+
+fn resolve_idempotency_claim(
+    existing_by_key: Option<IdempotencyRecord>,
+    existing_by_run: Option<IdempotencyRecord>,
+    incoming: &IdempotencyRecord,
+) -> ServiceResult<Option<IdempotencyRecord>> {
+    if let Some(existing) = existing_by_key {
+        if existing.request_hash == incoming.request_hash && existing.run_id == incoming.run_id {
+            return Ok(Some(existing));
+        }
+        return Err(ServiceError::IdempotencyConflict(format!(
+            "idempotency key `{}` was already used with a different request",
+            incoming.idempotency_key.as_deref().unwrap_or("")
+        )));
+    }
+    if let Some(existing) = existing_by_run {
+        if existing.scope == incoming.scope
+            && existing.owner_id == incoming.owner_id
+            && existing.session_id == incoming.session_id
+            && existing.idempotency_key == incoming.idempotency_key
+            && existing.request_hash == incoming.request_hash
+        {
+            return Ok(Some(existing));
+        }
+        return Err(ServiceError::RunConflict(format!(
+            "run id `{}` was already used by a different submission",
+            incoming.run_id
+        )));
+    }
+    Ok(None)
+}
+
 /// Persistence boundary for the service layer.
 ///
 /// Memory and Postgres implementations store the same job/owner/environment
 /// model. Postgres uses the same database connection conventions as the
 /// runtime execution store and creates `nano_agent_jobs`,
-/// `nano_agent_session_owners`, and `nano_agent_environments`.
+/// `nano_agent_session_owners`, `nano_agent_environments`, and
+/// `nano_agent_idempotency`.
 #[async_trait]
 pub trait ServiceStore: Send + Sync {
     /// Inserts or replaces a job.
@@ -74,6 +180,48 @@ pub trait ServiceStore: Send + Sync {
     ) -> ServiceResult<Option<ManagedEnvironment>>;
     /// Lists managed environments.
     async fn list_managed_environments(&self) -> ServiceResult<Vec<ManagedEnvironment>>;
+    /// Atomically creates a turn job and its idempotency record, or returns the
+    /// existing job for a matching submission. Conflicting reuse of a key or
+    /// run id returns structured errors.
+    async fn create_turn_job(
+        &self,
+        job: Job,
+        record: IdempotencyRecord,
+    ) -> ServiceResult<TurnJobOutcome>;
+    /// Atomically claims an idempotency record for HTTP execution.
+    async fn claim_idempotency(&self, record: IdempotencyRecord)
+    -> ServiceResult<IdempotencyClaim>;
+    /// Returns an idempotency record by scoped key.
+    async fn get_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>>;
+    /// Returns an idempotency record by run id.
+    async fn get_idempotency_by_run(
+        &self,
+        run_id: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>>;
+    /// Stores the successful response payload for a claimed record.
+    async fn complete_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+        response: Value,
+        now_ms: u64,
+    ) -> ServiceResult<IdempotencyRecord>;
+    /// Releases an unfinished claim after a failed execution so it can be retried.
+    async fn release_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+    ) -> ServiceResult<()>;
 }
 
 /// In-memory service store used for tests and single-process deployments.
@@ -87,6 +235,34 @@ struct MemoryServiceState {
     jobs: BTreeMap<String, Job>,
     owners: BTreeMap<String, Principal>,
     environments: BTreeMap<String, ManagedEnvironment>,
+    idempotency: BTreeMap<String, IdempotencyRecord>,
+}
+
+impl MemoryServiceState {
+    fn idempotency_by_key(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        key: &str,
+    ) -> Option<IdempotencyRecord> {
+        self.idempotency
+            .values()
+            .find(|record| {
+                record.scope == scope
+                    && record.owner_id == owner_id
+                    && record.session_id == session_id
+                    && record.idempotency_key.as_deref() == Some(key)
+            })
+            .cloned()
+    }
+
+    fn idempotency_by_run(&self, run_id: &str) -> Option<IdempotencyRecord> {
+        self.idempotency
+            .values()
+            .find(|record| record.run_id == run_id)
+            .cloned()
+    }
 }
 
 impl MemoryServiceStore {
@@ -268,6 +444,128 @@ impl ServiceStore for MemoryServiceStore {
         let state = self.lock()?;
         Ok(state.environments.values().cloned().collect())
     }
+
+    async fn create_turn_job(
+        &self,
+        job: Job,
+        record: IdempotencyRecord,
+    ) -> ServiceResult<TurnJobOutcome> {
+        let mut state = self.lock()?;
+        let existing_by_key = record.idempotency_key.as_deref().and_then(|key| {
+            state.idempotency_by_key(&record.scope, &record.owner_id, &record.session_id, key)
+        });
+        let existing_by_run = state.idempotency_by_run(&record.run_id);
+        if let Some(existing) =
+            resolve_idempotency_claim(existing_by_key, existing_by_run, &record)?
+        {
+            let job_id = existing.job_id.ok_or_else(|| {
+                ServiceError::Storage(format!(
+                    "idempotency record `{}` has no bound job",
+                    existing.run_id
+                ))
+            })?;
+            let existing_job = state.jobs.get(&job_id).cloned().ok_or_else(|| {
+                ServiceError::Storage(format!("idempotent job `{job_id}` is missing"))
+            })?;
+            return Ok(TurnJobOutcome::Existing(existing_job));
+        }
+        let record_id = record.record_id();
+        state.jobs.insert(job.job_id.clone(), job.clone());
+        state.idempotency.insert(record_id, record);
+        Ok(TurnJobOutcome::Created(job))
+    }
+
+    async fn claim_idempotency(
+        &self,
+        record: IdempotencyRecord,
+    ) -> ServiceResult<IdempotencyClaim> {
+        let mut state = self.lock()?;
+        let existing_by_key = record.idempotency_key.as_deref().and_then(|key| {
+            state.idempotency_by_key(&record.scope, &record.owner_id, &record.session_id, key)
+        });
+        let existing_by_run = state.idempotency_by_run(&record.run_id);
+        if let Some(existing) =
+            resolve_idempotency_claim(existing_by_key, existing_by_run, &record)?
+        {
+            return Ok(IdempotencyClaim::Existing(existing));
+        }
+        let record_id = record.record_id();
+        state.idempotency.insert(record_id, record.clone());
+        Ok(IdempotencyClaim::Created(record))
+    }
+
+    async fn get_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>> {
+        let state = self.lock()?;
+        Ok(state.idempotency_by_key(scope, owner_id, session_id, idempotency_key))
+    }
+
+    async fn get_idempotency_by_run(
+        &self,
+        run_id: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>> {
+        let state = self.lock()?;
+        Ok(state.idempotency_by_run(run_id))
+    }
+
+    async fn complete_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+        response: Value,
+        now_ms: u64,
+    ) -> ServiceResult<IdempotencyRecord> {
+        let mut state = self.lock()?;
+        let record = state
+            .idempotency
+            .values_mut()
+            .find(|record| {
+                record.scope == scope
+                    && record.owner_id == owner_id
+                    && record.session_id == session_id
+                    && record.run_id == run_id
+            })
+            .ok_or_else(|| {
+                ServiceError::Storage(format!(
+                    "idempotency record for run `{run_id}` was not found"
+                ))
+            })?;
+        record.response = Some(response);
+        record.updated_at_ms = now_ms;
+        Ok(record.clone())
+    }
+
+    async fn release_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+    ) -> ServiceResult<()> {
+        let mut state = self.lock()?;
+        let record_id = state
+            .idempotency
+            .iter()
+            .find(|(_, record)| {
+                record.scope == scope
+                    && record.owner_id == owner_id
+                    && record.session_id == session_id
+                    && record.run_id == run_id
+                    && record.response.is_none()
+            })
+            .map(|(record_id, _)| record_id.clone());
+        if let Some(record_id) = record_id {
+            state.idempotency.remove(&record_id);
+        }
+        Ok(())
+    }
 }
 
 const POSTGRES_SCHEMA: &str = r#"
@@ -291,10 +589,25 @@ CREATE TABLE IF NOT EXISTS nano_agent_environments (
     environment_id TEXT PRIMARY KEY,
     payload TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS nano_agent_idempotency (
+    record_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    idempotency_key TEXT,
+    run_id TEXT NOT NULL UNIQUE,
+    response TEXT,
+    payload TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS nano_agent_idempotency_key_lookup
+    ON nano_agent_idempotency (scope, owner_id, session_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 "#;
 
 /// Postgres-backed service store using `nano_agent_jobs`,
-/// `nano_agent_session_owners`, and `nano_agent_environments`.
+/// `nano_agent_session_owners`, `nano_agent_environments`, and
+/// `nano_agent_idempotency`.
 pub struct PostgresServiceStore {
     client: AsyncMutex<Client>,
 }
@@ -612,6 +925,292 @@ impl ServiceStore for PostgresServiceStore {
         }
         Ok(environments)
     }
+
+    async fn create_turn_job(
+        &self,
+        job: Job,
+        record: IdempotencyRecord,
+    ) -> ServiceResult<TurnJobOutcome> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        lock_idempotency_tx(&tx).await?;
+        let existing_by_key = match record.idempotency_key.as_deref() {
+            Some(key) => {
+                load_idempotency_by_key_tx(
+                    &tx,
+                    &record.scope,
+                    &record.owner_id,
+                    &record.session_id,
+                    key,
+                )
+                .await?
+            }
+            None => None,
+        };
+        let existing_by_run = load_idempotency_by_run_tx(&tx, &record.run_id).await?;
+        if let Some(existing) =
+            resolve_idempotency_claim(existing_by_key, existing_by_run, &record)?
+        {
+            let job_id = existing.job_id.ok_or_else(|| {
+                ServiceError::Storage(format!(
+                    "idempotency record `{}` has no bound job",
+                    existing.run_id
+                ))
+            })?;
+            let existing_job = load_job_tx(&tx, &job_id).await?.ok_or_else(|| {
+                ServiceError::Storage(format!("idempotent job `{job_id}` is missing"))
+            })?;
+            tx.commit().await.map_err(pg_error)?;
+            return Ok(TurnJobOutcome::Existing(existing_job));
+        }
+        insert_job_tx(&tx, &job).await?;
+        insert_idempotency_tx(&tx, &record).await?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(TurnJobOutcome::Created(job))
+    }
+
+    async fn claim_idempotency(
+        &self,
+        record: IdempotencyRecord,
+    ) -> ServiceResult<IdempotencyClaim> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        lock_idempotency_tx(&tx).await?;
+        let existing_by_key = match record.idempotency_key.as_deref() {
+            Some(key) => {
+                load_idempotency_by_key_tx(
+                    &tx,
+                    &record.scope,
+                    &record.owner_id,
+                    &record.session_id,
+                    key,
+                )
+                .await?
+            }
+            None => None,
+        };
+        let existing_by_run = load_idempotency_by_run_tx(&tx, &record.run_id).await?;
+        if let Some(existing) =
+            resolve_idempotency_claim(existing_by_key, existing_by_run, &record)?
+        {
+            tx.commit().await.map_err(pg_error)?;
+            return Ok(IdempotencyClaim::Existing(existing));
+        }
+        insert_idempotency_tx(&tx, &record).await?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(IdempotencyClaim::Created(record))
+    }
+
+    async fn get_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM nano_agent_idempotency
+                 WHERE scope = $1 AND owner_id = $2 AND session_id = $3
+                   AND idempotency_key = $4",
+                &[&scope, &owner_id, &session_id, &idempotency_key],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let payload: String = row.get(0);
+            serde_json::from_str(&payload).map_err(Into::into)
+        })
+        .transpose()
+    }
+
+    async fn get_idempotency_by_run(
+        &self,
+        run_id: &str,
+    ) -> ServiceResult<Option<IdempotencyRecord>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM nano_agent_idempotency WHERE run_id = $1",
+                &[&run_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.map(|row| {
+            let payload: String = row.get(0);
+            serde_json::from_str(&payload).map_err(Into::into)
+        })
+        .transpose()
+    }
+
+    async fn complete_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+        response: Value,
+        now_ms: u64,
+    ) -> ServiceResult<IdempotencyRecord> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await.map_err(pg_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT payload FROM nano_agent_idempotency
+                 WHERE scope = $1 AND owner_id = $2 AND session_id = $3 AND run_id = $4
+                 FOR UPDATE",
+                &[&scope, &owner_id, &session_id, &run_id],
+            )
+            .await
+            .map_err(pg_error)?
+            .ok_or_else(|| {
+                ServiceError::Storage(format!(
+                    "idempotency record for run `{run_id}` was not found"
+                ))
+            })?;
+        let payload: String = row.get(0);
+        let mut record: IdempotencyRecord = serde_json::from_str(&payload)?;
+        record.response = Some(response);
+        record.updated_at_ms = now_ms;
+        let payload = serde_json::to_string(&record)?;
+        let response_json = record
+            .response
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        tx.execute(
+            "UPDATE nano_agent_idempotency
+             SET response = $1, payload = $2
+             WHERE record_id = $3",
+            &[&response_json, &payload, &record.record_id()],
+        )
+        .await
+        .map_err(pg_error)?;
+        tx.commit().await.map_err(pg_error)?;
+        Ok(record)
+    }
+
+    async fn release_idempotency(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        session_id: &str,
+        run_id: &str,
+    ) -> ServiceResult<()> {
+        let client = self.client.lock().await;
+        client
+            .execute(
+                "DELETE FROM nano_agent_idempotency
+                 WHERE scope = $1 AND owner_id = $2 AND session_id = $3
+                   AND run_id = $4 AND response IS NULL",
+                &[&scope, &owner_id, &session_id, &run_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
+}
+
+async fn lock_idempotency_tx(tx: &tokio_postgres::Transaction<'_>) -> ServiceResult<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext('nano_service_idempotency'))",
+        &[],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(())
+}
+
+async fn load_idempotency_by_key_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    scope: &str,
+    owner_id: &str,
+    session_id: &str,
+    idempotency_key: &str,
+) -> ServiceResult<Option<IdempotencyRecord>> {
+    let row = tx
+        .query_opt(
+            "SELECT payload FROM nano_agent_idempotency
+             WHERE scope = $1 AND owner_id = $2 AND session_id = $3
+               AND idempotency_key = $4",
+            &[&scope, &owner_id, &session_id, &idempotency_key],
+        )
+        .await
+        .map_err(pg_error)?;
+    row.map(|row| {
+        let payload: String = row.get(0);
+        serde_json::from_str(&payload).map_err(Into::into)
+    })
+    .transpose()
+}
+
+async fn load_idempotency_by_run_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    run_id: &str,
+) -> ServiceResult<Option<IdempotencyRecord>> {
+    let row = tx
+        .query_opt(
+            "SELECT payload FROM nano_agent_idempotency WHERE run_id = $1",
+            &[&run_id],
+        )
+        .await
+        .map_err(pg_error)?;
+    row.map(|row| {
+        let payload: String = row.get(0);
+        serde_json::from_str(&payload).map_err(Into::into)
+    })
+    .transpose()
+}
+
+async fn insert_job_tx(tx: &tokio_postgres::Transaction<'_>, job: &Job) -> ServiceResult<()> {
+    let payload = serde_json::to_string(job)?;
+    tx.execute(
+        "INSERT INTO nano_agent_jobs
+            (job_id, kind, status, created_at_ms, lease_expires_at_ms, payload)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        &[
+            &job.job_id,
+            &job.kind.as_str(),
+            &job.status.as_str(),
+            &(job.created_at_ms as i64),
+            &job.lease_expires_at_ms.map(|value| value as i64),
+            &payload,
+        ],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(())
+}
+
+async fn insert_idempotency_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    record: &IdempotencyRecord,
+) -> ServiceResult<()> {
+    let payload = serde_json::to_string(record)?;
+    let response = record
+        .response
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO nano_agent_idempotency
+            (record_id, scope, owner_id, session_id, idempotency_key, run_id, response, payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        &[
+            &record.record_id(),
+            &record.scope,
+            &record.owner_id,
+            &record.session_id,
+            &record.idempotency_key,
+            &record.run_id,
+            &response,
+            &payload,
+        ],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(())
 }
 
 async fn load_job_tx(
