@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nano_prebuilt::{ExecutionLocation, Tool, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use serde_json::{Value, json};
 
@@ -29,9 +30,16 @@ impl AttachedExec {
         }
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<ExecOutput> {
+    async fn execute(
+        &self,
+        req: ExecRequest,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ExecOutput> {
         let mut output = match self {
-            Self::Host(backend) => backend.execute(req).await?,
+            Self::Host(backend) => match cancel {
+                Some(cancel) => backend.execute_with_cancel(req, cancel).await?,
+                None => backend.execute(req).await?,
+            },
             Self::Sandbox(backend) => backend.execute(req).await?,
         };
         output.execution_location = self.execution_location();
@@ -184,6 +192,15 @@ impl Tool for FsTool {
     async fn call(&self, arguments: Value) -> Result<Value> {
         run_fs(self.name, &self.backend, arguments).await
     }
+
+    async fn call_with_context(
+        &self,
+        arguments: Value,
+        ctx: &ToolContext<'_>,
+    ) -> Result<ToolOutput> {
+        ctx.ensure_active()?;
+        self.call(arguments).await.map(ToolOutput::ok)
+    }
 }
 
 struct ExecuteTool {
@@ -204,8 +221,21 @@ impl Tool for ExecuteTool {
 
     async fn call(&self, arguments: Value) -> Result<Value> {
         let req = serde_json::from_value(arguments).map_err(GraphError::from)?;
-        let output = self.exec.execute(req).await?;
+        let output = self.exec.execute(req, None).await?;
         serde_json::to_value(output).map_err(GraphError::from)
+    }
+
+    async fn call_with_context(
+        &self,
+        arguments: Value,
+        ctx: &ToolContext<'_>,
+    ) -> Result<ToolOutput> {
+        ctx.ensure_active()?;
+        let req = serde_json::from_value(arguments).map_err(GraphError::from)?;
+        let output = self.exec.execute(req, Some(ctx.cancel_token())).await?;
+        serde_json::to_value(output)
+            .map(ToolOutput::ok)
+            .map_err(GraphError::from)
     }
 }
 

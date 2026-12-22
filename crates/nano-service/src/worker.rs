@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nano_runtime::{Clock, SessionManager, TurnIdentity};
+use nano_runtime::{Clock, ContentSource, SessionManager, TurnIdentity};
+use nano_stream::CancellationToken;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -135,8 +136,9 @@ impl ServiceWorker {
             return Ok(None);
         };
         let fencing_token = job.fencing_token;
-        let monitor = self.spawn_lease_heartbeat(&job);
-        let execution_result = self.execute(&job).await;
+        let cancel_token = CancellationToken::new();
+        let monitor = self.spawn_lease_heartbeat(&job, cancel_token.clone());
+        let execution_result = self.execute(&job, &cancel_token).await;
         let heartbeat_lost = monitor.stop().await;
         match execution_result {
             Ok(result) => {
@@ -185,7 +187,7 @@ impl ServiceWorker {
         }
     }
 
-    fn spawn_lease_heartbeat(&self, job: &Job) -> LeaseMonitor {
+    fn spawn_lease_heartbeat(&self, job: &Job, cancel_token: CancellationToken) -> LeaseMonitor {
         let (stop_tx, stop_rx) = oneshot::channel();
         let store = Arc::clone(&self.store);
         let clock = Arc::clone(&self.clock);
@@ -223,6 +225,9 @@ impl ServiceWorker {
                                     fencing_token,
                                     &error,
                                 ) {
+                                    // Stale lease: stop graph/model/tool work and
+                                    // prevent new side effects before notifying.
+                                    cancel_token.cancel();
                                     let _ = lease_lost_tx.send(lost.clone());
                                     return Some(lost);
                                 }
@@ -267,7 +272,7 @@ impl ServiceWorker {
         Ok(processed)
     }
 
-    async fn execute(&self, job: &Job) -> ServiceResult<Value> {
+    async fn execute(&self, job: &Job, cancel_token: &CancellationToken) -> ServiceResult<Value> {
         match &job.request {
             JobRequest::Turn {
                 session_id,
@@ -286,7 +291,15 @@ impl ServiceWorker {
                 {
                     identity = identity.with_idempotency_key(key);
                 }
-                let state = session.send_with_identity(text.clone(), identity).await?;
+                let handle = session
+                    .start_send_with_identity_from_with_cancel(
+                        text.clone(),
+                        identity,
+                        ContentSource::User,
+                        cancel_token.clone(),
+                    )
+                    .await?;
+                let state = handle.wait().await.into_result()?;
                 Ok(json!(state))
             }
             JobRequest::ApprovalResponse {
@@ -295,7 +308,9 @@ impl ServiceWorker {
                 response,
             } => {
                 let session = self.sessions.open(session_id.clone());
-                let state = session.respond(approval_id, response.clone()).await?;
+                let state = session
+                    .respond_with_cancel(approval_id, response.clone(), cancel_token.clone())
+                    .await?;
                 Ok(json!(state))
             }
             JobRequest::Cancel {

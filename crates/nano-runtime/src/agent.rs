@@ -1118,21 +1118,6 @@ impl AgentRuntime {
             .map_err(audit_write_failed)
     }
 
-    async fn finish_or_unknown(
-        &self,
-        identity: &ExecutionIdentity,
-        call: &ToolCall,
-        output: ToolOutput,
-    ) -> ToolOutput {
-        match self.commit_finished(identity, call, &output).await {
-            Ok(()) => output,
-            Err(_) => {
-                let _ = self.mark_post_exec_unknown(identity, call).await;
-                unknown_output(&identity.execution_id())
-            }
-        }
-    }
-
     async fn commit_finished(
         &self,
         identity: &ExecutionIdentity,
@@ -1212,30 +1197,49 @@ impl AgentRuntime {
         identity: &ExecutionIdentity,
         call: &ToolCall,
     ) -> nano_types::Result<()> {
-        let execution_id = identity.execution_id();
-        let _ = mark_unknown(
+        mark_post_exec_unknown_inner(
             self.execution_store.as_ref(),
             self.clock.as_ref(),
-            &execution_id,
-        )
-        .await;
-        let mut event = AuditEvent::new(
-            AuditEventKind::AuditDegraded,
             &self.audit_identity,
-            identity.session_id.clone(),
-            self.clock.now_ms(),
-            "unknown",
-            "audit",
-        );
-        event.execution_id = Some(execution_id.clone());
-        event.call_id = Some(identity.call_id.clone());
-        event.tool_name = Some(call.name.clone());
-        event.execution_state = Some(ToolExecutionState::Unknown);
-        event.error_code = Some("UNKNOWN_OUTCOME".into());
-        let _ = self.execution_store.append_audit(event.clone()).await;
-        event.kind = AuditEventKind::ExecutionUnknown;
-        event.event_id = format!("{}-unknown", event.event_id);
-        let _ = self.execution_store.append_audit(event).await;
+            identity,
+            call,
+        )
+        .await
+    }
+
+    async fn cancel_tool_execution(
+        &self,
+        identity: &ExecutionIdentity,
+        call: &ToolCall,
+    ) -> NodeResult<()> {
+        let execution_id = identity.execution_id();
+        let Some(record) = self
+            .execution_store
+            .get_execution(&execution_id)
+            .await
+            .map_err(|error| NodeError::failed(error.to_string()))?
+        else {
+            return Ok(());
+        };
+        match record.state {
+            ToolExecutionState::Started => {
+                let _ = self.mark_post_exec_unknown(identity, call).await;
+            }
+            ToolExecutionState::Proposed | ToolExecutionState::Approved => {
+                let output = cancelled_tool_output();
+                mark_terminal(
+                    self.execution_store.as_ref(),
+                    self.clock.as_ref(),
+                    &execution_id,
+                    ToolExecutionState::Cancelled,
+                    &output,
+                    Some("cancel".into()),
+                )
+                .await
+                .map_err(|error| NodeError::failed(error.to_string()))?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -1251,6 +1255,9 @@ impl AgentRuntime {
             ..UsageTotals::default()
         };
         for (index, call) in calls.into_iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(NodeError::Cancelled);
+            }
             ctx.writer().send_tool(ToolStreamEvent::ToolStarted {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
@@ -1311,7 +1318,13 @@ impl AgentRuntime {
             let output = match decision {
                 JournalDecision::Replay(output) => output,
                 JournalDecision::Unknown { execution_id } => unknown_output(&execution_id),
-                JournalDecision::Proceed { state } => {
+                JournalDecision::Proceed {
+                    state: journal_state,
+                } => {
+                    if ctx.is_cancelled() {
+                        self.cancel_tool_execution(&identity, &call).await?;
+                        return Err(NodeError::Cancelled);
+                    }
                     match self.stack.before_tool(&tool_ctx, &mut call_mut).await {
                         Ok(ToolGate::ShortCircuit(output)) => {
                             let terminal = if output
@@ -1337,7 +1350,11 @@ impl AgentRuntime {
                             output
                         }
                         Ok(ToolGate::Proceed) => {
-                            if state == crate::journal::ToolExecutionState::Proposed {
+                            if ctx.is_cancelled() {
+                                self.cancel_tool_execution(&identity, &call).await?;
+                                return Err(NodeError::Cancelled);
+                            }
+                            if journal_state == crate::journal::ToolExecutionState::Proposed {
                                 mark_approved(
                                     self.execution_store.as_ref(),
                                     self.clock.as_ref(),
@@ -1347,9 +1364,24 @@ impl AgentRuntime {
                                 .await
                                 .map_err(|error| NodeError::failed(error.to_string()))?;
                             }
+                            if ctx.is_cancelled() {
+                                self.cancel_tool_execution(&identity, &call).await?;
+                                return Err(NodeError::Cancelled);
+                            }
                             self.commit_started(&identity, &call_mut)
                                 .await
                                 .map_err(|error| NodeError::failed(error.to_string()))?;
+                            let mut guard = ToolCommitGuard::new(
+                                Arc::clone(&self.execution_store),
+                                Arc::clone(&self.clock),
+                                self.audit_identity.clone(),
+                                identity.clone(),
+                                call_mut.clone(),
+                            );
+                            if ctx.is_cancelled() {
+                                guard.mark_unknown().await;
+                                return Err(NodeError::Cancelled);
+                            }
                             if let Some((_, subagent_event)) = pending_task_trace.as_ref()
                                 && let Some(manager) = &self.subagent_manager
                             {
@@ -1359,40 +1391,113 @@ impl AgentRuntime {
                                     &subagent_event.event_id,
                                 );
                             }
-                            let tool_output = if let Some(tool) = self.tools.get(&call_mut.name) {
-                                match tool.call_node(call_mut.arguments.clone(), &tool_ctx).await {
+                            let tool_result: NodeResult<ToolOutput> = if let Some(tool) =
+                                self.tools.get(&call_mut.name)
+                            {
+                                let call_result = tokio::select! {
+                                    biased;
+                                    () = ctx.cancel_token().cancelled() => Err(NodeError::Cancelled),
+                                    result = tool.call_node(call_mut.arguments.clone(), &tool_ctx) => result,
+                                };
+                                match call_result {
                                     Ok(output) => {
-                                        self.finish_or_unknown(&identity, &call_mut, output).await
+                                        if ctx.is_cancelled() {
+                                            guard.mark_unknown().await;
+                                            Err(NodeError::Cancelled)
+                                        } else {
+                                            match self
+                                                .commit_finished(&identity, &call_mut, &output)
+                                                .await
+                                            {
+                                                Ok(()) => {
+                                                    guard.disarm();
+                                                    Ok(output)
+                                                }
+                                                Err(_) => {
+                                                    let _ = self
+                                                        .mark_post_exec_unknown(
+                                                            &identity, &call_mut,
+                                                        )
+                                                        .await;
+                                                    guard.disarm();
+                                                    Ok(unknown_output(&identity.execution_id()))
+                                                }
+                                            }
+                                        }
                                     }
                                     Err(NodeError::Interrupted(interrupt)) => {
-                                        return Err(NodeError::Interrupted(interrupt));
+                                        guard.disarm();
+                                        Err(NodeError::Interrupted(interrupt))
                                     }
                                     Err(NodeError::Cancelled) => {
-                                        return Err(NodeError::Cancelled);
+                                        guard.mark_unknown().await;
+                                        Err(NodeError::Cancelled)
+                                    }
+                                    Err(_) if ctx.is_cancelled() => {
+                                        guard.mark_unknown().await;
+                                        Err(NodeError::Cancelled)
                                     }
                                     Err(error) => {
                                         let output = ToolOutput::error(error.to_string());
-                                        self.finish_or_unknown(&identity, &call_mut, output).await
+                                        match self
+                                            .commit_finished(&identity, &call_mut, &output)
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                guard.disarm();
+                                                Ok(output)
+                                            }
+                                            Err(_) => {
+                                                let _ = self
+                                                    .mark_post_exec_unknown(&identity, &call_mut)
+                                                    .await;
+                                                guard.disarm();
+                                                Ok(unknown_output(&identity.execution_id()))
+                                            }
+                                        }
                                     }
                                 }
                             } else {
                                 let output =
                                     ToolOutput::error(format!("unknown tool `{}`", call_mut.name));
-                                self.finish_or_unknown(&identity, &call_mut, output).await
+                                match self.commit_finished(&identity, &call_mut, &output).await {
+                                    Ok(()) => {
+                                        guard.disarm();
+                                        Ok(output)
+                                    }
+                                    Err(_) => {
+                                        let _ =
+                                            self.mark_post_exec_unknown(&identity, &call_mut).await;
+                                        guard.disarm();
+                                        Ok(unknown_output(&identity.execution_id()))
+                                    }
+                                }
                             };
                             if let Some(manager) = &self.subagent_manager {
                                 manager.clear_pending_task_event(&session_id, &call_mut.id);
                             }
-                            tool_output
+                            match tool_result {
+                                Ok(_) if ctx.is_cancelled() => {
+                                    return Err(NodeError::Cancelled);
+                                }
+                                Ok(output) => output,
+                                Err(error) => return Err(error),
+                            }
                         }
                         Err(NodeError::Interrupted(interrupt)) => {
                             return Err(NodeError::Interrupted(interrupt));
                         }
-                        Err(NodeError::Cancelled) => return Err(NodeError::Cancelled),
+                        Err(NodeError::Cancelled) => {
+                            self.cancel_tool_execution(&identity, &call).await?;
+                            return Err(NodeError::Cancelled);
+                        }
                         Err(error) => return Err(error),
                     }
                 }
             };
+            if ctx.is_cancelled() {
+                return Err(NodeError::Cancelled);
+            }
             let mut output = output;
             self.stack
                 .after_tool(&tool_ctx, &call_mut, &mut output)
@@ -1503,6 +1608,122 @@ impl AgentRuntime {
         node_output = node_output.with_update("messages", json!(messages));
         node_output = node_output.with_update("usage", json!(usage));
         Ok(node_output)
+    }
+}
+
+fn cancelled_tool_output() -> ToolOutput {
+    ToolOutput {
+        content: json!({
+            "error": "node cancelled",
+            "error_code": nano_types::ErrorCode::NodeCancelled.as_str(),
+        }),
+        artifacts: Vec::new(),
+        state_updates: BTreeMap::new(),
+        is_error: true,
+    }
+}
+
+async fn mark_post_exec_unknown_inner(
+    execution_store: &dyn ExecutionStore,
+    clock: &dyn Clock,
+    audit_identity: &AuditIdentity,
+    identity: &ExecutionIdentity,
+    call: &ToolCall,
+) -> nano_types::Result<()> {
+    let execution_id = identity.execution_id();
+    let _ = mark_unknown(execution_store, clock, &execution_id).await;
+    let mut event = AuditEvent::new(
+        AuditEventKind::AuditDegraded,
+        audit_identity,
+        identity.session_id.clone(),
+        clock.now_ms(),
+        "unknown",
+        "audit",
+    );
+    event.execution_id = Some(execution_id.clone());
+    event.call_id = Some(identity.call_id.clone());
+    event.tool_name = Some(call.name.clone());
+    event.execution_state = Some(ToolExecutionState::Unknown);
+    event.error_code = Some("UNKNOWN_OUTCOME".into());
+    let _ = execution_store.append_audit(event.clone()).await;
+    event.kind = AuditEventKind::ExecutionUnknown;
+    event.event_id = format!("{}-unknown", event.event_id);
+    let _ = execution_store.append_audit(event).await;
+    Ok(())
+}
+
+/// Guards a started tool's journal record against cancellation/stale commits.
+struct ToolCommitGuard {
+    execution_store: Arc<dyn ExecutionStore>,
+    clock: Arc<dyn Clock>,
+    audit_identity: AuditIdentity,
+    identity: ExecutionIdentity,
+    call: ToolCall,
+    active: bool,
+}
+
+impl ToolCommitGuard {
+    fn new(
+        execution_store: Arc<dyn ExecutionStore>,
+        clock: Arc<dyn Clock>,
+        audit_identity: AuditIdentity,
+        identity: ExecutionIdentity,
+        call: ToolCall,
+    ) -> Self {
+        Self {
+            execution_store,
+            clock,
+            audit_identity,
+            identity,
+            call,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    async fn mark_unknown(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let _ = mark_post_exec_unknown_inner(
+            self.execution_store.as_ref(),
+            self.clock.as_ref(),
+            &self.audit_identity,
+            &self.identity,
+            &self.call,
+        )
+        .await;
+    }
+}
+
+impl Drop for ToolCommitGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let execution_store = Arc::clone(&self.execution_store);
+        let clock = Arc::clone(&self.clock);
+        let audit_identity = self.audit_identity.clone();
+        let identity = self.identity.clone();
+        let call = self.call.clone();
+        runtime.spawn(async move {
+            let _ = mark_post_exec_unknown_inner(
+                execution_store.as_ref(),
+                clock.as_ref(),
+                &audit_identity,
+                &identity,
+                &call,
+            )
+            .await;
+        });
     }
 }
 

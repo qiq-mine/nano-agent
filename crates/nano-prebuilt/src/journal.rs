@@ -49,7 +49,22 @@ pub trait ToolJournal: Send + Sync {
         output: &ToolOutput,
     ) -> Result<()>;
 
-    /// Marks a started call `unknown` after timeout or a lost result write.
+    /// Marks a call cancelled before it started.
+    ///
+    /// The default implementation is a no-op so existing journals remain source
+    /// compatible. Journals that track `cancelled` should override it.
+    async fn mark_cancelled(
+        &self,
+        ctx: &NodeContext,
+        call: &ToolCall,
+        tool_call_index: u32,
+    ) -> Result<()> {
+        let _ = (ctx, call, tool_call_index);
+        Ok(())
+    }
+
+    /// Marks a started call `unknown` after timeout, cancellation, or a lost
+    /// result write.
     async fn mark_unknown(
         &self,
         ctx: &NodeContext,

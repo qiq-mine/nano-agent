@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nano_prebuilt::{ChatModel, Message, ModelContext};
+use nano_prebuilt::{
+    ChatModel, Effect, FnModel, Message, ModelContext, Tool, ToolContext, ToolDescriptor,
+    ToolOutput, ToolRegistry,
+};
 use nano_runtime::{
-    ExecutionStore, ManualClock, MemoryExecutionStore, Principal, PrincipalKind, SessionManager,
-    create_deep_agent,
+    ExecutionStore, ManualClock, MemoryExecutionStore, PolicyEngine, Principal, PrincipalKind,
+    SessionManager, ToolExecutionState, create_deep_agent,
 };
 use nano_service::{
     HttpApi, JobKind, JobRequest, JobStatus, MemoryServiceStore, ServiceApi, ServiceStore,
@@ -323,4 +326,183 @@ async fn http_messages_client_disconnect_cancels_active_run() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     server.stop();
+}
+
+struct SlowTool {
+    calls: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for SlowTool {
+    fn name(&self) -> &str {
+        "slow_tool"
+    }
+
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor::with_effects("slow_tool", "slow", vec![Effect::Read])
+    }
+
+    async fn call(&self, _arguments: Value) -> Result<Value> {
+        Err(GraphError::Internal("slow_tool requires context".into()))
+    }
+
+    async fn call_with_context(
+        &self,
+        _arguments: Value,
+        ctx: &ToolContext<'_>,
+    ) -> Result<ToolOutput> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _guard = DropCounter(Arc::clone(&self.dropped));
+        self.started.notify_one();
+        ctx.cancel_token().cancelled().await;
+        Err(GraphError::NodeCancelled {
+            node: ctx.node.to_string(),
+        })
+    }
+}
+
+fn slow_tool_sessions() -> (
+    SessionManager,
+    Arc<MemoryExecutionStore>,
+    Arc<Notify>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tool = SlowTool {
+        calls: Arc::clone(&calls),
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    };
+    let model = FnModel::new(|messages: &[Message]| {
+        let saw_tool = messages
+            .iter()
+            .any(|message| matches!(message, Message::Tool { .. }));
+        Ok(if saw_tool {
+            Message::assistant("done")
+        } else {
+            Message::assistant_with_tool_calls(
+                "",
+                vec![nano_prebuilt::ToolCall::new("c1", "slow_tool", json!({}))],
+            )
+        })
+    });
+    let store = Arc::new(MemoryExecutionStore::new());
+    let agent = create_deep_agent(Arc::new(model))
+        .tools(ToolRegistry::new().with_tool(tool))
+        .policy(PolicyEngine::new())
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
+        .clock(Arc::new(ManualClock::new(1_000)))
+        .compile()
+        .expect("compile");
+    (
+        SessionManager::new(agent, None),
+        store,
+        started,
+        dropped,
+        calls,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_worker_cancels_running_tool_and_marks_journal_unknown() {
+    let (sessions, store, started, dropped, calls) = slow_tool_sessions();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let service_store: Arc<dyn ServiceStore> = Arc::new(MemoryServiceStore::new());
+    let api = ServiceApi::new(Arc::clone(&service_store), clock.clone());
+    api.assign_session_owner("stale-tool-session", alice())
+        .await
+        .expect("owner");
+    let job = api
+        .submit_turn(&alice(), "stale-tool-session", "slow")
+        .await
+        .expect("turn job");
+    let worker = ServiceWorker::new(
+        "stale-tool-worker",
+        Arc::clone(&service_store),
+        clock.clone(),
+        sessions.clone(),
+    )
+    .with_lease_ms(100)
+    .with_heartbeat_interval_ms(40);
+    let mut lost_rx = worker.subscribe_lease_lost();
+    let worker_task = tokio::spawn(async move { worker.process_next_job().await });
+    started.notified().await;
+
+    let thief = service_store
+        .claim_job("thief-tool-worker", 100, 1_101)
+        .await
+        .expect("reclaim")
+        .expect("expired lease is reclaimable");
+    assert_eq!(thief.job_id, job.job_id);
+    clock.set(1_101);
+
+    let lost = tokio::time::timeout(Duration::from_secs(3), lost_rx.recv())
+        .await
+        .expect("lease lost")
+        .expect("lease-lost event");
+    assert_eq!(lost.job_id, job.job_id);
+
+    let error = tokio::time::timeout(Duration::from_secs(3), worker_task)
+        .await
+        .expect("stale worker finishes promptly")
+        .expect("join")
+        .expect_err("stale worker cannot complete");
+    assert!(matches!(
+        error,
+        nano_service::ServiceError::StaleLease { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let records = store
+            .list_executions("stale-tool-session")
+            .await
+            .expect("journal");
+        if records
+            .iter()
+            .any(|record| record.state == ToolExecutionState::Unknown)
+        {
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.state != ToolExecutionState::Committed)
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "started tool must become unknown after stale cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst) >= 1,
+        "tool future must be dropped/cancelled"
+    );
+    let binding = sessions
+        .open("stale-tool-session")
+        .binding()
+        .await
+        .expect("binding");
+    assert!(
+        binding
+            .as_ref()
+            .is_none_or(|binding| binding.completed_turns.is_empty())
+    );
+    let stored = service_store
+        .get_job(&job.job_id)
+        .await
+        .expect("job")
+        .expect("job");
+    assert_eq!(stored.status, JobStatus::Leased);
+    assert_eq!(stored.fencing_token, 2);
+    assert!(stored.result.is_none());
 }

@@ -247,6 +247,31 @@ impl Session {
         identity: TurnIdentity,
         source: ContentSource,
     ) -> Result<RunHandle> {
+        self.start_send_with_identity_from_with_cancel(
+            user_text,
+            identity,
+            source,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Starts a cancellable turn run with a caller-owned cancellation token.
+    ///
+    /// Service workers use this to share their lease/stale token with the
+    /// graph and tool boundary. Cancelling the token is equivalent to
+    /// [`Self::cancel_run`] for this run. If the token is already cancelled no
+    /// turn binding or model/tool work is started.
+    pub async fn start_send_with_identity_from_with_cancel(
+        &self,
+        user_text: impl Into<String>,
+        identity: TurnIdentity,
+        source: ContentSource,
+        cancel_token: CancellationToken,
+    ) -> Result<RunHandle> {
+        if cancel_token.is_cancelled() {
+            return Err(nano_types::GraphError::NodeCancelled { node: "run".into() });
+        }
         self.restore().await?;
         let text = user_text.into();
         let state = self.state().await.unwrap_or_default();
@@ -273,7 +298,6 @@ impl Session {
             Some(request_hash.clone()),
         )
         .await?;
-        let cancel_token = CancellationToken::new();
         let guard = self.agent.active_runs().register(
             &self.id,
             Some(resolved.run_id.as_str()),
@@ -519,8 +543,25 @@ impl Session {
 
     /// Resumes a paused session with `command`.
     pub async fn resume(&self, command: Command) -> Result<HarnessState> {
+        self.resume_with_cancel(command, CancellationToken::new())
+            .await
+    }
+
+    /// Resumes a paused session with cooperative cancellation.
+    pub async fn resume_with_cancel(
+        &self,
+        command: Command,
+        cancel_token: CancellationToken,
+    ) -> Result<HarnessState> {
+        if cancel_token.is_cancelled() {
+            return Err(nano_types::GraphError::NodeCancelled { node: "run".into() });
+        }
         self.restore().await?;
-        let output = self.agent.graph().invoke(command, &self.config()).await?;
+        let output = self
+            .agent
+            .graph()
+            .invoke_with_cancel(command, &self.config(), &cancel_token)
+            .await?;
         decode_state(output)
     }
 
@@ -793,12 +834,24 @@ impl Session {
     pub async fn respond(
         &self,
         approval_id: &str,
+        response: ApprovalResponse,
+    ) -> Result<HarnessState> {
+        self.respond_with_cancel(approval_id, response, CancellationToken::new())
+            .await
+    }
+
+    /// Resumes the session by answering `approval_id` with cancellation.
+    pub async fn respond_with_cancel(
+        &self,
+        approval_id: &str,
         mut response: ApprovalResponse,
+        cancel_token: CancellationToken,
     ) -> Result<HarnessState> {
         response.approval_id = approval_id.to_owned();
-        self.resume(Command::resume(nano_types::Resume::single(
-            serde_json::to_value(response)?,
-        )))
+        self.resume_with_cancel(
+            Command::resume(nano_types::Resume::single(serde_json::to_value(response)?)),
+            cancel_token,
+        )
         .await
     }
 

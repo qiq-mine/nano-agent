@@ -295,8 +295,9 @@ run；`{}` 或只给 `run_id` 时取消匹配的活动 run（`run_id` 省略则�
 
 `interaction_id` / `run_id` 仅在请求提供时出现；`cancelled` 表示至少取消了一个 interaction
 或活动 run，`active_runs_cancelled` 为本次新取消的活动 run 数。被取消的 messages 请求返回
-`409 NODE_CANCELLED`；旧请求只带 `interaction_id` 保持兼容行为。工具/MCP/sandbox/子 Agent
-的内部取消边界仍由后续 R05a—R05d 实现。
+`409 NODE_CANCELLED`；旧请求只带 `interaction_id` 保持兼容行为。普通 tool/HostExec 取消与
+started 工具 commit guard 已在 R05a 实现（取消时已 started 工具进入 `unknown`，不自动重放）；
+MCP/sandbox/子 Agent 的内部取消边界仍由后续 R05b—R05d 实现。
 
 ### 证据链
 

@@ -215,7 +215,15 @@ match outcome {
 
 - 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
 - 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
-- 当前边界：工具/HostExec、MCP、sandbox、子 Agent 取消由 R05a—R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a）；MCP、sandbox、子 Agent 取消仍由 R05b—R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+
+### 3.5 普通 tool 与 HostExec 取消（R05a）
+
+- `ToolContext` 提供 `cancel_token()` / `is_cancelled()` / `ensure_active()`，与 graph/worker 共享同一 `CancellationToken`。有副作用的自定义工具在副作用前调用 `ctx.ensure_active()`（或直接检查 token），长时间操作使用 `ctx.cancel_token().cancelled().await`；`Tool::call_node` 默认会把 `GraphError::NodeCancelled` 映射为 `NodeError::Cancelled`。
+- runtime `call_tools` 与 `ToolNode` 都有 commit guard：未 `started` 前取消把 journal 记为 `cancelled` 且不运行工具；已 `started` 后取消/lease 丢失把 journal 记为 `unknown`，不把结果写入 state/checkpoint，后续不会自动重放 `unknown`。已提交的 journal 结果不回滚。`ToolJournal::mark_cancelled` 是带默认 no-op 的兼容新增方法，`StoreToolJournal` 已实现。
+- `HostExecBackend::execute_with_cancel(req, &token)` 是取消感知入口；`LocalFsBackend` 已实现：取消前不 spawn，运行中取消或调用方 future 被 drop 会 kill 并 `wait` 回收子进程、清理 pipe，避免 zombie。`FilesystemMiddleware` 的 `execute`/文件写工具会把取消传到 boundary；自定义 HostExec backend 若自行 spawn 进程应覆盖 `execute_with_cancel` 做同样的 kill/reap。
+- 服务 worker 的 job token 与心跳共享：续租发现 stale lease 时先取消 token 再广播 `LeaseLost`，正在执行的 model/tool/HostExec 被取消并停止新的副作用；可用 `Session::start_send_with_identity_from_with_cancel`、`resume_with_cancel`、`respond_with_cancel` 传入自己的 token（已取消时不会启动工作）。旧 `send*`/`resume`/`respond` 签名保持。
+- 边界：MCP、sandbox、子 Agent 取消与资源回收仍分别由 R05b/R05c/R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
 
 ## 4. Provider 与凭据
 
@@ -359,7 +367,7 @@ let middleware = SkillsMiddleware::governed(backend, vec!["skills".into()], regi
 ### 8.1 嵌入或 API/worker 分离
 
 - 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, send_with_identity, stream_with_identity, start_send_with_identity, cancel_run, pending_interactions, respond, ...}`。调用方需要幂等重试或稳定 run 名称时使用 `TurnIdentity::new().with_idempotency_key("key")`（或 `.with_run_id("run-...")`）；同 key 同输入重试返回已提交状态，不重跑模型/工具。需要主动取消或区分终态时使用 `start_send*` + `RunHandle`（见 §3.4）。
-- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。执行期间 worker 后台心跳自动续租（默认间隔 `lease_ms/3`，可用 `with_lease_ms`/`with_heartbeat_interval_ms` 调整，TTL 使用注入的 `Clock`），完成/失败前停止心跳；lease 被其他 worker 抢占后旧 worker 会收到 `subscribe_lease_lost()` 广播的 `LeaseLost`，且不能提交结果。同一 session 的写 turn（`Turn`/`ApprovalResponse`）按持久化入队顺序单飞，同一 session 的后续 turn 保持 queued 直到前一个完成/失败释放或过期重领；不同 session 可由多个 worker 并发执行，`Cancel`/`CancelRun`/`Reconcile` 不被活动写 turn 阻塞；`ServiceApi::submit_cancel_run` 入队的 `CancelRun` job 可取消指定 `run_id` 或该 session 全部活动 run。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
+- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。执行期间 worker 后台心跳自动续租（默认间隔 `lease_ms/3`，可用 `with_lease_ms`/`with_heartbeat_interval_ms` 调整，TTL 使用注入的 `Clock`），完成/失败前停止心跳；lease 被其他 worker 抢占后旧 worker 会收到 `subscribe_lease_lost()` 广播的 `LeaseLost`，同时取消正在执行的 graph/tool token（停止后续副作用），且不能提交结果。同一 session 的写 turn（`Turn`/`ApprovalResponse`）按持久化入队顺序单飞，同一 session 的后续 turn 保持 queued 直到前一个完成/失败释放或过期重领；不同 session 可由多个 worker 并发执行，`Cancel`/`CancelRun`/`Reconcile` 不被活动写 turn 阻塞；`ServiceApi::submit_cancel_run` 入队的 `CancelRun` job 可取消指定 `run_id` 或该 session 全部活动 run。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
 - 本仓库不负责终端用户认证与 ownership 分配；应用必须在调用 service 前完成认证并传入 verified `Principal`。
 
 ### 8.2 HTTP/SSE

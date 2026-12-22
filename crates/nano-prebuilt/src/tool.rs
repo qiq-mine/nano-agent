@@ -76,9 +76,11 @@ pub trait Tool: Send + Sync {
     /// [`NodeError::failed`]. Tools that pause the graph should override this
     /// method and call [`NodeContext::interrupt`].
     async fn call_node(&self, arguments: Value, ctx: &ToolContext<'_>) -> NodeResult<ToolOutput> {
-        self.call_with_context(arguments, ctx)
-            .await
-            .map_err(|error| NodeError::failed(error.to_string()))
+        match self.call_with_context(arguments, ctx).await {
+            Ok(output) => Ok(output),
+            Err(GraphError::NodeCancelled { .. }) => Err(NodeError::Cancelled),
+            Err(error) => Err(NodeError::failed(error.to_string())),
+        }
     }
 }
 
@@ -109,6 +111,33 @@ pub struct ToolContext<'a> {
     pub remaining_timeout: Option<Duration>,
     /// Zero-based index of this call in the current model attempt.
     pub tool_call_index: u32,
+}
+
+impl ToolContext<'_> {
+    /// Returns the run cancellation token shared with the graph and worker.
+    ///
+    /// A cancelled token can come from an explicit run cancel, a dropped
+    /// stream/client, or a stale worker lease. Tools with side effects should
+    /// check this before starting new work and before committing results.
+    pub fn cancel_token(&self) -> &nano_stream::CancellationToken {
+        self.node_ctx.cancel_token()
+    }
+
+    /// Returns `true` when the run has been cancelled or fenced stale.
+    pub fn is_cancelled(&self) -> bool {
+        self.node_ctx.is_cancelled()
+    }
+
+    /// Fails closed when cancellation was requested before a side effect.
+    pub fn ensure_active(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(GraphError::NodeCancelled {
+                node: self.node.to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Structured result returned by a context-aware tool call.
@@ -468,7 +497,7 @@ async fn execute_calls(
                 &call,
                 index as u32,
                 tool_timeout,
-                journal.as_deref(),
+                journal.clone(),
             )
             .await;
             drop(permit);
@@ -522,15 +551,85 @@ async fn execute_calls(
     })
 }
 
+/// Ensures a started journal call becomes `unknown` if the future is dropped
+/// by graph cancellation before it can clean up explicitly.
+struct StartedCallGuard {
+    journal: Option<Arc<dyn ToolJournal>>,
+    ctx: NodeContext,
+    call: ToolCall,
+    tool_call_index: u32,
+    active: bool,
+}
+
+impl StartedCallGuard {
+    fn new(
+        journal: Option<Arc<dyn ToolJournal>>,
+        ctx: &NodeContext,
+        call: &ToolCall,
+        tool_call_index: u32,
+    ) -> Self {
+        let active = journal.is_some();
+        Self {
+            journal,
+            ctx: ctx.clone(),
+            call: call.clone(),
+            tool_call_index,
+            active,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    async fn mark_unknown(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        if let Some(journal) = &self.journal {
+            journal
+                .mark_unknown(&self.ctx, &self.call, self.tool_call_index)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StartedCallGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(journal) = self.journal.clone() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ctx = self.ctx.clone();
+        let call = self.call.clone();
+        let index = self.tool_call_index;
+        runtime.spawn(async move {
+            let _ = journal.mark_unknown(&ctx, &call, index).await;
+        });
+    }
+}
+
 async fn run_one_call(
     registry: &ToolRegistry,
     ctx: &NodeContext,
     call: &ToolCall,
     tool_call_index: u32,
     tool_timeout: Option<Duration>,
-    journal: Option<&dyn ToolJournal>,
+    journal: Option<Arc<dyn ToolJournal>>,
 ) -> NodeResult<ToolOutput> {
-    if let Some(journal) = journal {
+    if ctx.is_cancelled() {
+        return Err(NodeError::Cancelled);
+    }
+    let mut started = false;
+    if let Some(journal) = journal.as_deref() {
         match journal
             .lookup(ctx, call, tool_call_index)
             .await
@@ -549,13 +648,37 @@ async fn run_one_call(
                 });
             }
             ToolJournalLookup::Proceed => {
+                if ctx.is_cancelled() {
+                    journal
+                        .mark_cancelled(ctx, call, tool_call_index)
+                        .await
+                        .map_err(|error| NodeError::failed(error.to_string()))?;
+                    return Err(NodeError::Cancelled);
+                }
                 journal
                     .mark_started(ctx, call, tool_call_index)
                     .await
                     .map_err(|error| NodeError::failed(error.to_string()))?;
+                started = true;
             }
         }
     }
+    if ctx.is_cancelled() {
+        if let Some(journal) = journal.as_deref() {
+            if started {
+                let _ = journal.mark_unknown(ctx, call, tool_call_index).await;
+            } else {
+                let _ = journal.mark_cancelled(ctx, call, tool_call_index).await;
+            }
+        }
+        return Err(NodeError::Cancelled);
+    }
+    let mut guard = StartedCallGuard::new(
+        if started { journal.clone() } else { None },
+        ctx,
+        call,
+        tool_call_index,
+    );
     ctx.writer().send_tool(ToolStreamEvent::ToolStarted {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
@@ -568,12 +691,13 @@ async fn run_one_call(
             tool_call_id: call.id.clone(),
             message: format!("unknown tool `{}`", call.name),
         });
-        if let Some(journal) = journal {
+        if let Some(journal) = journal.as_deref() {
             journal
                 .mark_finished(ctx, call, tool_call_index, &output)
                 .await
                 .map_err(|error| NodeError::failed(error.to_string()))?;
         }
+        guard.disarm();
         return Ok(output);
     };
 
@@ -587,17 +711,26 @@ async fn run_one_call(
 
     let call_fut = tool.call_node(call.arguments.clone(), &tool_ctx);
     let result = if let Some(timeout) = tool_timeout {
-        match tokio::time::timeout(timeout, call_fut).await {
-            Ok(result) => result,
-            Err(_) => {
+        let timed = tokio::select! {
+            biased;
+            () = ctx.cancel_token().cancelled() => None,
+            timed = tokio::time::timeout(timeout, call_fut) => Some(timed),
+        };
+        match timed {
+            None => {
+                let _ = guard.mark_unknown().await;
+                return Err(NodeError::Cancelled);
+            }
+            Some(Ok(result)) => result,
+            Some(Err(_)) => {
                 let message = format!("tool `{}` timed out after {timeout:?}", call.name);
                 ctx.writer().send_tool(ToolStreamEvent::ToolError {
                     tool_call_id: call.id.clone(),
                     message: message.clone(),
                 });
-                if let Some(journal) = journal {
-                    journal
-                        .mark_unknown(ctx, call, tool_call_index)
+                if journal.is_some() {
+                    guard
+                        .mark_unknown()
                         .await
                         .map_err(|error| NodeError::failed(error.to_string()))?;
                     return Ok(ToolOutput {
@@ -614,17 +747,29 @@ async fn run_one_call(
             }
         }
     } else {
-        call_fut.await
+        tokio::select! {
+            biased;
+            () = ctx.cancel_token().cancelled() => {
+                let _ = guard.mark_unknown().await;
+                return Err(NodeError::Cancelled);
+            }
+            result = call_fut => result,
+        }
     };
 
     match result {
         Ok(output) => {
-            if let Some(journal) = journal {
+            if ctx.is_cancelled() {
+                let _ = guard.mark_unknown().await;
+                return Err(NodeError::Cancelled);
+            }
+            if let Some(journal) = journal.as_deref() {
                 journal
                     .mark_finished(ctx, call, tool_call_index, &output)
                     .await
                     .map_err(|error| NodeError::failed(error.to_string()))?;
             }
+            guard.disarm();
             if output.is_error {
                 let message = output
                     .content
@@ -644,7 +789,18 @@ async fn run_one_call(
             }
             Ok(output)
         }
-        Err(NodeError::Interrupted(interrupt)) => Err(NodeError::Interrupted(interrupt)),
+        Err(NodeError::Interrupted(interrupt)) => {
+            guard.disarm();
+            Err(NodeError::Interrupted(interrupt))
+        }
+        Err(NodeError::Cancelled) => {
+            let _ = guard.mark_unknown().await;
+            Err(NodeError::Cancelled)
+        }
+        Err(_) if ctx.is_cancelled() => {
+            let _ = guard.mark_unknown().await;
+            Err(NodeError::Cancelled)
+        }
         Err(error) => {
             let message = error.to_string();
             ctx.writer().send_tool(ToolStreamEvent::ToolError {
@@ -652,12 +808,13 @@ async fn run_one_call(
                 message: message.clone(),
             });
             let output = ToolOutput::error(message);
-            if let Some(journal) = journal {
+            if let Some(journal) = journal.as_deref() {
                 journal
                     .mark_finished(ctx, call, tool_call_index, &output)
                     .await
                     .map_err(|error| NodeError::failed(error.to_string()))?;
             }
+            guard.disarm();
             Ok(output)
         }
     }

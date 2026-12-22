@@ -405,6 +405,46 @@ impl ToolJournal for StoreToolJournal {
         }
     }
 
+    async fn mark_cancelled(
+        &self,
+        ctx: &NodeContext,
+        call: &ToolCall,
+        tool_call_index: u32,
+    ) -> Result<()> {
+        let identity = identity_for_call(ctx, call, tool_call_index);
+        let execution_id = identity.execution_id();
+        let Some(record) = self.store.get_execution(&execution_id).await? else {
+            return Ok(());
+        };
+        match record.state {
+            ToolExecutionState::Proposed | ToolExecutionState::Approved => {
+                let output = ToolOutput {
+                    content: json!({
+                        "error": "node cancelled",
+                        "error_code": ErrorCode::NodeCancelled.as_str(),
+                    }),
+                    artifacts: Vec::new(),
+                    state_updates: Default::default(),
+                    is_error: true,
+                };
+                mark_terminal(
+                    self.store.as_ref(),
+                    self.clock.as_ref(),
+                    &execution_id,
+                    ToolExecutionState::Cancelled,
+                    &output,
+                    Some("cancel".into()),
+                )
+                .await?;
+            }
+            ToolExecutionState::Started => {
+                mark_unknown(self.store.as_ref(), self.clock.as_ref(), &execution_id).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn mark_unknown(
         &self,
         ctx: &NodeContext,

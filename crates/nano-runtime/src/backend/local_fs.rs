@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -329,6 +330,29 @@ impl Backend for LocalFsBackend {
 #[async_trait]
 impl HostExecBackend for LocalFsBackend {
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput> {
+        self.execute_inner(req, &CancellationToken::new()).await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        req: ExecRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ExecOutput> {
+        self.execute_inner(req, cancel).await
+    }
+}
+
+impl LocalFsBackend {
+    async fn execute_inner(
+        &self,
+        req: ExecRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ExecOutput> {
+        if cancel.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            });
+        }
         if !self.exec_enabled {
             return Err(GraphError::InvalidGraph(
                 "command execution is disabled for this backend".into(),
@@ -368,43 +392,106 @@ impl HostExecBackend for LocalFsBackend {
         let mut child = command.spawn().map_err(io_error)?;
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(out) = stdout_pipe.as_mut() {
-                let _ = out.read_to_end(&mut buf).await;
+        let max_output_bytes = self.max_output_bytes;
+        let execution_location = self.execution_location();
+        let timeout_ms = req.timeout_ms.unwrap_or(30_000);
+        let task_cancel = cancel.clone();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        // Keep this sender in the caller future so dropping it tells the
+        // supervisor to kill and reap the child even when the caller future
+        // is dropped by graph cancellation.
+        let (caller_tx, caller_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let stdout_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(out) = stdout_pipe.as_mut() {
+                    let _ = out.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(err) = stderr_pipe.as_mut() {
+                    let _ = err.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+            let mut caller_rx = caller_rx;
+            let timeout = Duration::from_millis(timeout_ms);
+            let mut wait_result = None;
+            let mut cancelled_or_dropped = false;
+            let mut timed_out = false;
+            tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => {
+                    cancelled_or_dropped = true;
+                }
+                _ = &mut caller_rx => {
+                    cancelled_or_dropped = true;
+                }
+                result = child.wait() => {
+                    wait_result = Some(result);
+                }
+                () = tokio::time::sleep(timeout) => {
+                    timed_out = true;
+                }
             }
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(err) = stderr_pipe.as_mut() {
-                let _ = err.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30_000));
-        let waited = tokio::time::timeout(timeout, child.wait()).await;
-        let (timed_out, status) = match waited {
-            Ok(status) => (false, Some(status.map_err(io_error)?)),
-            Err(_) => {
-                let _ = child.kill().await;
+            if cancelled_or_dropped || timed_out {
+                let _ = child.start_kill();
                 let _ = child.wait().await;
-                (true, None)
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                if cancelled_or_dropped {
+                    return;
+                }
+                let output = ExecOutput {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    truncated: false,
+                    execution_location,
+                };
+                let _ = result_tx.send(Ok(output));
+                return;
             }
-        };
-        let mut stdout = stdout_task.await.unwrap_or_default();
-        let mut stderr = stderr_task.await.unwrap_or_default();
-        let truncated =
-            stdout.len() > self.max_output_bytes || stderr.len() > self.max_output_bytes;
-        stdout.truncate(self.max_output_bytes);
-        stderr.truncate(self.max_output_bytes);
-        Ok(ExecOutput {
-            exit_code: status.and_then(|status| status.code()),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            timed_out,
-            truncated,
-            execution_location: self.execution_location(),
-        })
+            let status = match wait_result {
+                Some(Ok(status)) => Some(status),
+                Some(Err(error)) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let _ = result_tx.send(Err(io_error(error)));
+                    return;
+                }
+                None => None,
+            };
+            let mut stdout = stdout_task.await.unwrap_or_default();
+            let mut stderr = stderr_task.await.unwrap_or_default();
+            let truncated = stdout.len() > max_output_bytes || stderr.len() > max_output_bytes;
+            stdout.truncate(max_output_bytes);
+            stderr.truncate(max_output_bytes);
+            let output = ExecOutput {
+                exit_code: status.and_then(|status| status.code()),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                timed_out: false,
+                truncated,
+                execution_location,
+            };
+            let _ = result_tx.send(Ok(output));
+        });
+        let result = result_rx.await.map_err(|_| {
+            if cancel.is_cancelled() {
+                GraphError::NodeCancelled {
+                    node: "execute".into(),
+                }
+            } else {
+                GraphError::Internal("host exec task ended without a result".into())
+            }
+        })?;
+        drop(caller_tx);
+        result
     }
 }

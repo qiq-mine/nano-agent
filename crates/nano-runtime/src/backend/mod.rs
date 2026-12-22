@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +143,31 @@ pub trait HostExecBackend: Backend {
 
     /// Executes a command on the host.
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput>;
+
+    /// Executes a command with cooperative cancellation.
+    ///
+    /// The default implementation checks the token and drops the `execute`
+    /// future on cancellation. Process-spawning backends should override this
+    /// to kill and reap the child (and its pipes) explicitly; see
+    /// [`LocalFsBackend`].
+    async fn execute_with_cancel(
+        &self,
+        req: ExecRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ExecOutput> {
+        if cancel.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            }),
+            result = self.execute(req) => result,
+        }
+    }
 }
 
 /// Isolated process execution.
