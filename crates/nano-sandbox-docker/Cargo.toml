@@ -13,11 +13,13 @@ categories = ["asynchronous"]
 async-trait.workspace = true
 nano-prebuilt.workspace = true
 nano-runtime.workspace = true
+nano-stream.workspace = true
 nano-types.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 nano-engine.workspace = true
+serde_json.workspace = true
 nano-graph.workspace = true
 nano-runtime.workspace = true
 tokio.workspace = true

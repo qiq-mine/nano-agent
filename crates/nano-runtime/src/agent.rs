@@ -1404,6 +1404,10 @@ impl AgentRuntime {
                                         if ctx.is_cancelled() {
                                             guard.mark_unknown().await;
                                             Err(NodeError::Cancelled)
+                                        } else if is_unknown_tool_output(&output) {
+                                            guard.mark_unknown().await;
+                                            guard.disarm();
+                                            Ok(unknown_output(&identity.execution_id()))
                                         } else {
                                             match self
                                                 .commit_finished(&identity, &call_mut, &output)
@@ -1609,6 +1613,11 @@ impl AgentRuntime {
         node_output = node_output.with_update("usage", json!(usage));
         Ok(node_output)
     }
+}
+
+fn is_unknown_tool_output(output: &ToolOutput) -> bool {
+    output.content.get("error_code").and_then(Value::as_str)
+        == Some(nano_types::ErrorCode::UnknownOutcome.as_str())
 }
 
 fn cancelled_tool_output() -> ToolOutput {

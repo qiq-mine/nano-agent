@@ -215,7 +215,7 @@ match outcome {
 
 - 旧 `Session::send*`/`stream*` 签名不变；`start_send*` 返回 `RunHandle`，其 drop 会取消未完成 run。活动 run registry 挂在共享 `DeepAgent` 上，`Session::active_run_ids()` / `cancel_run()` / `cancel_active_runs()` 与 HTTP/worker 的 `CancelRun` 取消同一批 run。
 - 模型侧：OpenAI-compatible 与 provider HTTP 适配器在连接、body/SSE 读取、重试等待中响应 token（`OpenAiError::Cancelled`/`ProviderError::Cancelled`，不可重试），转换到图错误时保留节点名；`AgentRuntime::call_model` 对取消记录 `TraceStatus::Cancelled`。自定义 `ChatModel` 应检查 `ctx.cancel_token()` 以释放自有资源；graph 边界仍会 drop 不合作的 future。
-- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b）；sandbox、子 Agent 取消仍由 R05c/R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
+- 当前边界：普通 tool/HostExec 取消与 stale 传播见 §3.5（R05a），MCP 取消见 §5（R05b），sandbox 取消见 §5（R05c）；子 Agent 取消仍由 R05d 实现；统一 SSE 终止帧与持久化事件重放由 S02/S01/S03 实现；R04/R05a 只保证 done/cancelled/failed 不被混淆（`RunOutcome`/`EnvelopeStream::finish`/错误码），不伪造 SSE 成功终止帧。
 
 ### 3.5 普通 tool 与 HostExec 取消（R05a）
 
@@ -223,7 +223,7 @@ match outcome {
 - runtime `call_tools` 与 `ToolNode` 都有 commit guard：未 `started` 前取消把 journal 记为 `cancelled` 且不运行工具；已 `started` 后取消/lease 丢失把 journal 记为 `unknown`，不把结果写入 state/checkpoint，后续不会自动重放 `unknown`。已提交的 journal 结果不回滚。`ToolJournal::mark_cancelled` 是带默认 no-op 的兼容新增方法，`StoreToolJournal` 已实现。
 - `HostExecBackend::execute_with_cancel(req, &token)` 是取消感知入口；`LocalFsBackend` 已实现：取消前不 spawn，运行中取消或调用方 future 被 drop 会 kill 并 `wait` 回收子进程、清理 pipe，避免 zombie。`FilesystemMiddleware` 的 `execute`/文件写工具会把取消传到 boundary；自定义 HostExec backend 若自行 spawn 进程应覆盖 `execute_with_cancel` 做同样的 kill/reap。
 - 服务 worker 的 job token 与心跳共享：续租发现 stale lease 时先取消 token 再广播 `LeaseLost`，正在执行的 model/tool/HostExec 被取消并停止新的副作用；可用 `Session::start_send_with_identity_from_with_cancel`、`resume_with_cancel`、`respond_with_cancel` 传入自己的 token（已取消时不会启动工作）。旧 `send*`/`resume`/`respond` 签名保持。
-- 边界：MCP 取消与资源回收见 §5（R05b）；sandbox、子 Agent 取消与资源回收仍分别由 R05c/R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
+- 边界：MCP 取消与资源回收见 §5（R05b），sandbox 取消/超时清理与环境级销毁见 §5（R05c）；子 Agent 取消与资源回收仍由 R05d 实现；`ToolRegistry::invoke` 直接调用 `Tool::call` 没有 run context，不能取消；自定义模型/工具应主动观察 token，graph 边界仍会 drop 不合作的 future。
 
 ## 4. Provider 与凭据
 
@@ -269,6 +269,7 @@ let agent = create_deep_agent(model)
 - 凭据必须在启动进程或发起网络请求前解析；缺失即失败，且不启动 stdio server。工具结果、错误、trace、audit 中的凭据会被脱敏。
 - 本地调试可使用 mock stdio/HTTP server（`crates/nano-mcp/src/bin/nano-mcp-mock-server.rs`）；`full_app` 内置一个最小本地 HTTP mock，不依赖外部网络。
 - 取消（R05b）：通过 `McpMiddleware`/runtime 执行 MCP 工具时，`ToolContext` 的取消 token 会传到 JSON-RPC 请求；取消或 `timeout_ms` 超时会从 pending 表移除请求并发送 `notifications/cancelled`（`cancelled`/`timeout`），迟到响应按 id 丢弃；直接 `Tool::call` 无 run context，不会取消。已 `started` 的 MCP 工具取消按 R05a 记为 journal `unknown`，不自动重放。`McpToolset::close()` 会中止在途请求：stdio 中止 reader 并 kill+wait 回收子进程，HTTP 触发 closed token 中止 socket 并让后续请求 fail-closed；drop transport 也会 kill 并异步 wait 回收 stdio 子进程。
+- 取消（R05c）：`SandboxBackend::execute_with_cancel` 接收 runtime 的取消 token，`FilesystemMiddleware` 的 `execute` 会自动传递；Docker/Podman backend 在已取消时不启动 `docker exec`，取消/调用方 drop 时 supervisor kill+wait host CLI，并用容器内 pid 文件/进程组+内部 marker 清理进程树，`timeout_ms` 超时返回已知 `timed_out` 结果后同样清理。清理只作用于本任务容器，environment stop 只删除自己的容器/网络。runner 断连或无法判定退出状态时返回 `GraphError::UnknownOutcome`，runtime/ToolNode 把 journal 记为 `unknown` 并返回 `UNKNOWN_OUTCOME`，不会伪造 `failed`/`committed` 或自动重放；需要确定结果时使用 reconcile。
 
 ## 6. 子 Agent
 
@@ -412,7 +413,7 @@ for await (const envelope of client.streamMessage("session-1", "stream me")) {
 - Postgres execution store 与 checkpoint 可在同库，service 表为 `nano_agent_jobs` / `nano_agent_session_owners` / `nano_agent_environments` / `nano_agent_idempotency`；R02 会在连接时自动为旧 `nano_agent_jobs` 补齐内部 `enqueue_seq` 顺序列。`NANO_AGENT_TEST_POSTGRES_URL` 设置时 CI 会运行 Postgres 用例。
 - Postgres execution store 连接时会事务化运行 schema migration（`nano_agent_execution_migrations` + advisory lock）；旧的无版本 `nano_agent_*` 库会补齐缺失表并保留数据，0.1.x `nano_harness_*` 表在无同名新表时自动重命名升级。与 execution store 配对的 `PostgresSaver` 必须连接同一数据库/schema；升级 0.1.x 旧库时先连接 `PostgresExecutionStore` 再连接 `PostgresSaver`，发现新旧表并存会 fail-closed 并要求人工处理。
 - `compile()` 会校验 atomic backend 配对：execution store 与 checkpoint reader 必须报告相同身份（内存 store 共享同一实例；SQLite 为规范化文件路径；Postgres 为 user/host/port/dbname/options，包含 schema `search_path`），且 checkpointer 必须通过该 execution store 提交。身份未知、plain saver 或身份不一致都返回稳定的 `ATOMIC_BACKEND_PAIRING` 错误，且不会执行模型或工具。
-- Docker/Podman 隔离在独立 crate `nano-sandbox-docker`，默认无 secret、网络 none/allowlist；不要把它和 HostExec 混写。
+- Docker/Podman 隔离在独立 crate `nano-sandbox-docker`，默认无 secret、网络 none/allowlist；不要把它和 HostExec 混写。取消/超时清理需要容器内 `/bin/sh`、`/proc` 与基础工具；清理失败或 daemon 失联时结果保持 `unknown`，不要自动重放。`DockerSandboxBackend::container_name()` 可查看本任务环境容器名。
 
 ## 9. 完整示例：`full_app`
 

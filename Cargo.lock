@@ -923,7 +923,9 @@ dependencies = [
  "nano-graph",
  "nano-prebuilt",
  "nano-runtime",
+ "nano-stream",
  "nano-types",
+ "serde_json",
  "tokio",
 ]
 

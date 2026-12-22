@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nano_stream::CancellationToken;
 use nano_types::{GraphError, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -51,6 +52,45 @@ pub trait CommandRunner: Send + Sync {
         timeout_ms: Option<u64>,
         max_output_bytes: usize,
     ) -> Result<CommandOutput>;
+
+    /// Runs `program` with cooperative cancellation.
+    ///
+    /// The default implementation checks `cancel` before starting and drops
+    /// the in-flight [`Self::run`] future on cancellation. Implementations
+    /// that spawn host processes should override this to kill and reap the
+    /// child; [`TokioCommandRunner`] does. Cancellation returns
+    /// [`GraphError::NodeCancelled`].
+    async fn run_with_cancel(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout_ms: Option<u64>,
+        max_output_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CommandOutput> {
+        let Some(cancel) = cancel else {
+            return self.run(program, args, timeout_ms, max_output_bytes).await;
+        };
+        if cancel.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            }),
+            result = self.run(program, args, timeout_ms, max_output_bytes) => result,
+        }
+    }
+}
+
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Tokio process runner for the Docker or Podman CLI.
@@ -66,6 +106,37 @@ impl CommandRunner for TokioCommandRunner {
         timeout_ms: Option<u64>,
         max_output_bytes: usize,
     ) -> Result<CommandOutput> {
+        self.run_inner(program, args, timeout_ms, max_output_bytes, None)
+            .await
+    }
+
+    async fn run_with_cancel(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout_ms: Option<u64>,
+        max_output_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CommandOutput> {
+        self.run_inner(program, args, timeout_ms, max_output_bytes, cancel)
+            .await
+    }
+}
+
+impl TokioCommandRunner {
+    async fn run_inner(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout_ms: Option<u64>,
+        max_output_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CommandOutput> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            });
+        }
         let mut command = Command::new(program);
         command
             .args(args)
@@ -108,30 +179,60 @@ impl CommandRunner for TokioCommandRunner {
             buf
         });
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
-        let waited = tokio::time::timeout(timeout, child.wait()).await;
-        let (timed_out, status) = match waited {
-            Ok(status) => (
-                false,
-                Some(status.map_err(|error| GraphError::InvalidGraph(error.to_string()))?),
-            ),
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                (true, None)
-            }
+        enum WaitEnd {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+        let end = tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel) => WaitEnd::Cancelled,
+            () = tokio::time::sleep(timeout) => WaitEnd::TimedOut,
+            status = child.wait() => WaitEnd::Exited(status),
         };
-        let mut stdout = stdout_task.await.unwrap_or_default();
-        let mut stderr = stderr_task.await.unwrap_or_default();
-        let truncated = stdout.len() > max_output_bytes || stderr.len() > max_output_bytes;
-        stdout.truncate(max_output_bytes);
-        stderr.truncate(max_output_bytes);
-        Ok(CommandOutput {
-            status: status.and_then(|status| status.code()),
-            stdout,
-            stderr,
-            timed_out,
-            truncated,
-        })
+        match end {
+            WaitEnd::Exited(status) => {
+                let status = status.map_err(|error| {
+                    GraphError::UnknownOutcome(format!(
+                        "failed to wait for `{program}` after spawn: {error}"
+                    ))
+                })?;
+                let mut stdout = stdout_task.await.unwrap_or_default();
+                let mut stderr = stderr_task.await.unwrap_or_default();
+                let truncated = stdout.len() > max_output_bytes || stderr.len() > max_output_bytes;
+                stdout.truncate(max_output_bytes);
+                stderr.truncate(max_output_bytes);
+                Ok(CommandOutput {
+                    status: status.code(),
+                    stdout,
+                    stderr,
+                    timed_out: false,
+                    truncated,
+                })
+            }
+            WaitEnd::TimedOut | WaitEnd::Cancelled => {
+                let timed_out = matches!(end, WaitEnd::TimedOut);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                if timed_out {
+                    Ok(CommandOutput {
+                        status: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        timed_out: true,
+                        truncated: false,
+                    })
+                } else {
+                    Err(GraphError::NodeCancelled {
+                        node: "execute".into(),
+                    })
+                }
+            }
+        }
     }
 }
 

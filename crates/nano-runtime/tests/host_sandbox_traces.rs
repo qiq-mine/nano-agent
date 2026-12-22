@@ -12,7 +12,7 @@ use nano_runtime::{
     PolicyEngine, PolicyRule, PolicyRuleDecision, ReadResult, RuntimeProfile, SandboxBackend,
     SessionManager, ToolExecutionState, TraceEventKind, WriteResult, create_deep_agent,
 };
-use nano_types::Result;
+use nano_types::{GraphError, Result};
 use serde_json::json;
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -150,6 +150,133 @@ impl SandboxBackend for DummySandbox {
             execution_location: nano_runtime::ExecutionLocation::Sandbox,
         })
     }
+}
+
+struct UnknownSandbox;
+
+#[async_trait]
+impl Backend for UnknownSandbox {
+    async fn ls(&self, _path: &str) -> Result<Vec<FileInfo>> {
+        Ok(Vec::new())
+    }
+
+    async fn read(&self, _path: &str, _offset: usize, _limit: usize) -> Result<ReadResult> {
+        Ok(ReadResult {
+            content: String::new(),
+            truncated: false,
+        })
+    }
+
+    async fn write(&self, path: &str, content: &str, _create_only: bool) -> Result<WriteResult> {
+        Ok(WriteResult {
+            path: path.into(),
+            bytes: content.len(),
+        })
+    }
+
+    async fn edit(
+        &self,
+        path: &str,
+        _old: &str,
+        _new: &str,
+        _replace_all: bool,
+    ) -> Result<EditResult> {
+        Ok(EditResult {
+            path: path.into(),
+            replacements: 0,
+        })
+    }
+
+    async fn glob(&self, _pattern: &str, _base: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn grep(&self, _query: &str, _base: &str, _max_hits: usize) -> Result<Vec<GrepHit>> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for UnknownSandbox {
+    async fn execute(&self, _req: ExecRequest) -> Result<ExecOutput> {
+        Err(GraphError::UnknownOutcome("sandbox connection lost".into()))
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _req: ExecRequest,
+        _cancel: &nano_stream::CancellationToken,
+    ) -> Result<ExecOutput> {
+        Err(GraphError::UnknownOutcome("sandbox connection lost".into()))
+    }
+}
+
+#[tokio::test]
+async fn sandbox_disconnect_marks_journal_unknown_not_failed_or_committed() {
+    let sandbox = Arc::new(UnknownSandbox);
+    let mut environment =
+        Environment::unprovisioned(RuntimeProfile::for_sandbox("alpine:3.20")).expect("bind");
+    FakeSandboxProvisioner
+        .provision(&mut environment)
+        .await
+        .expect("provision");
+    let store = Arc::new(MemoryExecutionStore::new());
+    let agent = create_deep_agent(Arc::new(execute_model()))
+        .backend(Arc::clone(&sandbox) as Arc<dyn Backend>)
+        .runtime_profile(RuntimeProfile::for_sandbox("alpine:3.20"))
+        .environment(environment)
+        .sandbox(sandbox)
+        .policy(allow_execute())
+        .execution_store(Arc::clone(&store) as Arc<_>)
+        .with_defaults()
+        .compile()
+        .expect("compile");
+    SessionManager::new(agent, None)
+        .create("trace-sandbox-unknown")
+        .send("run")
+        .await
+        .expect("send");
+
+    let records = store
+        .list_executions("trace-sandbox-unknown")
+        .await
+        .expect("journal");
+    let execute = records
+        .iter()
+        .find(|record| record.tool_name == "execute")
+        .expect("execute journal");
+    assert_eq!(execute.state, ToolExecutionState::Unknown);
+    assert_eq!(execute.error_code.as_deref(), Some("UNKNOWN_OUTCOME"));
+    assert!(
+        records.iter().all(|record| {
+            record.state != ToolExecutionState::Committed
+                && record.state != ToolExecutionState::Failed
+        }),
+        "disconnected sandbox result must not become committed or failed: {records:?}"
+    );
+    let audit = store
+        .list_audit("trace-sandbox-unknown")
+        .await
+        .expect("audit");
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.execution_state == Some(ToolExecutionState::Unknown)),
+        "unknown transition must be audited"
+    );
+    let trace = store
+        .list_trace("trace-sandbox-unknown")
+        .await
+        .expect("trace");
+    let trace_execute = trace
+        .iter()
+        .find(|event| event.kind == TraceEventKind::Tool && event.name == "execute")
+        .expect("execute trace");
+    assert_eq!(
+        trace_execute.status,
+        nano_runtime::TraceStatus::Unknown,
+        "trace must surface unknown outcome"
+    );
 }
 
 #[tokio::test]

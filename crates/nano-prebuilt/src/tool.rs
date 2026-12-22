@@ -763,6 +763,24 @@ async fn run_one_call(
                 let _ = guard.mark_unknown().await;
                 return Err(NodeError::Cancelled);
             }
+            if output.content.get("error_code").and_then(Value::as_str) == Some("UNKNOWN_OUTCOME") {
+                guard
+                    .mark_unknown()
+                    .await
+                    .map_err(|error| NodeError::failed(error.to_string()))?;
+                guard.disarm();
+                let message = output
+                    .content
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown outcome")
+                    .to_owned();
+                ctx.writer().send_tool(ToolStreamEvent::ToolError {
+                    tool_call_id: call.id.clone(),
+                    message,
+                });
+                return Ok(output);
+            }
             if let Some(journal) = journal.as_deref() {
                 journal
                     .mark_finished(ctx, call, tool_call_index, &output)

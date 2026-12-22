@@ -114,8 +114,8 @@ impl DockerRuntime {
         )
     }
 
-    pub(crate) fn runner(&self) -> &dyn CommandRunner {
-        self.inner.runner.as_ref()
+    pub(crate) fn runner_arc(&self) -> Arc<dyn CommandRunner> {
+        Arc::clone(&self.inner.runner)
     }
 
     pub(crate) fn spec_for(&self, environment_id: &str) -> Result<LaunchSpec> {

@@ -227,6 +227,103 @@ pub fn exec_args(
     Ok(args)
 }
 
+/// Reserved environment marker used to find descendants of one sandbox exec
+/// during cancellation/timeout cleanup. It is injected by the exec wrapper,
+/// not accepted from request env.
+pub(crate) const SANDBOX_EXEC_MARKER: &str = "NANO_SANDBOX_EXEC_ID";
+
+/// CLI arguments for a tracked `exec` that records its process-group leader
+/// PID in `pid_file` and carries [`SANDBOX_EXEC_MARKER`] so cancellation can
+/// kill both the process group and any descendants.
+pub(crate) fn pid_file_for(exec_id: &str) -> String {
+    format!("/tmp/nano-sandbox-{exec_id}.pid")
+}
+
+pub(crate) fn tracked_exec_args(
+    spec: &LaunchSpec,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+    argv: &[String],
+    shell: bool,
+    command: Option<&str>,
+    exec_id: &str,
+) -> Result<Vec<String>> {
+    let pid_file = pid_file_for(exec_id);
+    let mut args = vec!["exec".into(), "--workdir".into(), cwd.to_owned()];
+    for (key, value) in env {
+        if key == SANDBOX_EXEC_MARKER {
+            continue;
+        }
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
+    }
+    args.push(spec.container_name.clone());
+    args.push("sh".into());
+    args.push("-c".into());
+    // $$ is the exec process and its process-group/session leader. Writing the
+    // pid before `exec` lets cleanup kill the group even if the command later
+    // daemonizes; keeping the marker env catches descendants that change pgrp.
+    if shell {
+        let script = command
+            .map(ToOwned::to_owned)
+            .or_else(|| argv.first().cloned())
+            .ok_or_else(|| GraphError::InvalidGraph("shell command is empty".into()))?;
+        args.push(format!(
+            "export {marker}='{exec_id}'; echo $$ > \"$1\" 2>/dev/null; exec sh -c \"$2\"",
+            marker = SANDBOX_EXEC_MARKER,
+        ));
+        args.push("sh".into());
+        args.push(pid_file.clone());
+        args.push(script);
+    } else {
+        if argv.is_empty() {
+            return Err(GraphError::InvalidGraph("argv must not be empty".into()));
+        }
+        args.push(format!(
+            "export {marker}='{exec_id}'; echo $$ > \"$1\" 2>/dev/null; shift; exec \"$@\"",
+            marker = SANDBOX_EXEC_MARKER,
+        ));
+        args.push("sh".into());
+        args.push(pid_file.clone());
+        args.extend(argv.iter().cloned());
+    }
+    Ok(args)
+}
+
+/// CLI arguments that kill the in-container process group and any marked
+/// descendants for one tracked exec, then remove its pid file.
+pub(crate) fn cleanup_exec_args(spec: &LaunchSpec, exec_id: &str, pid_file: &str) -> Vec<String> {
+    let script = format!(
+        r#"marker='{marker}={exec_id}'; pidfile="$1";
+if [ -f "$pidfile" ]; then
+  pid=$(cat "$pidfile" 2>/dev/null);
+  if [ -n "$pid" ]; then
+    kill -KILL -"$pid" 2>/dev/null;
+    kill -KILL "$pid" 2>/dev/null;
+  fi;
+fi;
+for envf in /proc/[0-9]*/environ; do
+  [ -r "$envf" ] || continue;
+  if tr '\000' '\n' < "$envf" 2>/dev/null | grep -qx "$marker"; then
+    p=${{envf#/proc/}};
+    p=${{p%/environ}};
+    kill -KILL "$p" 2>/dev/null;
+  fi;
+done;
+rm -f "$pidfile""#,
+        marker = SANDBOX_EXEC_MARKER,
+    );
+    vec![
+        "exec".into(),
+        spec.container_name.clone(),
+        "sh".into(),
+        "-c".into(),
+        script,
+        "sh".into(),
+        pid_file.to_owned(),
+    ]
+}
+
 /// CLI arguments for forced removal.
 pub fn remove_args(spec: &LaunchSpec) -> Vec<String> {
     vec!["rm".into(), "-f".into(), spec.container_name.clone()]

@@ -185,6 +185,31 @@ pub trait SandboxBackend: Backend {
 
     /// Executes a command inside an isolation boundary.
     async fn execute(&self, req: ExecRequest) -> Result<ExecOutput>;
+
+    /// Executes a command inside an isolation boundary with cooperative cancellation.
+    ///
+    /// The default implementation checks `cancel` and drops the `execute`
+    /// future on cancellation. Sandbox adapters that manage remote processes
+    /// should override this to stop/kill the remote execution and reclaim its
+    /// resources; see `DockerSandboxBackend` in `nano-sandbox-docker`.
+    async fn execute_with_cancel(
+        &self,
+        req: ExecRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ExecOutput> {
+        if cancel.is_cancelled() {
+            return Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(GraphError::NodeCancelled {
+                node: "execute".into(),
+            }),
+            result = self.execute(req) => result,
+        }
+    }
 }
 
 /// Normalizes `path` to an absolute POSIX path and rejects traversal.

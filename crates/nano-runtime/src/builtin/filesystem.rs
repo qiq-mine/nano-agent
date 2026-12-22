@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nano_prebuilt::{ExecutionLocation, Tool, ToolCall, ToolContext, ToolDescriptor, ToolOutput};
 use nano_stream::CancellationToken;
-use nano_types::{GraphError, Result};
+use nano_types::{ErrorCode, GraphError, Result};
 use serde_json::{Value, json};
 
 use crate::backend::{Backend, ExecOutput, ExecRequest, HostExecBackend, SandboxBackend};
@@ -40,7 +40,10 @@ impl AttachedExec {
                 Some(cancel) => backend.execute_with_cancel(req, cancel).await?,
                 None => backend.execute(req).await?,
             },
-            Self::Sandbox(backend) => backend.execute(req).await?,
+            Self::Sandbox(backend) => match cancel {
+                Some(cancel) => backend.execute_with_cancel(req, cancel).await?,
+                None => backend.execute(req).await?,
+            },
         };
         output.execution_location = self.execution_location();
         Ok(output)
@@ -232,10 +235,21 @@ impl Tool for ExecuteTool {
     ) -> Result<ToolOutput> {
         ctx.ensure_active()?;
         let req = serde_json::from_value(arguments).map_err(GraphError::from)?;
-        let output = self.exec.execute(req, Some(ctx.cancel_token())).await?;
-        serde_json::to_value(output)
-            .map(ToolOutput::ok)
-            .map_err(GraphError::from)
+        match self.exec.execute(req, Some(ctx.cancel_token())).await {
+            Ok(output) => serde_json::to_value(output)
+                .map(ToolOutput::ok)
+                .map_err(GraphError::from),
+            Err(GraphError::UnknownOutcome(message)) => Ok(ToolOutput {
+                content: json!({
+                    "error": message,
+                    "error_code": ErrorCode::UnknownOutcome.as_str(),
+                }),
+                artifacts: Vec::new(),
+                state_updates: Default::default(),
+                is_error: true,
+            }),
+            Err(error) => Err(error),
+        }
     }
 }
 
