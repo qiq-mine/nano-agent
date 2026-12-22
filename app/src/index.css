@@ -2,11 +2,10 @@
 @import "@heroui/styles";
 
 /*
- * Design tokens — Issue #95 Cursor 风格 governed agent 工作台。
- * 令牌来源：第三方从 Cursor 营销站反推的 DESIGN.md（非官方文件），
- * 营销字号（22-72px display）与 80px section 节奏禁用，按应用密度落地。
- * 语义约束：橙色 #f54e00 只表示运行（发送/重试/运行脉冲）；
- * 琥珀 #b45309 全站只表示「等待批准」；机器区在明暗主题下保持深色。
+ * Design tokens — 暖奶油编辑风，服务于 #/eval-a2ui-demo 验证台（Issue #34）。
+ * 令牌与 docs/design.md 同源；工作台（Issue #95）退役后仅保留验证台所需部分。
+ * 语义约束：琥珀 #b45309 只表示「等待批准」；机器区（diff / 原始日志 / 协议）
+ * 固定深色，不随主题变化。
  */
 @layer base {
   :root,
@@ -14,9 +13,7 @@
   [data-theme="light"] {
     color-scheme: light;
 
-    /* Warm-cream editorial palette (Cursor tokens → nano-agent adaptation) */
-    --color-primary: #f54e00;
-    --color-primary-active: #d04200;
+    /* Warm-cream editorial palette */
     --color-ink: #26251e;
     --color-body: #5a5852;
     --color-body-strong: #26251e;
@@ -30,9 +27,8 @@
     --color-surface-card: #ffffff;
     --color-surface-soft: #fafaf7;
     --color-surface-strong: #e6e5e0;
-    --color-surface-cream-strong: #e6e5e0;
 
-    /* Dark machine zone: diff / raw logs / protocol — constant across themes */
+    /* Dark machine zone: diff / raw logs / protocol — constant */
     --color-surface-dark: #1f1e1b;
     --color-surface-dark-elevated: #2a2924;
     --color-surface-dark-soft: #181715;
@@ -44,13 +40,6 @@
     --color-warning: #b45309;
     --color-error: #cf2d56;
     --color-on-primary: #ffffff;
-
-    /* Stage pastels: plan/read/edit/execute/verify (35% pill base, ink text) */
-    --color-stage-plan: #dfa88f;
-    --color-stage-read: #9fbbe0;
-    --color-stage-edit: #c0a8dd;
-    --color-stage-execute: #9fc9a2;
-    --color-stage-verify: #c08532;
 
     /* HeroUI v3 theme variable bindings */
     --background: #f7f7f4;
@@ -90,64 +79,6 @@
     --field-shadow: none;
   }
 
-  /* Warm charcoal dark theme (workbench preference, applied pre-hydration) */
-  .dark,
-  [data-theme="dark"] {
-    color-scheme: dark;
-
-    --color-primary: #f54e00;
-    --color-primary-active: #d04200;
-    --color-ink: #f2f0ea;
-    --color-body: #cbc8bf;
-    --color-body-strong: #f2f0ea;
-    --color-muted: #94918a;
-    --color-muted-soft: #6e6c64;
-    --color-hairline: #38362f;
-    --color-hairline-soft: #302e28;
-    --color-hairline-strong: #46433b;
-    --color-canvas: #1c1b18;
-    --color-canvas-soft: #201f1b;
-    --color-surface-card: #23221e;
-    --color-surface-soft: #23221e;
-    --color-surface-strong: #2a2924;
-    --color-surface-cream-strong: #2a2924;
-
-    --color-success: #35b98b;
-    --color-warning: #d19a3a;
-    --color-error: #e05274;
-
-    --background: #1c1b18;
-    --foreground: #f2f0ea;
-    --surface: #23221e;
-    --surface-foreground: #f2f0ea;
-    --surface-secondary: #23221e;
-    --surface-secondary-foreground: #f2f0ea;
-    --surface-tertiary: #2a2924;
-    --surface-tertiary-foreground: #f2f0ea;
-    --overlay: #23221e;
-    --overlay-foreground: #f2f0ea;
-    --muted: #94918a;
-    --default: #2a2924;
-    --default-foreground: #f2f0ea;
-    --accent: #f2f0ea;
-    --accent-foreground: #1c1b18;
-    --accent-hover: #ffffff;
-    --success: #35b98b;
-    --success-foreground: #141311;
-    --warning: #d19a3a;
-    --warning-foreground: #141311;
-    --danger: #e05274;
-    --danger-foreground: #ffffff;
-    --border: #38362f;
-    --separator: #302e28;
-    --focus: #f2f0ea;
-    --link: #f2f0ea;
-    --field-background: #23221e;
-    --field-foreground: #f2f0ea;
-    --field-placeholder: #6e6c64;
-    --field-border: #38362f;
-  }
-
   body {
     background-color: var(--color-canvas);
     color: var(--color-body);
@@ -159,14 +90,7 @@
   }
 }
 
-/* Typography voice (Cursor adaptation): single sans family, ink titles.
- * 衬线 display 已退役；类名保留以免破坏既有引用，渲染为 Inter。 */
-.font-display {
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
+/* Typography voice: single sans family, ink titles. */
 .font-mono-code {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -205,7 +129,7 @@
   text-transform: uppercase;
 }
 
-/* Editorial input focus ring (ink focus ring per Issue #95) */
+/* Editorial input focus ring (ink focus ring) */
 .editorial-input {
   background-color: var(--color-canvas);
   color: var(--color-ink);
@@ -234,183 +158,18 @@
   border-radius: 8px;
 }
 
-/* ---------------------------------------------------------------------------
- * Workbench (Issue #95): application-density utilities.
- * --------------------------------------------------------------------------- */
-
-/* Workbench root: 13.5px body scan density, 34px row rhythm */
-.wb-app {
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: var(--color-body);
-  background-color: var(--color-canvas);
-}
-
-.wb-app :focus-visible {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 2px;
-}
-
-/* Session reading area: 14.5px / 1.7, max 780px */
-.wb-reading {
-  font-size: 14.5px;
-  line-height: 1.7;
-  max-width: 780px;
-}
-
-.wb-mono {
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-/* 34px compact row (nav items, list rows, table rows) */
-.wb-row {
-  min-height: 34px;
-}
-
-/* White card on cream canvas, hairline border, no shadows */
-.wb-card {
-  background-color: var(--color-surface-card);
-  border: 1px solid var(--color-hairline);
-  border-radius: 12px;
-}
-
-.wb-card-strong {
-  background-color: var(--color-surface-card);
-  border: 1px solid var(--color-hairline-strong);
-  border-radius: 12px;
-}
-
-/* Stage pastel pill: 35% base + ink text + text label mandatory */
-.wb-stage-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border-radius: 9999px;
-  padding: 2px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--color-ink);
-  white-space: nowrap;
-}
-
-.wb-stage-plan {
-  background-color: color-mix(in srgb, var(--color-stage-plan) 35%, transparent);
-}
-.wb-stage-read {
-  background-color: color-mix(in srgb, var(--color-stage-read) 35%, transparent);
-}
-.wb-stage-edit {
-  background-color: color-mix(in srgb, var(--color-stage-edit) 35%, transparent);
-}
-.wb-stage-execute {
-  background-color: color-mix(in srgb, var(--color-stage-execute) 35%, transparent);
-}
-.wb-stage-verify {
-  background-color: color-mix(in srgb, var(--color-stage-verify) 35%, transparent);
-}
-
-[data-theme="dark"] .wb-stage-plan,
-.dark .wb-stage-plan {
-  background-color: color-mix(in srgb, var(--color-stage-plan) 45%, transparent);
-}
-[data-theme="dark"] .wb-stage-read,
-.dark .wb-stage-read {
-  background-color: color-mix(in srgb, var(--color-stage-read) 45%, transparent);
-}
-[data-theme="dark"] .wb-stage-edit,
-.dark .wb-stage-edit {
-  background-color: color-mix(in srgb, var(--color-stage-edit) 45%, transparent);
-}
-[data-theme="dark"] .wb-stage-execute,
-.dark .wb-stage-execute {
-  background-color: color-mix(in srgb, var(--color-stage-execute) 45%, transparent);
-}
-[data-theme="dark"] .wb-stage-verify,
-.dark .wb-stage-verify {
-  background-color: color-mix(in srgb, var(--color-stage-verify) 45%, transparent);
-}
-
-/* Approve button: explicit ink solid — must NOT bind to HeroUI --accent */
-.wb-btn-approve {
+/* Ink solid button (A2UI surface primary action) — must NOT bind to HeroUI --accent */
+.btn-ink {
   background-color: var(--color-ink);
   color: var(--color-canvas);
   border-radius: 8px;
   transition: background-color 120ms ease;
 }
 
-.wb-btn-approve:hover {
+.btn-ink:hover {
   background-color: color-mix(in srgb, var(--color-ink) 86%, var(--color-canvas));
 }
 
-.wb-btn-approve:active {
+.btn-ink:active {
   background-color: color-mix(in srgb, var(--color-ink) 74%, var(--color-canvas));
-}
-
-/* Deny: red outline (never orange) */
-.wb-btn-deny {
-  background-color: transparent;
-  color: var(--color-error);
-  border: 1px solid var(--color-error);
-  border-radius: 8px;
-  transition: background-color 120ms ease;
-}
-
-.wb-btn-deny:hover {
-  background-color: color-mix(in srgb, var(--color-error) 10%, transparent);
-}
-
-/* Orange send button: orange means RUNNING only (send / retry / run pulse) */
-.wb-btn-send {
-  background-color: var(--color-primary);
-  color: #ffffff;
-  border-radius: 8px;
-  transition: background-color 120ms ease;
-}
-
-.wb-btn-send:hover {
-  background-color: var(--color-primary-active);
-}
-
-/* Running pulse: the only orange indicator in the product */
-.wb-run-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 9999px;
-  background-color: var(--color-primary);
-  animation: wb-run-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes wb-run-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-primary) 40%, transparent);
-  }
-  50% {
-    opacity: 0.75;
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-primary) 16%, transparent);
-  }
-}
-
-/* Dark machine zone for diffs / raw logs / protocol — constant across themes */
-.wb-machine {
-  background-color: #1f1e1b;
-  color: #f2f0ea;
-  border: 1px solid rgba(242, 240, 234, 0.08);
-  border-radius: 8px;
-}
-
-/* Amber waiting-approval badge: amber means WAITING APPROVAL only */
-.wb-waiting-badge {
-  background-color: color-mix(in srgb, var(--color-warning) 16%, transparent);
-  color: var(--color-warning);
-  border: 1px solid color-mix(in srgb, var(--color-warning) 40%, transparent);
-  border-radius: 9999px;
-}
-
-/* Workbench hairline scrollbar */
-.wb-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-hairline-strong) transparent;
 }

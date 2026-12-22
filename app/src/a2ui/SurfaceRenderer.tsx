@@ -485,7 +485,7 @@ export function SurfaceRenderer({
 
         const buttonClasses =
           variant === 'primary'
-            ? 'wb-btn-approve h-10 cursor-pointer px-5 text-[14px] font-medium'
+            ? 'btn-ink h-10 cursor-pointer px-5 text-[14px] font-medium'
             : variant === 'borderless'
               ? 'h-10 rounded-lg bg-transparent px-4 text-[14px] font-medium text-[var(--color-muted)] active:text-[var(--color-ink)]'
               : 'h-10 rounded-lg border border-[var(--color-hairline)] bg-[var(--color-surface-card)] px-5 text-[14px] font-medium text-[var(--color-ink)] active:bg-[var(--color-surface-strong)]';
