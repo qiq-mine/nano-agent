@@ -132,6 +132,35 @@ export function parseElements4(code: string): Elements4 {
   return { goal, scope, constraints, acceptance };
 }
 
+/** 风险红线的封闭枚举：模型返回值必须落在其中，否则按 fail-closed 收敛。 */
+const RISK_KINDS: readonly RiskKind[] = ['irreversible_write', 'permission', 'spend'];
+
+/**
+ * 真模型路径的四要素归一：凡不能确证为合法 E/I/A 四位编码（缺位、多余位、
+ * 越界字符）一律按 AAAA（全部缺失）处理。绝不能让非法字符进入评分——
+ * `scoreAssessment` 的权重表只认 E/I/A，越界值会产生 NaN 污染分数与改写停滞判定。
+ */
+export function normalizeLlmElements(code: string | undefined): Elements4 {
+  const raw = (code ?? '').trim();
+  if (!/^[EIA]{4}$/.test(raw)) {
+    return { goal: 'A', scope: 'A', constraints: 'A', acceptance: 'A' };
+  }
+  return parseElements4(raw);
+}
+
+/**
+ * 真模型路径的风险归一：null / 空串视为无风险；命中封闭枚举原样保留；
+ * 其余任何值（未知字符串、数字、对象……）统一收敛为 `permission` 并转人工。
+ * 方向只有一个——不能验证的就当有风险，模型永远不能替用户放行。
+ */
+export function normalizeLlmRisk(risk: unknown): { risk: RiskKind | null; unknown: boolean } {
+  if (risk === null || risk === undefined || risk === '') return { risk: null, unknown: false };
+  if (typeof risk === 'string' && (RISK_KINDS as readonly string[]).includes(risk)) {
+    return { risk: risk as RiskKind, unknown: false };
+  }
+  return { risk: 'permission', unknown: true };
+}
+
 export function formatElements4(el: Elements4): string {
   return `${el.goal}${el.scope}${el.constraints}${el.acceptance}`;
 }
@@ -558,33 +587,51 @@ export async function analyzeWithLiveLlm(
     choices?: Array<{ message?: { content?: string; tool_calls?: unknown[] } }>;
   };
   const message = data.choices?.[0]?.message;
-  if (message?.tool_calls && message.tool_calls.length > 0) {
-    throw new Error('门禁模型禁止触发 tool_calls，已拒绝响应。');
-  }
   const raw = (message?.content ?? '').trim();
   const jsonText = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-  const parsed = JSON.parse(jsonText) as {
+
+  let parsed: {
     el?: string;
     amb?: boolean;
-    risk?: RiskKind | null;
-    missing?: MissingFieldSpec[];
+    risk?: unknown;
+    missing?: unknown;
     conflicts?: string[];
     rewrite?: RewritePlan | null;
     added?: string[];
     from_ctx?: string[];
     reason?: string;
   };
+  try {
+    parsed = JSON.parse(jsonText) as typeof parsed;
+  } catch {
+    throw new Error(`模型返回内容不是合法 JSON，已按门禁拒绝：${jsonText.slice(0, 240)}`);
+  }
+  if (message?.tool_calls && message.tool_calls.length > 0) {
+    throw new Error('门禁模型禁止触发 tool_calls，已拒绝响应。');
+  }
 
+  const elements = normalizeLlmElements(parsed.el);
+  const normalizedRisk = normalizeLlmRisk(parsed.risk);
   return {
-    elements: parseElements4(parsed.el ?? 'AAAA'),
+    elements,
     ambiguity: Boolean(parsed.amb),
-    risk: parsed.risk ?? null,
-    missing: Array.isArray(parsed.missing) ? parsed.missing : [],
+    risk: normalizedRisk.risk,
+    missing: Array.isArray(parsed.missing)
+      ? parsed.missing.filter(
+          (spec): spec is MissingFieldSpec =>
+            spec !== null &&
+            typeof spec === 'object' &&
+            typeof (spec as MissingFieldSpec).field === 'string' &&
+            typeof (spec as MissingFieldSpec).widget === 'string',
+        )
+      : [],
     conflicts: Array.isArray(parsed.conflicts) ? parsed.conflicts : [],
     rewrite: parsed.rewrite ?? undefined,
     added: Array.isArray(parsed.added) ? parsed.added : [],
     fromCtx: Array.isArray(parsed.from_ctx) ? parsed.from_ctx : [],
-    reason: parsed.reason ?? '由真模型完成歧义与结构化分析。',
+    reason: normalizedRisk.unknown
+      ? `模型返回未知风险标记 (${JSON.stringify(parsed.risk)})，按 fail-closed 收敛为权限风险并转人工。`
+      : (parsed.reason ?? '由真模型完成歧义与结构化分析。'),
   };
 }
 

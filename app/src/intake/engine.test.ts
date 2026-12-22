@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   isValidDate,
   isValidDateTime,
@@ -9,11 +9,15 @@ import {
 } from '../a2ui/types';
 import { EVAL_CASES } from './cases';
 import {
+  analyzeWithLiveLlm,
   analyzeWithRules,
   analyzeWithStub,
   applyA2uiAction,
+  normalizeLlmElements,
+  normalizeLlmRisk,
   runBenchmarkSuite,
   startIntakeSession,
+  type LiveLlmConfig,
 } from './engine';
 
 describe('A2UI v1.0 date/time & whitelist validation', () => {
@@ -185,5 +189,115 @@ describe('A2UI form resume, re-eval gate, rewrite stall, and principal audit', (
     });
     expect(stalled.verdict).toBe('human');
     expect(stalled.interrupt?.value.kind).toBe('human_handoff');
+  });
+});
+
+describe('live LLM fail-closed：模型输出不可信，缺省拒绝', () => {
+  const config: LiveLlmConfig = {
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'test-key',
+    model: 'gate-model',
+  };
+
+  function stubChatModel(content: unknown, extra?: { toolCalls?: unknown[] }) {
+    return vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: typeof content === 'string' ? content : JSON.stringify(content),
+                  ...(extra?.toolCalls ? { tool_calls: extra.toolCalls } : {}),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+  }
+
+  it('normalizeLlmElements：非法/缺位/越界编码一律收敛为 AAAA，不让 NaN 进入评分', () => {
+    expect(normalizeLlmElements('EIAE')).toEqual({
+      goal: 'E',
+      scope: 'I',
+      constraints: 'A',
+      acceptance: 'E',
+    });
+    for (const bad of [undefined, '', 'EEE', 'EEEEX', 'EXYZ', 'eiae', 'EIAX']) {
+      expect(normalizeLlmElements(bad)).toEqual({
+        goal: 'A',
+        scope: 'A',
+        constraints: 'A',
+        acceptance: 'A',
+      });
+    }
+  });
+
+  it('normalizeLlmRisk：未知风险标记 fail-closed 收敛为 permission，绝不静默放行', () => {
+    expect(normalizeLlmRisk(null)).toEqual({ risk: null, unknown: false });
+    expect(normalizeLlmRisk(undefined)).toEqual({ risk: null, unknown: false });
+    expect(normalizeLlmRisk('')).toEqual({ risk: null, unknown: false });
+    expect(normalizeLlmRisk('irreversible_write')).toEqual({
+      risk: 'irreversible_write',
+      unknown: false,
+    });
+    expect(normalizeLlmRisk('spend')).toEqual({ risk: 'spend', unknown: false });
+    expect(normalizeLlmRisk('drop_all_tables')).toEqual({ risk: 'permission', unknown: true });
+    expect(normalizeLlmRisk(5)).toEqual({ risk: 'permission', unknown: true });
+  });
+
+  it('模型返回非 JSON 内容时给出可读错误，不裸抛 SyntaxError', async () => {
+    stubChatModel('这不是 JSON');
+    await expect(analyzeWithLiveLlm([], '删掉全部数据库', config)).rejects.toThrow(
+      /不是合法 JSON/,
+    );
+    vi.unstubAllGlobals();
+  });
+
+  it('模型返回未知 risk 标记时收敛为 permission 并转人工，reason 记录原始值', async () => {
+    stubChatModel({
+      el: 'EEEE',
+      amb: false,
+      risk: 'drop_all_tables',
+      missing: [],
+      conflicts: [],
+    });
+    const assessment = await analyzeWithLiveLlm([], '常规只读任务', config);
+    expect(assessment.risk).toBe('permission');
+    expect(assessment.reason).toContain('drop_all_tables');
+    const session = startIntakeSession({
+      threadId: 't-risk-01',
+      principal: 'tester',
+      mode: 'live_llm',
+      enableRewrite: true,
+      ctx: [],
+      input: '常规只读任务',
+      assessment,
+    });
+    expect(session.verdict).toBe('human');
+    vi.unstubAllGlobals();
+  });
+
+  it('模型 missing 数组混入垃圾条目时被过滤，垃圾不得进入 A2UI surface 构建', async () => {
+    stubChatModel({
+      el: 'AAAA',
+      amb: false,
+      risk: null,
+      missing: [{ field: 'goal', widget: 'textarea' }, null, 'garbage', 42],
+      conflicts: [],
+    });
+    const assessment = await analyzeWithLiveLlm([], '内容不全的任务', config);
+    expect(assessment.missing).toEqual([{ field: 'goal', widget: 'textarea' }]);
+    expect(assessment.elements).toEqual({
+      goal: 'A',
+      scope: 'A',
+      constraints: 'A',
+      acceptance: 'A',
+    });
+    vi.unstubAllGlobals();
   });
 });
