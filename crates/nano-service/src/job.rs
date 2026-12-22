@@ -170,6 +170,17 @@ impl JobRequest {
         }
     }
 
+    /// Returns whether this request mutates a session's turn graph/checkpoint
+    /// and therefore must be serialized with other session write turns.
+    ///
+    /// `Turn` and `ApprovalResponse` may both write graph checkpoints (an
+    /// approval response resumes a paused turn). `Cancel` and `Reconcile`
+    /// operate on pending/journal records and stay schedulable while a slow
+    /// turn is running.
+    pub const fn is_session_write(&self) -> bool {
+        matches!(self, Self::Turn { .. } | Self::ApprovalResponse { .. })
+    }
+
     /// Validates request shape before enqueueing.
     pub fn validate(&self) -> ServiceResult<()> {
         match self {
@@ -350,6 +361,20 @@ impl Job {
                 .is_some_and(|expires| expires <= now_ms),
             JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => false,
         }
+    }
+
+    /// Returns whether this job currently holds an unexpired lease.
+    pub(crate) fn has_active_lease(&self, now_ms: u64) -> bool {
+        self.status == JobStatus::Leased
+            && self
+                .lease_expires_at_ms
+                .is_none_or(|expires| expires > now_ms)
+    }
+
+    /// Returns whether this job is a session write that must be single-flight
+    /// with other write jobs of the same session.
+    pub fn requires_session_serialization(&self) -> bool {
+        self.request.is_session_write()
     }
 
     pub(crate) fn verify_lease(&self, fencing_token: u64) -> ServiceResult<()> {

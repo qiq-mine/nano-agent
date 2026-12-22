@@ -1,6 +1,6 @@
 //! Durable service storage: leased jobs, session owners, and managed environments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -85,6 +85,36 @@ fn idempotency_record_id(
         None => format!("run|{scope}|{owner_id}|{session_id}|{run_id}"),
     };
     nano_runtime::canonical::sha256_hex(input.as_bytes())
+}
+
+/// Selects the next claimable job in queue order while enforcing same-session
+/// write-turn single-flight.
+///
+/// `jobs` must be sorted in stable enqueue order (oldest first). A write job
+/// is skipped while another write job for the same session holds an active
+/// lease; expired leases remain reclaimable and are preferred by queue order
+/// over later jobs of the same session. Jobs of other sessions and non-write
+/// session jobs remain claimable independently.
+fn select_claimable_candidate(jobs: &[Job], now_ms: u64) -> Option<&Job> {
+    let active_write_sessions: HashSet<&str> = jobs
+        .iter()
+        .filter(|job| job.requires_session_serialization() && job.has_active_lease(now_ms))
+        .filter_map(|job| job.session_id.as_deref())
+        .collect();
+    jobs.iter().find(|job| {
+        if !job.claimable(now_ms) {
+            return false;
+        }
+        if job.requires_session_serialization()
+            && job
+                .session_id
+                .as_deref()
+                .is_some_and(|session_id| active_write_sessions.contains(session_id))
+        {
+            return false;
+        }
+        true
+    })
 }
 
 fn resolve_idempotency_claim(
@@ -233,12 +263,42 @@ pub struct MemoryServiceStore {
 #[derive(Clone, Default)]
 struct MemoryServiceState {
     jobs: BTreeMap<String, Job>,
+    job_order: BTreeMap<String, u64>,
+    next_job_order: u64,
     owners: BTreeMap<String, Principal>,
     environments: BTreeMap<String, ManagedEnvironment>,
     idempotency: BTreeMap<String, IdempotencyRecord>,
 }
 
 impl MemoryServiceState {
+    fn assign_job_order(&mut self, job_id: &str) -> u64 {
+        let order = self.next_job_order.saturating_add(1);
+        self.next_job_order = order;
+        self.job_order.insert(job_id.to_owned(), order);
+        order
+    }
+
+    fn ordered_jobs(&self) -> Vec<Job> {
+        let mut jobs: Vec<Job> = self.jobs.values().cloned().collect();
+        jobs.sort_by(|left, right| {
+            let left_order = self
+                .job_order
+                .get(&left.job_id)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let right_order = self
+                .job_order
+                .get(&right.job_id)
+                .copied()
+                .unwrap_or(u64::MAX);
+            left_order
+                .cmp(&right_order)
+                .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+                .then_with(|| left.job_id.cmp(&right.job_id))
+        });
+        jobs
+    }
+
     fn idempotency_by_key(
         &self,
         scope: &str,
@@ -282,6 +342,9 @@ impl MemoryServiceStore {
 impl ServiceStore for MemoryServiceStore {
     async fn put_job(&self, job: Job) -> ServiceResult<()> {
         let mut state = self.lock()?;
+        if !state.jobs.contains_key(&job.job_id) {
+            state.assign_job_order(&job.job_id);
+        }
         state.jobs.insert(job.job_id.clone(), job);
         Ok(())
     }
@@ -293,13 +356,7 @@ impl ServiceStore for MemoryServiceStore {
 
     async fn list_jobs(&self) -> ServiceResult<Vec<Job>> {
         let state = self.lock()?;
-        let mut jobs: Vec<Job> = state.jobs.values().cloned().collect();
-        jobs.sort_by(|left, right| {
-            left.created_at_ms
-                .cmp(&right.created_at_ms)
-                .then_with(|| left.job_id.cmp(&right.job_id))
-        });
-        Ok(jobs)
+        Ok(state.ordered_jobs())
     }
 
     async fn claim_job(
@@ -309,17 +366,9 @@ impl ServiceStore for MemoryServiceStore {
         now_ms: u64,
     ) -> ServiceResult<Option<Job>> {
         let mut state = self.lock()?;
-        let candidate = state
-            .jobs
-            .values()
-            .filter(|job| job.claimable(now_ms))
-            .min_by(|left, right| {
-                left.created_at_ms
-                    .cmp(&right.created_at_ms)
-                    .then_with(|| left.job_id.cmp(&right.job_id))
-            })
-            .map(|job| job.job_id.clone());
-        let Some(job_id) = candidate else {
+        let jobs = state.ordered_jobs();
+        let Some(job_id) = select_claimable_candidate(&jobs, now_ms).map(|job| job.job_id.clone())
+        else {
             return Ok(None);
         };
         let job = state
@@ -470,6 +519,7 @@ impl ServiceStore for MemoryServiceStore {
             return Ok(TurnJobOutcome::Existing(existing_job));
         }
         let record_id = record.record_id();
+        state.assign_job_order(&job.job_id);
         state.jobs.insert(job.job_id.clone(), job.clone());
         state.idempotency.insert(record_id, record);
         Ok(TurnJobOutcome::Created(job))
@@ -575,10 +625,15 @@ CREATE TABLE IF NOT EXISTS nano_agent_jobs (
     status TEXT NOT NULL,
     created_at_ms BIGINT NOT NULL,
     lease_expires_at_ms BIGINT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    enqueue_seq BIGSERIAL NOT NULL
 );
+ALTER TABLE nano_agent_jobs
+    ADD COLUMN IF NOT EXISTS enqueue_seq BIGSERIAL;
 CREATE INDEX IF NOT EXISTS nano_agent_jobs_claimable
     ON nano_agent_jobs (status, lease_expires_at_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS nano_agent_jobs_enqueue_order
+    ON nano_agent_jobs (enqueue_seq, job_id);
 
 CREATE TABLE IF NOT EXISTS nano_agent_session_owners (
     session_id TEXT PRIMARY KEY,
@@ -688,7 +743,7 @@ impl ServiceStore for PostgresServiceStore {
         let rows = client
             .query(
                 "SELECT payload FROM nano_agent_jobs
-                 ORDER BY created_at_ms ASC, job_id ASC",
+                 ORDER BY enqueue_seq ASC, job_id ASC",
                 &[],
             )
             .await
@@ -708,31 +763,73 @@ impl ServiceStore for PostgresServiceStore {
         now_ms: u64,
     ) -> ServiceResult<Option<Job>> {
         let mut client = self.client.lock().await;
-        let tx = client.transaction().await.map_err(pg_error)?;
-        let row = tx
-            .query_opt(
-                "SELECT payload FROM nano_agent_jobs
-                 WHERE status = 'queued'
-                    OR (status = 'leased'
-                        AND lease_expires_at_ms IS NOT NULL
-                        AND lease_expires_at_ms <= $1)
-                 ORDER BY created_at_ms ASC, job_id ASC
-                 LIMIT 1
-                 FOR UPDATE SKIP LOCKED",
-                &[&(now_ms as i64)],
-            )
-            .await
-            .map_err(pg_error)?;
-        let Some(row) = row else {
+        loop {
+            let tx = client.transaction().await.map_err(pg_error)?;
+            let jobs = load_ordered_jobs_tx(&tx).await?;
+            let Some(candidate) = select_claimable_candidate(&jobs, now_ms).cloned() else {
+                tx.commit().await.map_err(pg_error)?;
+                return Ok(None);
+            };
+            if candidate.requires_session_serialization()
+                && let Some(session_id) = candidate.session_id.as_deref()
+            {
+                lock_session_claim_tx(&tx, session_id).await?;
+                // Re-read under the per-session claim lock. Another worker may
+                // have claimed/completed a write job for this session while we
+                // waited for the lock.
+                let jobs = load_ordered_jobs_tx(&tx).await?;
+                let Some(selected) = select_claimable_candidate(&jobs, now_ms) else {
+                    tx.commit().await.map_err(pg_error)?;
+                    return Ok(None);
+                };
+                if selected.job_id != candidate.job_id {
+                    tx.commit().await.map_err(pg_error)?;
+                    continue;
+                }
+                let row = tx
+                    .query_opt(
+                        "SELECT payload FROM nano_agent_jobs WHERE job_id = $1 FOR UPDATE",
+                        &[&candidate.job_id],
+                    )
+                    .await
+                    .map_err(pg_error)?;
+                let Some(row) = row else {
+                    tx.commit().await.map_err(pg_error)?;
+                    continue;
+                };
+                let payload: String = row.get(0);
+                let mut job: Job = serde_json::from_str(&payload)?;
+                if !job.claimable(now_ms) {
+                    tx.commit().await.map_err(pg_error)?;
+                    continue;
+                }
+                job.claim(worker_id, lease_ms, now_ms);
+                save_job_tx(&tx, &job).await?;
+                tx.commit().await.map_err(pg_error)?;
+                return Ok(Some(job));
+            }
+            let row = tx
+                .query_opt(
+                    "SELECT payload FROM nano_agent_jobs WHERE job_id = $1 FOR UPDATE",
+                    &[&candidate.job_id],
+                )
+                .await
+                .map_err(pg_error)?;
+            let Some(row) = row else {
+                tx.commit().await.map_err(pg_error)?;
+                continue;
+            };
+            let payload: String = row.get(0);
+            let mut job: Job = serde_json::from_str(&payload)?;
+            if !job.claimable(now_ms) {
+                tx.commit().await.map_err(pg_error)?;
+                continue;
+            }
+            job.claim(worker_id, lease_ms, now_ms);
+            save_job_tx(&tx, &job).await?;
             tx.commit().await.map_err(pg_error)?;
-            return Ok(None);
-        };
-        let payload: String = row.get(0);
-        let mut job: Job = serde_json::from_str(&payload)?;
-        job.claim(worker_id, lease_ms, now_ms);
-        save_job_tx(&tx, &job).await?;
-        tx.commit().await.map_err(pg_error)?;
-        Ok(Some(job))
+            return Ok(Some(job));
+        }
     }
 
     async fn complete_job(
@@ -1110,6 +1207,36 @@ impl ServiceStore for PostgresServiceStore {
             .map_err(pg_error)?;
         Ok(())
     }
+}
+
+async fn load_ordered_jobs_tx(tx: &tokio_postgres::Transaction<'_>) -> ServiceResult<Vec<Job>> {
+    let rows = tx
+        .query(
+            "SELECT payload FROM nano_agent_jobs
+             ORDER BY enqueue_seq ASC, job_id ASC",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let payload: String = row.get(0);
+        jobs.push(serde_json::from_str(&payload)?);
+    }
+    Ok(jobs)
+}
+
+async fn lock_session_claim_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    session_id: &str,
+) -> ServiceResult<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext('nano_service_session'), hashtext($1))",
+        &[&session_id],
+    )
+    .await
+    .map_err(pg_error)?;
+    Ok(())
 }
 
 async fn lock_idempotency_tx(tx: &tokio_postgres::Transaction<'_>) -> ServiceResult<()> {

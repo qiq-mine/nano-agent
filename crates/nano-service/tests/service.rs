@@ -1100,3 +1100,539 @@ async fn worker_handles_requeued_turn_after_expired_lease() {
 fn _assert_job_result_template() -> Value {
     json!({"ok": true})
 }
+
+async fn session_write_scheduling_scenario(store: Arc<dyn ServiceStore>, clock: Arc<ManualClock>) {
+    let suffix = unique_suffix();
+    let session_a = format!("schedule-a-{suffix}");
+    let session_b = format!("schedule-b-{suffix}");
+    let api = ServiceApi::new(Arc::clone(&store), clock);
+    api.assign_session_owner(&session_a, alice())
+        .await
+        .expect("owner a");
+    api.assign_session_owner(&session_b, alice())
+        .await
+        .expect("owner b");
+
+    let a1 = api
+        .submit_turn(&alice(), &session_a, "a1")
+        .await
+        .expect("a1");
+    let a2 = api
+        .submit_turn(&alice(), &session_a, "a2")
+        .await
+        .expect("a2");
+    let b1 = api
+        .submit_turn(&alice(), &session_b, "b1")
+        .await
+        .expect("b1");
+    let listed = api
+        .list_session_jobs(&alice(), &session_a)
+        .await
+        .expect("list a");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|job| job.job_id.clone())
+            .collect::<Vec<_>>(),
+        vec![a1.job_id.clone(), a2.job_id.clone()],
+        "same-session jobs keep enqueue order even with identical timestamps"
+    );
+
+    let claimed_a1 = store
+        .claim_job("worker-a", 100, 1_000)
+        .await
+        .expect("claim a1")
+        .expect("a1 available");
+    assert_eq!(claimed_a1.job_id, a1.job_id);
+    let claimed_b1 = store
+        .claim_job("worker-b", 100, 1_000)
+        .await
+        .expect("claim b1")
+        .expect("cross-session job must remain claimable");
+    assert_eq!(claimed_b1.job_id, b1.job_id);
+    assert!(
+        store
+            .claim_job("worker-c", 100, 1_000)
+            .await
+            .expect("claim while session busy")
+            .is_none(),
+        "second write turn of a busy session must stay queued"
+    );
+    store
+        .complete_job(&b1.job_id, 1, json!({"ok": "b1"}), 1_005)
+        .await
+        .expect("complete b1");
+
+    store
+        .complete_job(&a1.job_id, 1, json!({"ok": "a1"}), 1_010)
+        .await
+        .expect("complete a1");
+    let claimed_a2 = store
+        .claim_job("worker-c", 100, 1_010)
+        .await
+        .expect("claim a2 after release")
+        .expect("a2 available after a1 completed");
+    assert_eq!(claimed_a2.job_id, a2.job_id);
+    store
+        .complete_job(&a2.job_id, 1, json!({"ok": "a2"}), 1_020)
+        .await
+        .expect("complete a2");
+
+    // Retryable failure requeues the same head job and still blocks later
+    // same-session turns until it finishes.
+    let a3 = api
+        .submit_turn(&alice(), &session_a, "a3")
+        .await
+        .expect("a3");
+    let a4 = api
+        .submit_turn(&alice(), &session_a, "a4")
+        .await
+        .expect("a4");
+    let claimed_a3 = store
+        .claim_job("worker-a", 100, 1_100)
+        .await
+        .expect("claim a3")
+        .expect("a3");
+    assert_eq!(claimed_a3.job_id, a3.job_id);
+    let cancel = api
+        .submit_cancel(&alice(), &session_a, "pending-interaction")
+        .await
+        .expect("cancel job");
+    let claimed_cancel = store
+        .claim_job("worker-b", 100, 1_105)
+        .await
+        .expect("claim cancel")
+        .expect("non-write cancel is not blocked by an active turn");
+    assert_eq!(claimed_cancel.job_id, cancel.job_id);
+    store
+        .complete_job(&cancel.job_id, 1, json!({"cancelled": true}), 1_106)
+        .await
+        .expect("complete cancel");
+    assert!(
+        store
+            .claim_job("worker-c", 100, 1_107)
+            .await
+            .expect("claim a4 while a3 active")
+            .is_none()
+    );
+    let requeued = store
+        .fail_job(&a3.job_id, 1, "transient".into(), true, 1_110)
+        .await
+        .expect("requeue a3");
+    assert_eq!(requeued.status, JobStatus::Queued);
+    let reclaimed_a3 = store
+        .claim_job("worker-b", 100, 1_120)
+        .await
+        .expect("reclaim a3")
+        .expect("head retry");
+    assert_eq!(reclaimed_a3.job_id, a3.job_id);
+    assert_eq!(reclaimed_a3.fencing_token, 2);
+    assert!(
+        store
+            .claim_job("worker-c", 100, 1_121)
+            .await
+            .expect("claim a4 while a3 retry active")
+            .is_none()
+    );
+    store
+        .complete_job(&a3.job_id, 2, json!({"ok": "a3"}), 1_130)
+        .await
+        .expect("complete a3 retry");
+    let claimed_a4 = store
+        .claim_job("worker-c", 100, 1_131)
+        .await
+        .expect("claim a4")
+        .expect("a4 after retry completes");
+    assert_eq!(claimed_a4.job_id, a4.job_id);
+    store
+        .complete_job(&a4.job_id, 1, json!({"ok": "a4"}), 1_140)
+        .await
+        .expect("complete a4");
+
+    // Expired leases are reclaimable and remain ahead of later same-session
+    // queued turns.
+    let a5 = api
+        .submit_turn(&alice(), &session_a, "a5")
+        .await
+        .expect("a5");
+    let a6 = api
+        .submit_turn(&alice(), &session_a, "a6")
+        .await
+        .expect("a6");
+    let claimed_a5 = store
+        .claim_job("worker-a", 100, 1_200)
+        .await
+        .expect("claim a5")
+        .expect("a5");
+    assert_eq!(claimed_a5.job_id, a5.job_id);
+    let reclaimed_a5 = store
+        .claim_job("worker-b", 100, 1_301)
+        .await
+        .expect("reclaim expired a5")
+        .expect("expired head lease");
+    assert_eq!(reclaimed_a5.job_id, a5.job_id);
+    assert_eq!(reclaimed_a5.fencing_token, 2);
+    store
+        .complete_job(&a5.job_id, 2, json!({"ok": "a5"}), 1_310)
+        .await
+        .expect("complete reclaimed a5");
+    let claimed_a6 = store
+        .claim_job("worker-c", 100, 1_311)
+        .await
+        .expect("claim a6")
+        .expect("a6");
+    assert_eq!(claimed_a6.job_id, a6.job_id);
+    store
+        .complete_job(&a6.job_id, 1, json!({"ok": "a6"}), 1_320)
+        .await
+        .expect("complete a6");
+}
+
+#[tokio::test]
+async fn memory_same_session_turns_are_single_flight_and_ordered() {
+    let store = Arc::new(MemoryServiceStore::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    session_write_scheduling_scenario(store, clock).await;
+}
+
+#[tokio::test]
+async fn postgres_same_session_turns_are_single_flight_and_ordered() {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+        return;
+    };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
+    let store = Arc::new(PostgresServiceStore::connect(&url).await.expect("postgres"));
+    let clock = Arc::new(ManualClock::new(1_000));
+    session_write_scheduling_scenario(store, clock).await;
+    drop_postgres_test_schema(&base_url, &schema).await;
+}
+
+fn concurrency_turn_sessions(
+    clock: Arc<ManualClock>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    seen_user_counts: Arc<std::sync::Mutex<Vec<usize>>>,
+) -> (SessionManager, Arc<MemoryExecutionStore>) {
+    let store = Arc::new(MemoryExecutionStore::new());
+    let model = FnModel::new(move |messages: &[Message]| {
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        max_active.fetch_max(current, Ordering::SeqCst);
+        let user_count = messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { .. }))
+            .count();
+        seen_user_counts
+            .lock()
+            .expect("seen users lock")
+            .push(user_count);
+        let last_user = messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User { content } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        active.fetch_sub(1, Ordering::SeqCst);
+        Ok(Message::assistant(format!("reply:{last_user}")))
+    });
+    let agent = create_deep_agent(Arc::new(model))
+        .atomic_backend(
+            Arc::clone(&store) as Arc<dyn ExecutionStore>,
+            store.checkpoint_reader(),
+        )
+        .clock(clock)
+        .compile()
+        .expect("compile");
+    (SessionManager::new(agent, None), store)
+}
+
+async fn drain_jobs_with_workers(
+    store: Arc<dyn ServiceStore>,
+    clock: Arc<dyn Clock>,
+    sessions: SessionManager,
+    worker_ids: &[&str],
+) -> Vec<Job> {
+    let mut handles = Vec::new();
+    for worker_id in worker_ids {
+        let worker = ServiceWorker::new(
+            (*worker_id).to_owned(),
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            sessions.clone(),
+        );
+        handles.push(tokio::spawn(async move {
+            let mut completed = Vec::new();
+            loop {
+                match worker.process_next_job().await {
+                    Ok(Some(job)) => completed.push(job),
+                    Ok(None) => break,
+                    Err(error) => panic!("worker failed: {error}"),
+                }
+            }
+            completed
+        }));
+    }
+    let mut completed = Vec::new();
+    for handle in handles {
+        completed.extend(handle.await.expect("worker join"));
+    }
+    completed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_session_turns_do_not_overlap_or_fork_checkpoint() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let seen_user_counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sessions, _) = concurrency_turn_sessions(
+        clock.clone(),
+        Arc::clone(&active),
+        Arc::clone(&max_active),
+        Arc::clone(&seen_user_counts),
+    );
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    api.assign_session_owner("ordered-session", alice())
+        .await
+        .expect("owner");
+
+    // Enqueue concurrently; all submissions must be accepted and uniquely
+    // queued, then executed one at a time in queue order.
+    let mut handles = Vec::new();
+    for index in 0..4 {
+        let api = api.clone();
+        handles.push(tokio::spawn(async move {
+            api.submit_turn(&alice(), "ordered-session", format!("message-{index}"))
+                .await
+                .expect("concurrent enqueue")
+        }));
+    }
+    let mut enqueued = Vec::new();
+    for handle in handles {
+        enqueued.push(handle.await.expect("enqueue join"));
+    }
+    let mut unique_ids: Vec<String> = enqueued.iter().map(|job| job.job_id.clone()).collect();
+    unique_ids.sort();
+    unique_ids.dedup();
+    assert_eq!(unique_ids.len(), 4);
+    let listed = api
+        .list_session_jobs(&alice(), "ordered-session")
+        .await
+        .expect("listed jobs");
+    let mut listed_ids: Vec<String> = listed.iter().map(|job| job.job_id.clone()).collect();
+    listed_ids.sort();
+    assert_eq!(listed_ids, unique_ids);
+    let expected_texts: Vec<String> = listed
+        .iter()
+        .map(|job| match &job.request {
+            JobRequest::Turn { text, .. } => text.clone(),
+            other => panic!("unexpected request: {other:?}"),
+        })
+        .collect();
+
+    let completed = drain_jobs_with_workers(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock,
+        sessions.clone(),
+        &["worker-a", "worker-b", "worker-c"],
+    )
+    .await;
+    assert_eq!(completed.len(), 4);
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "same-session write turns must never execute concurrently"
+    );
+    let counts = seen_user_counts.lock().expect("seen users lock").clone();
+    assert_eq!(
+        counts,
+        vec![1, 2, 3, 4],
+        "each turn must observe the previous committed checkpoint"
+    );
+    let state = sessions
+        .open("ordered-session")
+        .state()
+        .await
+        .expect("state");
+    let transcript: Vec<(bool, String)> = state
+        .messages
+        .iter()
+        .filter_map(|record| match &record.message {
+            Message::User { content } => Some((true, content.clone())),
+            Message::Assistant { content, .. } => Some((false, content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(transcript.len(), 8);
+    for (index, pair) in transcript.chunks(2).enumerate() {
+        assert_eq!(
+            pair.len(),
+            2,
+            "turn {index} must contain a user/assistant pair"
+        );
+        assert!(pair[0].0, "user message expected at turn {index}");
+        assert_eq!(pair[1].1, format!("reply:{}", pair[0].1));
+    }
+    let texts: Vec<String> = transcript
+        .iter()
+        .filter(|(is_user, _)| *is_user)
+        .map(|(_, content)| content.clone())
+        .collect();
+    assert_eq!(
+        texts, expected_texts,
+        "turns execute in durable enqueue order"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn different_sessions_execute_concurrently_without_global_lock() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let seen_user_counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sessions, _) = concurrency_turn_sessions(
+        clock.clone(),
+        Arc::clone(&active),
+        Arc::clone(&max_active),
+        Arc::clone(&seen_user_counts),
+    );
+    let service_store = Arc::new(MemoryServiceStore::new());
+    let api = ServiceApi::new(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock.clone(),
+    );
+    for session_id in ["cross-a", "cross-b"] {
+        api.assign_session_owner(session_id, alice())
+            .await
+            .expect("owner");
+        api.submit_turn(&alice(), session_id, format!("text-{session_id}"))
+            .await
+            .expect("submit");
+    }
+    let completed = drain_jobs_with_workers(
+        Arc::clone(&service_store) as Arc<dyn ServiceStore>,
+        clock,
+        sessions,
+        &["worker-a", "worker-b"],
+    )
+    .await;
+    assert_eq!(completed.len(), 2);
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "different sessions must be able to execute concurrently"
+    );
+}
+
+#[tokio::test]
+async fn postgres_service_store_upgrades_legacy_jobs_table_with_queue_order() {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+        return;
+    };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect schema");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .batch_execute(
+            "CREATE TABLE nano_agent_jobs (
+                job_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                lease_expires_at_ms BIGINT,
+                payload TEXT NOT NULL
+            )",
+        )
+        .await
+        .expect("legacy jobs table");
+    drop(client);
+    let store = Arc::new(PostgresServiceStore::connect(&url).await.expect("upgrade"));
+    let clock = Arc::new(ManualClock::new(1_000));
+    session_write_scheduling_scenario(store, clock).await;
+    drop_postgres_test_schema(&base_url, &schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_concurrent_claims_keep_same_session_single_flight() {
+    let Some(base_url) = std::env::var("NANO_AGENT_TEST_POSTGRES_URL").ok() else {
+        return;
+    };
+    let (schema, url) = create_postgres_test_schema(&base_url).await;
+    let store_a = Arc::new(PostgresServiceStore::connect(&url).await.expect("store a"));
+    let store_b = Arc::new(PostgresServiceStore::connect(&url).await.expect("store b"));
+    let clock = Arc::new(ManualClock::new(1_000));
+    let api = ServiceApi::new(Arc::clone(&store_a) as Arc<dyn ServiceStore>, clock.clone());
+    api.assign_session_owner("pg-serial-session", alice())
+        .await
+        .expect("owner");
+    let first = api
+        .submit_turn(&alice(), "pg-serial-session", "first")
+        .await
+        .expect("first");
+    let second = api
+        .submit_turn(&alice(), "pg-serial-session", "second")
+        .await
+        .expect("second");
+
+    let claim_a = tokio::spawn({
+        let store = Arc::clone(&store_a) as Arc<dyn ServiceStore>;
+        async move { store.claim_job("pg-worker-a", 100, 1_000).await }
+    });
+    let claim_b = tokio::spawn({
+        let store = Arc::clone(&store_b) as Arc<dyn ServiceStore>;
+        async move { store.claim_job("pg-worker-b", 100, 1_000).await }
+    });
+    let claimed_a = claim_a.await.expect("join a").expect("claim a");
+    let claimed_b = claim_b.await.expect("join b").expect("claim b");
+    let mut claimed_ids: Vec<String> = [claimed_a, claimed_b]
+        .into_iter()
+        .flatten()
+        .map(|job| job.job_id)
+        .collect();
+    assert_eq!(
+        claimed_ids,
+        vec![first.job_id.clone()],
+        "only one same-session write turn may be leased"
+    );
+    claimed_ids.clear();
+
+    let head = store_a
+        .get_job(&first.job_id)
+        .await
+        .expect("get first")
+        .expect("job");
+    store_b
+        .complete_job(
+            &first.job_id,
+            head.fencing_token,
+            json!({"ok": true}),
+            1_010,
+        )
+        .await
+        .expect("complete first");
+    let next = store_b
+        .claim_job("pg-worker-b", 100, 1_010)
+        .await
+        .expect("claim second")
+        .expect("second available");
+    assert_eq!(next.job_id, second.job_id);
+    store_a
+        .complete_job(
+            &second.job_id,
+            next.fencing_token,
+            json!({"ok": true}),
+            1_020,
+        )
+        .await
+        .expect("complete second");
+    drop_postgres_test_schema(&base_url, &schema).await;
+}

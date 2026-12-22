@@ -334,7 +334,7 @@ let middleware = SkillsMiddleware::governed(backend, vec!["skills".into()], regi
 ### 8.1 嵌入或 API/worker 分离
 
 - 单进程嵌入：`SessionManager::new(agent, None)` + `Session::{send, stream, send_with_identity, stream_with_identity, pending_interactions, respond, ...}`。调用方需要幂等重试或稳定 run 名称时使用 `TurnIdentity::new().with_idempotency_key("key")`（或 `.with_run_id("run-...")`）；同 key 同输入重试返回已提交状态，不重跑模型/工具。
-- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
+- API/worker 分离：`nano_agent::service::{ServiceApi, ServiceWorker, ServiceStore}`。`ServiceApi` 校验应用传入的已验证 `Principal` 与 session/environment ownership 后写入 durable job；`ServiceWorker` 通过 lease + fencing token claim job（memory 或 Postgres `nano_agent_jobs`），旧 worker 的 complete/fail/renew 被 `StaleLease` 拒绝。同一 session 的写 turn（`Turn`/`ApprovalResponse`）按持久化入队顺序单飞，同一 session 的后续 turn 保持 queued 直到前一个完成/失败释放或过期重领；不同 session 可由多个 worker 并发执行，`Cancel`/`Reconcile` 不被活动写 turn 阻塞。`EnvironmentManager` 管理 `RuntimeProfile -> Environment` 生命周期、profile hash、owner/lease 与 sandbox readiness。
 - 本仓库不负责终端用户认证与 ownership 分配；应用必须在调用 service 前完成认证并传入 verified `Principal`。
 
 ### 8.2 HTTP/SSE
@@ -375,7 +375,7 @@ for await (const envelope of client.streamMessage("session-1", "stream me")) {
 ### 8.3 存储与隔离边界
 
 - `RuntimeProfile` 只是声明，不是执行环境；只有 `EnvironmentManager` provision 成功且 `isolation: "sandbox"` 的环境才能作为 sandbox。memory provisioner 即使 ready 也标记 `isolation: "none"`，不能冒充隔离。
-- Postgres execution store 与 checkpoint 可在同库，service 表为 `nano_agent_jobs` / `nano_agent_session_owners` / `nano_agent_environments`；`NANO_AGENT_TEST_POSTGRES_URL` 设置时 CI 会运行 Postgres 用例。
+- Postgres execution store 与 checkpoint 可在同库，service 表为 `nano_agent_jobs` / `nano_agent_session_owners` / `nano_agent_environments` / `nano_agent_idempotency`；R02 会在连接时自动为旧 `nano_agent_jobs` 补齐内部 `enqueue_seq` 顺序列。`NANO_AGENT_TEST_POSTGRES_URL` 设置时 CI 会运行 Postgres 用例。
 - Postgres execution store 连接时会事务化运行 schema migration（`nano_agent_execution_migrations` + advisory lock）；旧的无版本 `nano_agent_*` 库会补齐缺失表并保留数据，0.1.x `nano_harness_*` 表在无同名新表时自动重命名升级。与 execution store 配对的 `PostgresSaver` 必须连接同一数据库/schema；升级 0.1.x 旧库时先连接 `PostgresExecutionStore` 再连接 `PostgresSaver`，发现新旧表并存会 fail-closed 并要求人工处理。
 - `compile()` 会校验 atomic backend 配对：execution store 与 checkpoint reader 必须报告相同身份（内存 store 共享同一实例；SQLite 为规范化文件路径；Postgres 为 user/host/port/dbname/options，包含 schema `search_path`），且 checkpointer 必须通过该 execution store 提交。身份未知、plain saver 或身份不一致都返回稳定的 `ATOMIC_BACKEND_PAIRING` 错误，且不会执行模型或工具。
 - Docker/Podman 隔离在独立 crate `nano-sandbox-docker`，默认无 secret、网络 none/allowlist；不要把它和 HostExec 混写。
