@@ -115,7 +115,38 @@ const I = {
   wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
   terminal: "M4 17l6-6-6-6 M12 19h8",
   spark: "M12 3v18 M3 12h18 M5.64 5.64l12.72 12.72 M18.36 5.64L5.64 18.36",
+  paperclip: "m21.44 11.05-9.19 9.19a6 6 0 1 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 1 1-2.83-2.83l8.49-8.48",
+  folder: "M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2z",
+  pen: "M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z",
+  info: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01",
 };
+
+const SUGGESTIONS = [
+  {
+    icon: I.folder,
+    title: "列目录看看",
+    desc: "查看当前工作区里有哪些文件",
+    prompt: "请列出当前目录下的文件。",
+  },
+  {
+    icon: I.pen,
+    title: "帮我写文件",
+    desc: "创建或修改文件（会先走审批）",
+    prompt: "请帮我写一个文件，先告诉我你打算怎么做。",
+  },
+  {
+    icon: I.terminal,
+    title: "执行命令",
+    desc: "运行一条本地命令并查看结果",
+    prompt: "请执行命令 `pwd`，并告诉我结果。",
+  },
+  {
+    icon: I.info,
+    title: "介绍一下你自己",
+    desc: "了解这个前端和运行时的能力边界",
+    prompt: "介绍一下你自己，以及你现在能做什么。",
+  },
+] as const;
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionItem[]>(() => loadSessions());
@@ -137,6 +168,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
@@ -162,6 +194,14 @@ export default function App() {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages.length, pending.length, running]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    const next = Math.min(el.scrollHeight, 180);
+    el.style.height = `${Math.max(24, next)}px`;
+  }, [input]);
 
   const refresh = useCallback(async (id: string) => {
     const [s, p] = await Promise.all([client.getSession(id), client.pending(id)]);
@@ -291,6 +331,17 @@ export default function App() {
     }
   };
 
+  const onComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void send();
+    }
+  };
+
+  const showUnavailable = (label: string) => {
+    setNotice(`${label} 当前没有后端功能接入，仅保留入口。`);
+  };
+
   const filteredSessions = sessions.filter((s) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
@@ -309,6 +360,7 @@ export default function App() {
     { key: "files", icon: I.file, label: "文件" },
     { key: "settings", icon: I.settings, label: "设置" },
   ] as const;
+  const showEmpty = !activeId && messages.length === 0;
 
   return (
     <div className="app">
@@ -324,7 +376,7 @@ export default function App() {
               className={`rail-btn ${item.key === "chat" ? "active" : ""}`}
               title={item.key === "chat" ? item.label : `${item.label}（暂无后端功能）`}
               onClick={() => {
-                if (item.key !== "chat") setNotice(`${item.label} 暂无后端功能，本模块仅保留入口样式。`);
+                if (item.key !== "chat") showUnavailable(item.label);
               }}
             >
               <Icon d={item.icon} size={20} />
@@ -437,15 +489,33 @@ export default function App() {
               <div className="error-banner">后端未连接（/api）。请先启动 nano-agent server，再刷新。</div>
             )}
 
-            {!activeId && messages.length === 0 ? (
+            {showEmpty ? (
               <div className="empty-state">
                 <div className="empty-icon">
                   <Icon d={I.logo} size={28} />
                 </div>
-                <h2 className="empty-title">开始一个新会话</h2>
+                <h2 className="empty-title">有什么可以帮你？</h2>
                 <p className="empty-desc">
-                  这是 nano-agent 的本地前端。消息会通过 /api 发送到受治理的运行时；工具执行与审批以服务端真实状态为准。
+                  我是 nano-agent 本地助手。消息会发送到本地运行时，写操作会进入审批，执行结果以服务端状态为准。
                 </p>
+                <div className="suggestions" aria-label="建议操作">
+                  {SUGGESTIONS.map((s) => (
+                    <button
+                      key={s.title}
+                      type="button"
+                      className="suggestion-card"
+                      onClick={() => void send(s.prompt)}
+                    >
+                      <div className="suggestion-icon">
+                        <Icon d={s.icon} size={18} />
+                      </div>
+                      <div className="suggestion-text">
+                        <div className="suggestion-title">{s.title}</div>
+                        <div className="suggestion-desc">{s.desc}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               <div className="message-list">
@@ -674,42 +744,57 @@ export default function App() {
           <div className="composer-wrap">
             <div className="composer">
               <textarea
+                ref={textareaRef}
                 className="composer-input"
                 rows={1}
-                placeholder={activeId ? "输入消息，Enter 发送…" : "输入消息开始新会话，Enter 发送…"}
+                placeholder={activeId ? "输入消息，Enter 发送，Shift+Enter 换行…" : "输入消息开始新会话，Enter 发送…"}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
+                onKeyDown={onComposerKeyDown}
               />
               <div className="composer-bar">
-                <div className="composer-hint mono">
-                  {activeId ? `session: ${activeId}` : "no session"}
-                </div>
-                {running ? (
-                  <button type="button" className="send-btn stop" onClick={stopRun} title="停止生成">
-                    <Icon d={I.stop} size={14} />
-                  </button>
-                ) : (
+                <div className="composer-tools">
                   <button
                     type="button"
-                    className="send-btn"
-                    onClick={() => void send()}
-                    disabled={!input.trim()}
-                    title="发送"
+                    className="composer-icon-btn"
+                    title="添加附件（暂无后端功能）"
+                    aria-label="添加附件"
+                    onClick={() => showUnavailable("附件")}
                   >
-                    <Icon d={I.send} size={16} />
+                    <Icon d={I.paperclip} size={18} />
                   </button>
-                )}
+                  <button
+                    type="button"
+                    className="composer-icon-btn"
+                    title="工具（暂无后端功能）"
+                    aria-label="工具"
+                    onClick={() => showUnavailable("工具")}
+                  >
+                    <Icon d={I.wrench} size={18} />
+                  </button>
+                </div>
+                <div className="composer-bar-right">
+                  {activeId && <span className="composer-session mono">session: {activeId}</span>}
+                  {running ? (
+                    <button type="button" className="send-btn stop" onClick={stopRun} title="停止生成" aria-label="停止生成">
+                      <Icon d={I.stop} size={14} />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="send-btn"
+                      onClick={() => void send()}
+                      disabled={!input.trim()}
+                      title="发送"
+                      aria-label="发送"
+                    >
+                      <Icon d={I.send} size={16} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
-            <div className="composer-note">
-              nano-agent 可能会出错。写操作会进入审批，所有执行以服务端审计为准。
-            </div>
+            <div className="composer-note">本地运行时 · 写操作需审批，执行结果以服务端审计为准</div>
           </div>
         </div>
       </main>
