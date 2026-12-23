@@ -112,6 +112,9 @@ const I = {
   check: "M20 6 9 17l-5-5",
   x: "M18 6 6 18M6 6l12 12",
   chevron: "m9 6 6 6-6 6",
+  wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+  terminal: "M4 17l6-6-6-6 M12 19h8",
+  spark: "M12 3v18 M3 12h18 M5.64 5.64l12.72 12.72 M18.36 5.64L5.64 18.36",
 };
 
 export default function App() {
@@ -129,6 +132,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
+  const [deciding, setDeciding] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -258,6 +262,7 @@ export default function App() {
   const decide = async (p: PendingInteraction, action: "approve" | "reject" | "allow_session") => {
     if (!activeId || p.kind !== "tool_approval") return;
     setError(null);
+    setDeciding(p.interaction_id);
     try {
       await client.respond(activeId, {
         interaction_id: p.interaction_id,
@@ -269,6 +274,8 @@ export default function App() {
       if (auditOpen) setAudit(await client.audit(activeId));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeciding(null);
     }
   };
 
@@ -290,6 +297,10 @@ export default function App() {
     return s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
   });
 
+  const toolResults = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role === "tool" && m.toolCallId) toolResults.set(m.toolCallId, m.content);
+  }
   const activeTitle = sessions.find((s) => s.id === activeId)?.title ?? "nano-agent";
   const railItems = [
     { key: "chat", icon: I.chat, label: "聊天" },
@@ -439,41 +450,88 @@ export default function App() {
             ) : (
               <div className="message-list">
                 {messages.map((m, idx) => {
-                  if (m.role === "user") {
+                  if (m.role === "tool") {
+                    const matched = messages.some(
+                      (x) => x.role !== "tool" && x.toolCalls.some((tc) => tc.id && tc.id === m.toolCallId),
+                    );
+                    if (matched) return null;
                     return (
-                      <div key={`${idx}-u`} className="msg msg-user">
-                        <div className="msg-bubble user-bubble">{m.content}</div>
+                      <div key={`${idx}-t`} className="msg msg-assistant">
+                        <div className="assistant-avatar-col">
+                          <div className="assistant-avatar">
+                            <Icon d={I.spark} size={18} />
+                          </div>
+                          <div className="assistant-name">nano-agent</div>
+                        </div>
+                        <div className="assistant-body">
+                          <details className="tool-row">
+                            <summary>
+                              <span className="tool-row-icon">
+                                <Icon d={I.terminal} size={14} />
+                              </span>
+                              <span className="tool-row-name mono">tool</span>
+                              <span className="tool-row-args mono">{m.toolCallId ?? ""}</span>
+                              <span className="tool-row-status done">
+                                <span className="tool-status-dot" />
+                                已执行
+                              </span>
+                            </summary>
+                            <div className="tool-row-body">
+                              <pre className="tool-code-block mono">{m.content || "(empty)"}</pre>
+                            </div>
+                          </details>
+                        </div>
                       </div>
                     );
                   }
-                  if (m.role === "tool") {
+                  if (m.role === "user") {
                     return (
-                      <div key={`${idx}-t`} className="msg msg-tool">
-                        <div className="tool-card">
-                          <div className="tool-card-head">
-                            <Icon d={I.settings} size={14} />
-                            <span className="mono">tool</span>
-                            {m.toolCallId && <span className="mono tool-id">{m.toolCallId}</span>}
-                          </div>
-                          <pre className="tool-output mono">{m.content || "(empty)"}</pre>
-                        </div>
+                      <div key={`${idx}-u`} className="msg msg-user">
+                        <div className="user-bubble">{m.content}</div>
                       </div>
                     );
                   }
                   return (
                     <div key={`${idx}-a`} className="msg msg-assistant">
-                      <div className="assistant-avatar">N</div>
+                      <div className="assistant-avatar-col">
+                        <div className="assistant-avatar">
+                          <Icon d={I.spark} size={18} />
+                        </div>
+                        <div className="assistant-name">nano-agent</div>
+                      </div>
                       <div className="assistant-body">
-                        {m.content && <div className="msg-bubble assistant-bubble">{m.content}</div>}
+                        {m.content && <div className="assistant-content">{m.content}</div>}
                         {m.toolCalls.length > 0 && (
                           <div className="tool-calls">
-                            {m.toolCalls.map((tc) => (
-                              <div key={tc.id || tc.name} className="tool-call-chip">
-                                <Icon d={I.chevron} size={13} />
-                                <span className="mono">{tc.name}</span>
-                                <span className="tool-call-args mono">{tc.args}</span>
-                              </div>
-                            ))}
+                            {m.toolCalls.map((tc) => {
+                              const result = tc.id ? toolResults.get(tc.id) : undefined;
+                              const executed = result !== undefined;
+                              return (
+                                <details key={tc.id || tc.name} className="tool-row">
+                                  <summary>
+                                    <span className="tool-row-icon">
+                                      <Icon d={I.wrench} size={14} />
+                                    </span>
+                                    <span className="tool-row-name mono">{tc.name}</span>
+                                    <span className="tool-row-args mono">{tc.args}</span>
+                                    <span className={`tool-row-status ${executed ? "done" : ""}`}>
+                                      <span className="tool-status-dot" />
+                                      {executed ? "已执行" : "运行中"}
+                                    </span>
+                                  </summary>
+                                  <div className="tool-row-body">
+                                    <div className="tool-code-label">参数</div>
+                                    <pre className="tool-code-block mono">{tc.args}</pre>
+                                    {executed && (
+                                      <>
+                                        <div className="tool-code-label">结果</div>
+                                        <pre className="tool-code-block mono">{result || "(empty)"}</pre>
+                                      </>
+                                    )}
+                                  </div>
+                                </details>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -482,9 +540,21 @@ export default function App() {
                 })}
                 {running && (
                   <div className="msg msg-assistant">
-                    <div className="assistant-avatar">N</div>
+                    <div className="assistant-avatar-col">
+                      <div className="assistant-avatar">
+                        <Icon d={I.spark} size={18} />
+                      </div>
+                      <div className="assistant-name">nano-agent</div>
+                    </div>
                     <div className="assistant-body">
-                      <div className="msg-bubble assistant-bubble muted">正在生成…</div>
+                      <div className="thinking">
+                        <span className="thinking-dots">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        <span>正在思考…</span>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -509,22 +579,61 @@ export default function App() {
                   const toolName = String(payload.tool_name ?? "tool");
                   const reason = String(payload.reason ?? "");
                   const argsPreview = payload.arguments_preview ?? payload.arguments ?? {};
+                  const risk = payload.risk;
+                  const effects = payload.effects;
+                  const processing = deciding === p.interaction_id;
                   return (
                     <div key={p.interaction_id} className="pending-card">
-                      <div className="pending-top">
-                        <span className="pending-kind approval">工具审批</span>
-                        <span className="mono pending-tool">{toolName}</span>
+                      <div className="pending-head">
+                        <div className="pending-title">
+                          <Icon d={I.shield} size={16} />
+                          <span>需要你的批准</span>
+                        </div>
+                        {risk !== undefined && risk !== null && (
+                          <span className="pending-risk">{String(risk)}</span>
+                        )}
                       </div>
+                      <div className="pending-tool mono">{toolName}</div>
                       {reason && <div className="pending-reason">{reason}</div>}
                       <pre className="pending-args mono">{JSON.stringify(argsPreview, null, 2)}</pre>
+                      <div className="pending-meta">
+                        {effects !== undefined && effects !== null && (
+                          <span>
+                            effects:{" "}
+                            <span className="mono">
+                              {Array.isArray(effects) ? effects.join(", ") : String(effects)}
+                            </span>
+                          </span>
+                        )}
+                        {p.args_hash && (
+                          <span>
+                            args_hash: <span className="mono">{p.args_hash}</span>
+                          </span>
+                        )}
+                      </div>
                       <div className="pending-actions">
-                        <button type="button" className="btn primary" onClick={() => void decide(p, "approve")}>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={processing}
+                          onClick={() => void decide(p, "approve")}
+                        >
                           <Icon d={I.check} size={14} /> 批准
                         </button>
-                        <button type="button" className="btn" onClick={() => void decide(p, "allow_session")}>
-                          本会话允许
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={processing}
+                          onClick={() => void decide(p, "allow_session")}
+                        >
+                          本会话免审
                         </button>
-                        <button type="button" className="btn danger" onClick={() => void decide(p, "reject")}>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          disabled={processing}
+                          onClick={() => void decide(p, "reject")}
+                        >
                           <Icon d={I.x} size={14} /> 拒绝
                         </button>
                       </div>
