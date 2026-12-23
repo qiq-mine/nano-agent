@@ -1,17 +1,609 @@
-/**
- * 前端骨架：仅保留构建与挂载入口。
- *
- * nano-agent 的产品面是 governed runtime 与稳定的 HTTP/SSE 接口
- * （见 docs/服务HTTP接口.md 与 sdk/typescript）。前端形态由使用方
- * 自行实现；本目录只提供最小可运行骨架，不含任何业务实现与风格设计。
- */
-export function App() {
-  return (
-    <main>
-      <h1>nano-agent</h1>
-      <p>前端骨架。运行时接入入口：nano_agent::service::http 与 sdk/typescript。</p>
-    </main>
-  );
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  NanoAgentClient,
+  type AuditEvent,
+  type PendingInteraction,
+  type SessionSummary,
+} from "./sdk";
+
+const client = new NanoAgentClient({
+  baseUrl: "/api",
+  principal: { id: "operator", kind: "user", display_name: "Operator" },
+});
+
+interface SessionItem {
+  id: string;
+  title: string;
+  createdAt: number;
 }
 
-export default App;
+interface ToolCall {
+  id: string;
+  name: string;
+  args: string;
+}
+
+interface Msg {
+  role: string;
+  content: string;
+  toolCalls: ToolCall[];
+  toolCallId?: string;
+}
+
+const SESSIONS_KEY = "nano-sessions";
+const THEME_KEY = "nano-theme";
+
+function loadSessions(): SessionItem[] {
+  try {
+    const raw = localStorage.getItem(SESSIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is SessionItem => !!x && typeof x === "object" && typeof (x as SessionItem).id === "string")
+      .map((x) => ({ id: x.id, title: String(x.title ?? "新会话"), createdAt: Number(x.createdAt ?? Date.now()) }));
+  } catch {
+    return [];
+  }
+}
+
+function parseMessages(summary: SessionSummary | null): Msg[] {
+  if (!summary) return [];
+  return (summary.state.messages ?? []).flatMap((rec) => {
+    const m = rec.message as Record<string, unknown> | null;
+    if (!m || typeof m !== "object") return [];
+    const role = String(m.role ?? "");
+    if (role === "system") return [];
+    const content = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+    const rawCalls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+    const toolCalls = rawCalls.map((c) => {
+      const call = c as Record<string, unknown>;
+      return {
+        id: String(call.id ?? ""),
+        name: String(call.name ?? "tool"),
+        args: JSON.stringify(call.arguments ?? {}),
+      };
+    });
+    return [{ role, content, toolCalls, toolCallId: m.tool_call_id ? String(m.tool_call_id) : undefined }];
+  });
+}
+
+function formatTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  }
+  return d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
+
+const Icon = ({ d, size = 18 }: { d: string; size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden
+  >
+    <path d={d} />
+  </svg>
+);
+
+const I = {
+  logo: "M12 2 3 7l9 5 9-5-9-5z M3 17l9 5 9-5 M3 12l9 5 9-5",
+  chat: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
+  assistant: "M12 8V4H8 M4 12h1 M19 12h1 M5 20h14a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z M9 14h.01 M15 14h.01",
+  discover: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z M15.5 8.5l-2 5-5 2 2-5 5-2z",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M16 13H8 M16 17H8 M10 9H8",
+  settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+  search: "M21 21l-4.35-4.35M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z",
+  plus: "M12 5v14M5 12h14",
+  menu: "M4 6h16M4 12h16M4 18h16",
+  list: "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01",
+  sun: "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42",
+  moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+  send: "M12 19V5M5 12l7-7 7 7",
+  stop: "M6 6h12v12H6z",
+  shield: "M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z",
+  check: "M20 6 9 17l-5-5",
+  x: "M18 6 6 18M6 6l12 12",
+  chevron: "m9 6 6 6-6 6",
+};
+
+export default function App() {
+  const [sessions, setSessions] = useState<SessionItem[]>(() => loadSessions());
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Msg[]>([]);
+  const [pending, setPending] = useState<PendingInteraction[]>([]);
+  const [audit, setAudit] = useState<AuditEvent[]>([]);
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [health, setHealth] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">(() =>
+    localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light",
+  );
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [input, setInput] = useState("");
+  const [running, setRunning] = useState(false);
+  const [search, setSearch] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+  }, [sessions]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const check = () => {
+      void client
+        .health()
+        .then(() => setHealth(true))
+        .catch(() => setHealth(false));
+    };
+    check();
+    const t = window.setInterval(check, 8000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages.length, pending.length, running]);
+
+  const refresh = useCallback(async (id: string) => {
+    const [s, p] = await Promise.all([client.getSession(id), client.pending(id)]);
+    setMessages(parseMessages(s));
+    setPending(p.filter((x) => x.status === "pending"));
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) return;
+    void refresh(activeId).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    const t = window.setInterval(() => {
+      void client
+        .pending(activeId)
+        .then((p) => setPending(p.filter((x) => x.status === "pending")))
+        .catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(t);
+  }, [activeId, refresh]);
+
+  const openSession = async (id: string) => {
+    setActiveId(id);
+    setSidebarOpen(false);
+    setError(null);
+    setNotice(null);
+    setAuditOpen(false);
+    try {
+      await refresh(id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const newSession = async (firstText?: string) => {
+    const id = `s-${Date.now().toString(36)}`;
+    try {
+      await client.createSession(id);
+      const item: SessionItem = {
+        id,
+        title: firstText ? firstText.slice(0, 28) : "新会话",
+        createdAt: Date.now(),
+      };
+      setSessions((prev) => [item, ...prev.filter((s) => s.id !== id)]);
+      setActiveId(id);
+      setMessages([]);
+      setPending([]);
+      setAudit([]);
+      setAuditOpen(false);
+      setError(null);
+      setNotice(null);
+      setSidebarOpen(false);
+      return id;
+    } catch (e) {
+      setError(`创建会话失败：${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  };
+
+  const send = async (raw?: string) => {
+    const text = (raw ?? input).trim();
+    if (!text || running) return;
+    setInput("");
+    setError(null);
+    setNotice(null);
+    let id = activeId;
+    if (!id) id = await newSession(text);
+    if (!id) return;
+    if (!activeId) setActiveId(id);
+    setSessions((prev) =>
+      prev.map((s) => (s.id === id && s.title === "新会话" ? { ...s, title: text.slice(0, 28) } : s)),
+    );
+    setRunning(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      for await (const _env of client.streamMessage(id, text, { signal: controller.signal })) {
+        // 流式事件到达时刷新会话快照，保证消息与审批状态及时可见。
+        void refresh(id).catch(() => undefined);
+      }
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === "AbortError")) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setRunning(false);
+      abortRef.current = null;
+      try {
+        await refresh(id);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  };
+
+  const stopRun = () => {
+    abortRef.current?.abort();
+  };
+
+  const decide = async (p: PendingInteraction, action: "approve" | "reject" | "allow_session") => {
+    if (!activeId || p.kind !== "tool_approval") return;
+    setError(null);
+    try {
+      await client.respond(activeId, {
+        interaction_id: p.interaction_id,
+        nonce: p.nonce,
+        args_hash: p.args_hash,
+        action,
+      });
+      await refresh(activeId);
+      if (auditOpen) setAudit(await client.audit(activeId));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toggleAudit = async () => {
+    const next = !auditOpen;
+    setAuditOpen(next);
+    if (next && activeId) {
+      try {
+        setAudit(await client.audit(activeId));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  };
+
+  const filteredSessions = sessions.filter((s) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
+  });
+
+  const activeTitle = sessions.find((s) => s.id === activeId)?.title ?? "nano-agent";
+  const railItems = [
+    { key: "chat", icon: I.chat, label: "聊天" },
+    { key: "assistant", icon: I.assistant, label: "助手" },
+    { key: "discover", icon: I.discover, label: "发现" },
+    { key: "files", icon: I.file, label: "文件" },
+    { key: "settings", icon: I.settings, label: "设置" },
+  ] as const;
+
+  return (
+    <div className="app">
+      <aside className="rail" aria-label="主导航">
+        <div className="rail-logo" title="nano-agent">
+          <Icon d={I.logo} size={20} />
+        </div>
+        <nav className="rail-nav">
+          {railItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`rail-btn ${item.key === "chat" ? "active" : ""}`}
+              title={item.key === "chat" ? item.label : `${item.label}（暂无后端功能）`}
+              onClick={() => {
+                if (item.key !== "chat") setNotice(`${item.label} 暂无后端功能，本模块仅保留入口样式。`);
+              }}
+            >
+              <Icon d={item.icon} size={20} />
+            </button>
+          ))}
+        </nav>
+        <div className="rail-bottom">
+          <button
+            type="button"
+            className="rail-btn"
+            title={theme === "light" ? "切换到深色" : "切换到浅色"}
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+          >
+            <Icon d={theme === "light" ? I.moon : I.sun} size={18} />
+          </button>
+          <div className="rail-avatar" title="Operator">
+            O
+          </div>
+        </div>
+      </aside>
+
+      <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
+        <div className="sidebar-head">
+          <div className="search-box">
+            <span className="search-icon">
+              <Icon d={I.search} size={15} />
+            </span>
+            <input
+              className="search-input"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索会话"
+              aria-label="搜索会话"
+            />
+          </div>
+          <button type="button" className="new-chat-btn" onClick={() => void newSession()}>
+            <Icon d={I.plus} size={14} /> 新建会话
+          </button>
+        </div>
+
+        <div className="sidebar-section-label">最近会话</div>
+        <div className="session-list">
+          {filteredSessions.length === 0 ? (
+            <div className="session-empty">
+              {sessions.length === 0 ? "还没有会话。点击上方“新建会话”开始。" : "没有匹配的会话。"}
+            </div>
+          ) : (
+            filteredSessions.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`session-item ${s.id === activeId ? "active" : ""}`}
+                onClick={() => void openSession(s.id)}
+              >
+                <div className="session-title">{s.title}</div>
+                <div className="session-meta">
+                  <span className="mono session-id">{s.id}</span>
+                  <span>{formatTime(s.createdAt)}</span>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+
+        <div className="sidebar-foot">
+          <span className={`status-dot ${health === null ? "checking" : health ? "ok" : "bad"}`} />
+          <span className="status-text">
+            {health === null ? "检查后端连接中" : health ? "后端已连接" : "后端离线"}
+          </span>
+          <span className="mono status-addr">/api</span>
+        </div>
+      </aside>
+      {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
+
+      <main className="main">
+        <header className="topbar">
+          <button
+            type="button"
+            className="icon-btn mobile-menu"
+            aria-label="打开会话列表"
+            onClick={() => setSidebarOpen(true)}
+          >
+            <Icon d={I.menu} size={18} />
+          </button>
+          <div className="topbar-title-wrap">
+            <div className="topbar-title">{activeTitle}</div>
+            <div className="model-pill" title="当前运行时模型">
+              <span className="model-dot" />
+              nano-agent
+            </div>
+          </div>
+          <div className="topbar-spacer" />
+          {pending.length > 0 && <div className="pending-badge">待审批 {pending.length}</div>}
+          <button
+            type="button"
+            className={`icon-btn ${auditOpen ? "active" : ""}`}
+            title="审计记录"
+            onClick={() => void toggleAudit()}
+            disabled={!activeId}
+          >
+            <Icon d={I.list} size={18} />
+          </button>
+        </header>
+
+        <div className="content">
+          <div className="messages" ref={scrollRef}>
+            {notice && <div className="notice">{notice}</div>}
+            {error && <div className="error-banner">{error}</div>}
+            {health === false && (
+              <div className="error-banner">后端未连接（/api）。请先启动 nano-agent server，再刷新。</div>
+            )}
+
+            {!activeId && messages.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-icon">
+                  <Icon d={I.logo} size={28} />
+                </div>
+                <h2 className="empty-title">开始一个新会话</h2>
+                <p className="empty-desc">
+                  这是 nano-agent 的本地前端。消息会通过 /api 发送到受治理的运行时；工具执行与审批以服务端真实状态为准。
+                </p>
+              </div>
+            ) : (
+              <div className="message-list">
+                {messages.map((m, idx) => {
+                  if (m.role === "user") {
+                    return (
+                      <div key={`${idx}-u`} className="msg msg-user">
+                        <div className="msg-bubble user-bubble">{m.content}</div>
+                      </div>
+                    );
+                  }
+                  if (m.role === "tool") {
+                    return (
+                      <div key={`${idx}-t`} className="msg msg-tool">
+                        <div className="tool-card">
+                          <div className="tool-card-head">
+                            <Icon d={I.settings} size={14} />
+                            <span className="mono">tool</span>
+                            {m.toolCallId && <span className="mono tool-id">{m.toolCallId}</span>}
+                          </div>
+                          <pre className="tool-output mono">{m.content || "(empty)"}</pre>
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={`${idx}-a`} className="msg msg-assistant">
+                      <div className="assistant-avatar">N</div>
+                      <div className="assistant-body">
+                        {m.content && <div className="msg-bubble assistant-bubble">{m.content}</div>}
+                        {m.toolCalls.length > 0 && (
+                          <div className="tool-calls">
+                            {m.toolCalls.map((tc) => (
+                              <div key={tc.id || tc.name} className="tool-call-chip">
+                                <Icon d={I.chevron} size={13} />
+                                <span className="mono">{tc.name}</span>
+                                <span className="tool-call-args mono">{tc.args}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {running && (
+                  <div className="msg msg-assistant">
+                    <div className="assistant-avatar">N</div>
+                    <div className="assistant-body">
+                      <div className="msg-bubble assistant-bubble muted">正在生成…</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {pending.length > 0 && (
+              <div className="pending-panel">
+                <div className="panel-title">
+                  <Icon d={I.shield} size={15} /> 待处理审批
+                </div>
+                {pending.map((p) => {
+                  if (p.kind !== "tool_approval") {
+                    return (
+                      <div key={p.interaction_id} className="pending-card">
+                        <div className="pending-kind">问题</div>
+                        <div className="pending-question">{p.question}</div>
+                      </div>
+                    );
+                  }
+                  const payload = p.payload as Record<string, unknown>;
+                  const toolName = String(payload.tool_name ?? "tool");
+                  const reason = String(payload.reason ?? "");
+                  const argsPreview = payload.arguments_preview ?? payload.arguments ?? {};
+                  return (
+                    <div key={p.interaction_id} className="pending-card">
+                      <div className="pending-top">
+                        <span className="pending-kind approval">工具审批</span>
+                        <span className="mono pending-tool">{toolName}</span>
+                      </div>
+                      {reason && <div className="pending-reason">{reason}</div>}
+                      <pre className="pending-args mono">{JSON.stringify(argsPreview, null, 2)}</pre>
+                      <div className="pending-actions">
+                        <button type="button" className="btn primary" onClick={() => void decide(p, "approve")}>
+                          <Icon d={I.check} size={14} /> 批准
+                        </button>
+                        <button type="button" className="btn" onClick={() => void decide(p, "allow_session")}>
+                          本会话允许
+                        </button>
+                        <button type="button" className="btn danger" onClick={() => void decide(p, "reject")}>
+                          <Icon d={I.x} size={14} /> 拒绝
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {auditOpen && (
+              <div className="audit-panel">
+                <div className="panel-title">
+                  <Icon d={I.list} size={15} /> 审计记录
+                </div>
+                {audit.length === 0 ? (
+                  <div className="audit-empty">暂无审计事件。</div>
+                ) : (
+                  <div className="audit-list">
+                    {audit.map((evt) => (
+                      <div key={evt.event_id} className="audit-item">
+                        <div className="audit-main">
+                          <span className="mono audit-kind">{evt.kind}</span>
+                          {evt.tool_name && <span className="mono audit-tool">{evt.tool_name}</span>}
+                          {evt.decision && <span className={`audit-decision ${evt.decision}`}>{evt.decision}</span>}
+                        </div>
+                        <div className="audit-meta mono">
+                          <span>{new Date(evt.ts_ms).toLocaleString("zh-CN")}</span>
+                          {evt.args_hash && <span>hash:{evt.args_hash.slice(0, 10)}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="composer-wrap">
+            <div className="composer">
+              <textarea
+                className="composer-input"
+                rows={1}
+                placeholder={activeId ? "输入消息，Enter 发送…" : "输入消息开始新会话，Enter 发送…"}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              <div className="composer-bar">
+                <div className="composer-hint mono">
+                  {activeId ? `session: ${activeId}` : "no session"}
+                </div>
+                {running ? (
+                  <button type="button" className="send-btn stop" onClick={stopRun} title="停止生成">
+                    <Icon d={I.stop} size={14} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="send-btn"
+                    onClick={() => void send()}
+                    disabled={!input.trim()}
+                    title="发送"
+                  >
+                    <Icon d={I.send} size={16} />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="composer-note">
+              nano-agent 可能会出错。写操作会进入审批，所有执行以服务端审计为准。
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
