@@ -1,9 +1,0 @@
-/* 最小骨架样式：仅页面级重置，无设计令牌与品牌风格。 */
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-}
