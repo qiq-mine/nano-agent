@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   NanoAgentClient,
   type AuditEvent,
@@ -570,7 +572,22 @@ export default function App() {
                         <div className="assistant-name">nano-agent</div>
                       </div>
                       <div className="assistant-body">
-                        {m.content && <div className="assistant-content">{m.content}</div>}
+                        {m.content && (
+                          <div className="assistant-content markdown-body">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm]}
+                              components={{
+                                a: ({ href, children }) => (
+                                  <a href={href} target="_blank" rel="noreferrer noopener">
+                                    {children}
+                                  </a>
+                                ),
+                              }}
+                            >
+                              {m.content}
+                            </ReactMarkdown>
+                          </div>
+                        )}
                         {m.toolCalls.length > 0 && (
                           <div className="tool-calls">
                             {m.toolCalls.map((tc) => {

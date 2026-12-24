@@ -663,6 +663,99 @@ body,
   color: var(--ink);
 }
 
+/* rendered markdown in assistant replies */
+.markdown-body {
+  white-space: normal;
+  min-width: 0;
+}
+.markdown-body > :first-child { margin-top: 0; }
+.markdown-body > :last-child { margin-bottom: 0; }
+.markdown-body p { margin: 0 0 10px; }
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  margin: 18px 0 8px;
+  line-height: 1.35;
+  font-weight: 600;
+}
+.markdown-body h1 { font-size: 20px; }
+.markdown-body h2 { font-size: 17px; }
+.markdown-body h3 { font-size: 15px; }
+.markdown-body h4 { font-size: 14px; }
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+.markdown-body li { margin: 3px 0; }
+.markdown-body li > ul,
+.markdown-body li > ol { margin: 3px 0 0; }
+.markdown-body a {
+  color: var(--info);
+  text-decoration: none;
+}
+.markdown-body a:hover { text-decoration: underline; }
+.markdown-body strong { font-weight: 600; }
+.markdown-body code {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  background: var(--fill);
+  padding: 1.5px 5px;
+  border-radius: var(--radius-sm);
+  word-break: break-word;
+}
+.markdown-body pre {
+  margin: 0 0 10px;
+  padding: 12px 14px;
+  background: var(--fill-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-lg);
+  overflow-x: auto;
+  line-height: 1.6;
+}
+.markdown-body pre code {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+  font-size: 12.5px;
+  word-break: normal;
+}
+.markdown-body blockquote {
+  margin: 0 0 10px;
+  padding: 2px 0 2px 14px;
+  border-left: 3px solid var(--border);
+  color: var(--ink-2);
+}
+.markdown-body hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 16px 0;
+}
+.markdown-body table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+}
+.markdown-body th {
+  background: var(--fill-2);
+  font-weight: 600;
+}
+.markdown-body img {
+  max-width: 100%;
+  border-radius: var(--radius-lg);
+}
+
 .tool-calls {
   display: flex;
   flex-direction: column;
